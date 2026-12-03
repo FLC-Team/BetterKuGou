@@ -33,6 +33,7 @@ function mount(t, options = {}) {
   let listener, disposed = 0
   const snapshot = { revision: 1, generation: 1, userId: 'placeholder', cacheDirectory: '/old/offline-playlists', usedBytes: 1024 ** 2, limitBytes: 2 * 1024 ** 3, playlists: [{ hashes: ['a', 'b'] }, { hashes: ['b'] }] }
   const api = options.browser ? undefined : {
+    ...options.library,
     onState(callback) { order.push('subscribe'); listener = callback; return () => { disposed++ } },
     getState() { order.push('snapshot'); return Promise.resolve(options.snapshot || snapshot) },
     async clear() { calls.push('clear'); return { ...snapshot, revision: 5, playlists: [], usedBytes: 0 } },
@@ -44,7 +45,8 @@ function mount(t, options = {}) {
         : options.directoryResult || { state: { ...snapshot, revision: 5, cacheDirectory: '/new/offline-playlists', migration: null } }
     }
   }
-  const Component = new Function('Vue', 'window', 'logger', 'AnimatedSelect', compiled)(motionVue, { electronAPI: { playlistCache: api } }, { warn() {} }, AnimatedSelect)
+  const Component = new Function('Vue', 'window', 'logger', 'AnimatedSelect', 'getSongSearchKeyword', compiled)(
+    motionVue, { electronAPI: { playlistCache: api } }, { warn() {} }, AnimatedSelect, song => song.name)
   const node = (type, text = '') => ({ type, text, props: {}, children: [], parent: null })
   const renderer = vue.createRenderer({
     createElement: node, createText: value => node('text', value), createComment: () => node('comment'),
@@ -63,10 +65,13 @@ function mount(t, options = {}) {
   const preferences = vue.ref({ offlinePlaylistCacheEnabled: true, cacheSizeIndex: 0, concurrentDownloads: 3, downloadPath: '/reserved', cachePath: '/reserved-cache' })
   const root = node('root')
   const app = renderer.createApp({ render: () => vue.h(Component, {
+    active: options.active?.value ?? true,
     modelValue: preferences.value, 'onUpdate:modelValue': value => { preferences.value = value },
+    onPlay: song => options.onPlay?.(song),
     beforeAction: options.beforeAction || (async () => true)
   }) })
   registerAppNotice(app)
+  if (options.ask) app.provide('askAppDialog', options.ask)
   app.mount(root)
   let mounted = true
   const unmount = () => { if (mounted) { mounted = false; app.unmount() } }
@@ -96,6 +101,75 @@ test('cache preferences edit the parent draft and preserve reserved configuratio
   assert.equal(ui.byId('offline-cache-size').props.modelValue, 5)
   assert.equal(ui.preferences.value.downloadPath, '/reserved')
   assert.deepEqual(ui.calls, [], 'editing a draft cannot immediately start or clear tasks')
+})
+
+test('offline songs open on demand, play from outside playlists and support account-bound removal', async t => {
+  const read = [], played = [], removed = []
+  const item = { id: 'catalog:unlisted', song: { hash: 'unlisted', name: '搜索页听过的歌' }, size: 2 * 1024 ** 2, formats: ['MP3'] }
+  const library = {
+    async listSongs(page) { read.push(page); return { total: removed.length ? 0 : 1, items: removed.length ? [] : [item] } },
+    async removeSong(request) { removed.push(request); return { ...ui.snapshot, cachedSongCount: 0, revision: 7 } }
+  }
+  const ui = mount(t, { library, onPlay: song => played.push(song.hash), ask: async () => ({ action: 'remove' }) })
+  await flush()
+  assert.equal(read.length, 0)
+  ui.button('查看离线歌曲').props.onClick()
+  await flush()
+  assert.deepEqual(read[0], { offset: 0, limit: 50 })
+  assert.match(ui.text(), /搜索页听过的歌/)
+  assert.match(ui.text(), /2.0 MB/)
+  assert.match(ui.text(), /MP3/)
+  ui.button('播放').props.onClick()
+  assert.deepEqual(played, ['unlisted'])
+  await ui.button('移除缓存').props.onClick()
+  await flush()
+  assert.equal(removed[0].userId, ui.snapshot.userId)
+  assert.equal(removed[0].generation, ui.snapshot.generation)
+  assert.match(ui.text(), /没有可离线播放/)
+})
+
+test('account switches discard a pending offline song page', async t => {
+  let resolve
+  const ui = mount(t, { library: { listSongs: () => new Promise(done => { resolve = done }) } })
+  await flush()
+  ui.button('查看离线歌曲').props.onClick()
+  ui.publish({ ...ui.snapshot, revision: 2, userId: 'another', generation: 2 })
+  resolve({ total: 1, items: [{ id: 'old', song: { name: 'old account title' }, formats: [] }] })
+  await flush()
+  assert.doesNotMatch(ui.text(), /old account title/)
+  assert.ok(ui.button('查看离线歌曲'))
+})
+
+test('a partially readable cache directory only reports the verified lower bound', async t => {
+  const ui = mount(t)
+  await flush()
+  ui.publish({ ...ui.snapshot, revision: 6, usageIncomplete: true })
+  await flush()
+  assert.match(ui.text(), /全部账号占用至少/)
+  assert.match(ui.text(), /部分目录暂时无法读取/)
+})
+
+test('source upgrades refresh an open offline library only for the visible panel and current account', async t => {
+  const active = vue.ref(true)
+  let ready, reads = 0
+  const ui = mount(t, { active, library: {
+    onSourceReady(callback) { ready = callback; return () => {} },
+    async listSongs() { reads++; return { total: 0, items: [] } }
+  } })
+  await flush()
+  ui.button('查看离线歌曲').props.onClick()
+  await flush()
+  ready({ ...ui.snapshot, userId: 'previous' })
+  assert.equal(reads, 1)
+  ready(ui.snapshot)
+  assert.equal(reads, 2)
+  active.value = false
+  await flush()
+  ready(ui.snapshot)
+  assert.equal(reads, 2)
+  active.value = true
+  await flush()
+  assert.equal(reads, 3)
 })
 
 test('clear requires its explicit confirmation and successful settings save', async t => {

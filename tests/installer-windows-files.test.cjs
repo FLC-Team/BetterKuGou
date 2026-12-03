@@ -12,11 +12,12 @@ const uninstallerExe = 'Uninstall BetterKuGou.exe'
 const manifestName = '.betterkugou-files.json'
 const windows = { skip: process.platform !== 'win32' }
 const requireNative = process.env.BK_REQUIRE_INSTALLER_FILES_TESTS === '1'
-let folderRenameAvailable
+const folderRenameAvailability = new Map()
 
-function fixture(t) {
-  // Expand Windows short names in TEMP while keeping renames on the system volume.
-  const temporary = fs.realpathSync.native(os.tmpdir())
+function fixture(t, { mode = 'CurrentUser', base = os.tmpdir() } = {}) {
+  fs.mkdirSync(base, { recursive: true })
+  // Expand Windows short names while keeping renames on the requested volume.
+  const temporary = fs.realpathSync.native(base)
   const directory = fs.mkdtempSync(path.join(temporary, 'betterkugou-installer-files-'))
   assert.equal(path.dirname(directory), temporary)
   t.after(() => fs.rmSync(directory, { recursive: true, force: true }))
@@ -31,7 +32,7 @@ function fixture(t) {
         env: {
           ...process.env,
           BK_INSTALL_TARGET: target,
-          BK_INSTALL_MODE: 'CurrentUser',
+          BK_INSTALL_MODE: mode,
           BK_INSTALL_EXISTING: existing ? '1' : '0',
           BK_INSTALL_ALLOW_BACKUP: existing ? '1' : '0',
           BK_INSTALL_VERSION: '2.0.0',
@@ -73,7 +74,8 @@ function moveFixture(source, destination) {
 }
 
 function requireFolderRename(t, directory, run) {
-  if (folderRenameAvailable === undefined) {
+  const volume = path.parse(directory).root.toUpperCase()
+  if (!folderRenameAvailability.has(volume)) {
     const source = path.join(directory, '权限探针')
     writePackage(source, 'fixture')
     const scope = { existing: true, BK_INSTALL_TARGET: source }
@@ -82,29 +84,83 @@ function requireFolderRename(t, directory, run) {
     try {
       moveFixture(source, previous)
       moveFixture(previous, source)
-      folderRenameAvailable = true
+      folderRenameAvailability.set(volume, true)
     } catch (error) {
       if (requireNative || !['EPERM', 'EACCES', 'EBUSY'].includes(error.code)) throw error
-      folderRenameAvailable = false
+      folderRenameAvailability.set(volume, false)
     }
   }
-  if (!folderRenameAvailable) t.skip('The host rejected a direct rename of an independent sample application tree')
-  return folderRenameAvailable
+  const available = folderRenameAvailability.get(volume)
+  if (!available) t.skip('The host rejected a direct rename of an independent sample application tree')
+  return available
 }
 
-test('Windows installer requires a dedicated path and refuses system roots and unsafe machine locations', windows, t => {
+test('Windows installer allows an empty or existing app directory and refuses unrelated files', windows, t => {
   const { directory, target, run } = fixture(t)
   fs.mkdirSync(target)
+  assert.equal(run('validate'), target)
   fs.writeFileSync(path.join(target, 'photos.txt'), 'personal file')
   assert.match(run('validate', { success: false }), /目标文件夹已有文件/)
+  assert.match(run('validate', { success: false, existing: true }), /无法确认其中的 BetterKuGou 安装/)
   assert.equal(fs.readFileSync(path.join(target, 'photos.txt'), 'utf8'), 'personal file')
+  writePackage(target, 'legacy')
+  assert.match(run('validate', { success: false }), /目标文件夹已有文件/)
+  assert.equal(run('validate', { existing: true }), 'backup|' + target)
   assert.match(run('validate', { success: false, BK_INSTALL_TARGET: path.join(directory, 'NUL.txt') }), /无效的文件或文件夹名称/)
   assert.match(run('validate', { success: false, BK_INSTALL_TARGET: path.join(directory, 'BETTER~1') }), /无效的文件或文件夹名称/)
   assert.match(run('validate', { success: false, BK_INSTALL_TARGET: process.env.USERPROFILE }), /专用的安装子目录/)
   assert.match(run('validate', { success: false, BK_INSTALL_TARGET: process.env.windir }), /Windows 和 Program Files/)
+})
+
+test('Windows global installer accepts new destinations and rejects shared system directories', windows, t => {
+  const { directory, run } = fixture(t, { mode: 'all' })
+  const commonFiles = process.env.CommonProgramFiles
+  const custom = path.join(commonFiles, path.basename(directory), '自定义播放器')
+  assert.equal(run('validate', { BK_INSTALL_TARGET: custom }), custom)
+  assert.equal(fs.existsSync(path.dirname(custom)), false)
+
+  const defaultTarget = path.join(process.env.ProgramFiles, path.basename(directory))
+  assert.equal(run('validate', { BK_INSTALL_TARGET: defaultTarget }), defaultTarget)
   assert.match(run('validate', {
-    success: false, BK_INSTALL_MODE: 'all', BK_INSTALL_MACHINE_ROOT: process.env.ProgramFiles
-  }), /直接子目录/)
+    success: false, BK_INSTALL_TARGET: process.env.ProgramFiles
+  }), /共用目录/)
+  assert.match(run('validate', { success: false, BK_INSTALL_TARGET: commonFiles }), /共用目录/)
+  assert.match(run('validate', {
+    success: false, BK_INSTALL_TARGET: path.join(process.env.windir, path.basename(directory))
+  }), /系统目录/)
+})
+
+test('Windows global installer installs, upgrades and uninstalls in an ordinary writable directory', windows, t => {
+  const { directory, target, run } = fixture(t, { mode: 'all' })
+  fs.mkdirSync(target)
+  assert.equal(run('validate'), target)
+
+  const unrelated = path.join(target, 'photos.txt')
+  fs.writeFileSync(unrelated, 'personal file')
+  assert.match(run('validate', { success: false }), /目标文件夹已有文件/)
+  assert.match(run('validate', { existing: true, success: false }), /无法确认其中的 BetterKuGou 安装/)
+  assert.equal(fs.readFileSync(unrelated, 'utf8'), 'personal file')
+  fs.unlinkSync(unrelated)
+
+  if (!requireFolderRename(t, directory, run)) return
+  const stage = run('prepare')
+  assert.equal(path.parse(stage).root, path.parse(target).root)
+  writePackage(stage, 'first')
+  run('commit')
+  run('finish')
+  assert.equal(fs.readFileSync(path.join(target, appExe), 'utf8'), 'application first')
+
+  const existing = { existing: true }
+  assert.equal(run('validate', existing), target)
+  writePackage(run('prepare', existing), 'second')
+  run('commit', existing)
+  run('finish', existing)
+  assert.equal(fs.readFileSync(path.join(target, appExe), 'utf8'), 'application second')
+
+  fs.writeFileSync(unrelated, 'keep this')
+  run('uninstall', existing)
+  assert.equal(fs.existsSync(path.join(target, appExe)), false)
+  assert.equal(fs.readFileSync(unrelated, 'utf8'), 'keep this')
 })
 
 test('Windows installer rejects an ancestor junction without touching its destination', windows, t => {

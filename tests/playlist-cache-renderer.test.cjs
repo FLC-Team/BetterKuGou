@@ -190,7 +190,7 @@ test('a failed snapshot write has a dedicated retry that does not enqueue media 
 
 test('reactivating a loaded playlist touches recent access without replacing rows or refetching tracks', async () => {
   let evicted = false
-  const fixture = loadFavorite({ cache: { readPlaylist: () => evicted ? null : ({ id: 10, songs: [{ hash: 'disk' }] }) } })
+  const fixture = loadFavorite({ cache: { touchPlaylist: () => !evicted } })
   await fixture.view.loadFavorites()
   const rows = fixture.view.favoriteList
   const originalRequests = fixture.trackCalls.length
@@ -200,13 +200,13 @@ test('reactivating a loaded playlist touches recent access without replacing row
   await flush()
   assert.equal(fixture.view.favoriteList, rows)
   assert.equal(fixture.view.searchQuery, 'retained search')
-  assert.deepEqual(fixture.calls.map(([method]) => method), ['readPlaylist'])
+  assert.deepEqual(fixture.calls.map(([method]) => method), ['touchPlaylist'])
   assert.equal(fixture.calls[0][1], 10)
   evicted = true
   fixture.calls.length = 0
   fixture.activate()
   await flush()
-  assert.deepEqual(fixture.calls.map(([method]) => method), ['readPlaylist', 'putPlaylist'])
+  assert.deepEqual(fixture.calls.map(([method]) => method), ['touchPlaylist', 'putPlaylist'])
   assert.equal(fixture.view.favoriteList, rows)
   assert.equal(fixture.trackCalls.length, originalRequests)
   assert.equal(fixture.calls.some(([method]) => ['cacheSong', 'resume', 'retry'].includes(method)), false)
@@ -252,7 +252,7 @@ function loadArtworkComponent(cache) {
   const released = []
   const sandbox = vm.createContext({ listMotion: {}, setListMotionActive() {}, contentSize: {}, freezeGridLeave() {}, clearGridLeave() {}, setContentSizeActive() {},  ...vue, logger, module: { exports: {} },
     callPlaylistCache: async (method, ...args) => { calls.push([method, ...args]); return cache[method]?.(...args) ?? null },
-    getPlaylistCacheAPI: () => ({ releaseSource: async id => released.push(id) }),
+    getPlaylistCacheAPI: () => ({ getArtworkForDisplay: cache.getArtworkForDisplay, releaseSource: async id => released.push(id) }),
     getPlaylistCacheSessionVersion: () => 1
   })
   vm.runInContext(stripImports(script.content).replace('export default', 'module.exports ='), sandbox)
@@ -349,6 +349,28 @@ test('production lyric background and album images use cached covers and preserv
   fixture.instance().handleCoverError({ target: { dataset: { trackKey: 'A' }, getAttribute: name => oldImage.props[name] } })
   assert.equal(fixture.instance().coverFailed, false)
   assert.equal(fixture.calls.some(([method]) => method === 'cacheArtwork'), false)
+})
+
+test('quicksand follows the cached track cover independently of the selected background', async t => {
+  const page = mountMusicPage(t, 'LyricView', {
+    settingsStore: { settings: { fullscreenLyrics: { backgroundMode: 'main', backgroundMotion: 'quicksand' } } }
+  }, { visible: true, song: { hash: 'A', cover: 'https://imge.kugou.com/a.jpg' } }, {
+    getArtwork: url => ({ url: 'bk-cache://cover/' + new URL(url).pathname.slice(1) })
+  })
+  const textures = () => page.images().filter(image => image.props.class === 'quicksand-texture')
+  for (const hash of ['A', 'B']) {
+    page.state.song = { hash, cover: `https://imge.kugou.com/${hash.toLowerCase()}.jpg` }
+    await flush()
+    assert.ok(textures().length > 0)
+    assert.ok(textures().every(image => image.props.src === `bk-cache://cover/${hash.toLowerCase()}.jpg`))
+  }
+  page.instance().settingsStore.settings.fullscreenLyrics.backgroundMotion = 'static'
+  await flush()
+  assert.equal(textures().length, 0)
+  page.instance().settingsStore.settings.fullscreenLyrics.backgroundMotion = 'quicksand'
+  page.state.song = { hash: 'C' }
+  await flush()
+  assert.equal(textures().length, 0)
 })
 
 test('image-only artwork preserves the native image root, track attributes and existing cover classes', async t => {
@@ -504,4 +526,41 @@ test('a cover lookup finishing after the source changes releases its late lease'
   await flush()
   assert.equal(fixture.image().props.src, fixture.state.src)
   assert.deepEqual(fixture.released, ['late-cover'])
+})
+
+test('the visible rows of a kept-alive ranking display one image source and relinquish their files on navigation', async t => {
+  assert.match(read('src/views/RankDetailView.vue'), /<ArtworkCover[^>]*class="song-cover"[^>]*\bviewport\b/)
+  const shown = vue.ref(true)
+  const urls = Array.from({ length: 100 }, (_, number) => `https://imge.kugou.com/rank-${number}.jpg`)
+  const artwork = loadArtworkComponent({ getArtworkForDisplay: url => ({ url: 'bk-cache://cover/rank', leaseId: url }) })
+  const targets = new Set()
+  let observe
+  class IntersectionObserver {
+    constructor(callback) { observe = callback }
+    observe(element) { targets.add(element) }
+    unobserve(element) { targets.delete(element) }
+    disconnect() { targets.clear() }
+  }
+  const host = renderer({ defaultView: { IntersectionObserver } })
+  const page = { render: () => vue.h('div', urls.map(src => vue.h(artwork.component, { src, viewport: true }))) }
+  const app = host.renderer.createApp({ render: () => vue.h(vue.KeepAlive, null, {
+    default: () => shown.value ? vue.h(page) : vue.h({ render: () => null })
+  }) })
+  const rootNode = host.node('root')
+  app.mount(rootNode)
+  t.after(() => app.unmount())
+  await flush()
+  assert.equal(targets.size, 100)
+  assert.equal(artwork.calls.length, 0)
+  const visible = [...targets].slice(0, 3)
+  observe(visible.map(target => ({ target, isIntersecting: true })))
+  await flush()
+  for (const row of visible) {
+    const img = row.children.find(child => child.type === 'img')
+    img.props.onLoad({ target: { dataset: { artworkGeneration: img.props['data-artwork-generation'], artworkSource: img.props.src } } })
+  }
+  assert.deepEqual(artwork.calls.map(([method]) => method), Array(3).fill('getArtworkForDisplay'))
+  shown.value = false
+  await flush()
+  assert.deepEqual(artwork.released, urls.slice(0, 3))
 })

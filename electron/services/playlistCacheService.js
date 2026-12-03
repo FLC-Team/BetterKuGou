@@ -6,13 +6,14 @@ const defaultLogger = require('../logger')
 function copy(value) { return value == null ? value : JSON.parse(JSON.stringify(value)) }
 
 /** Keep credentials and private file descriptors behind a generation-bound Worker bridge. */
-function createPlaylistCacheService({ workerPath, cacheRoot, onState = () => {}, onAuthExpired = () => {}, onSourceReady = () => {}, logger = defaultLogger, Worker = NodeWorker,
+function createPlaylistCacheService({ workerPath, cacheRoot, onState = () => {}, onAuthExpired = () => {}, onSourceReady = () => {}, openPlaybackStream, logger = defaultLogger, Worker = NodeWorker,
   rpcTimeoutMs = 30_000, shutdownTimeoutMs = 5000 }) {
   let worker = null
   let session = null
   let generation = 0
   let nextId = 0
   let settings = {}
+  let configuredKey = null
   let stopped = false
   let stopPromise = null
   let closing = false
@@ -82,6 +83,21 @@ function createPlaylistCacheService({ workerPath, cacheRoot, onState = () => {},
     worker = instance
     instance.on('message', message => {
       if (instance !== worker || stopped) return
+      if (message.type === 'playbackStreamRequest') {
+        let source
+        try {
+          if (!closing && session && message.generation === generation && message.userId === session.userId) {
+            source = openPlaybackStream?.(message.leaseId, message.url, message.size, message.identity)
+          }
+          instance.postMessage({ type: 'playbackStreamResult', id: message.id, size: source?.size, stream: source?.stream || null },
+            source ? [source.stream] : [])
+        } catch (error) {
+          source?.stream?.cancel().catch(() => {})
+          logger.warn('playlistCacheService', '无法复用播放传输，缓存将独立取源', { code: error?.code, name: error?.name })
+          if (instance === worker) instance.postMessage({ type: 'playbackStreamResult', id: message.id, stream: null })
+        }
+        return
+      }
       if (message.type === 'state') {
         // Large copies can take minutes. Only real migration progress renews the pending migration deadline.
         if (message.state?.migration) for (const task of pending.values()) {
@@ -272,8 +288,19 @@ function createPlaylistCacheService({ workerPath, cacheRoot, onState = () => {},
   }
 
   function configure(value = {}) {
-    settings = copy(value)
-    return rpc('configure', settings).then(result => { publish(result); return getState() }).catch(() => {
+    const download = value.download || value
+    const preferences = { download: { offlinePlaylistCacheEnabled: download.offlinePlaylistCacheEnabled !== false,
+      concurrentDownloads: download.concurrentDownloads, cacheSizeIndex: download.cacheSizeIndex }, playback: { quality: value.playback?.quality } }
+    const key = JSON.stringify(preferences)
+    if (worker && key === configuredKey) return Promise.resolve(getState())
+    configuredKey = null
+    settings = preferences
+    return rpc('configure', preferences).then(result => {
+      if (settings === preferences) configuredKey = key
+      publish(result)
+      return getState()
+    }).catch(() => {
+      if (settings === preferences) configuredKey = null
       publish({ ...state, error: { code: 'CACHE_CONFIGURE_FAILED', message: '缓存设置暂时无法应用，请重试' } })
       return getState()
     })
@@ -291,6 +318,8 @@ function createPlaylistCacheService({ workerPath, cacheRoot, onState = () => {},
   }
 
   async function acquire(action, payload) {
+    // Existing leases keep serving the original file. New optional lookups must not delay online playback.
+    if (closing || migrationGate && !payload?.allowFallback) return null
     const identity = generation
     const result = await call(action, payload)
     if (!result?.leaseId || !result.path) return null
@@ -345,19 +374,29 @@ function createPlaylistCacheService({ workerPath, cacheRoot, onState = () => {},
     if (streaming) streams.add(stream)
     if (streaming) item.active++
     let finished = false
-    const finish = () => {
+    const finish = error => {
       if (finished || !streaming) return
       finished = true
+      if (error && error.name !== 'AbortError' && error.code !== 'ABORT_ERR') item.readFailed = true
       item.active--
       streams.delete(stream)
       if (item.releasing && item.active === 0) releaseSource(leaseId).catch(() => {})
       finishMigrationCleanup()
     }
     try {
-      const response = createMediaResponse(request, { ...item.resource, path: stream.path }, finish)
-      if (response.status >= 400) finish()
+      const response = createMediaResponse(request, { ...item.resource, path: stream.path }, finish, () => { item.servedBytes = true })
+      if (response.status >= 400) {
+        if (streaming) item.readFailed = true
+        finish()
+      }
       return response
-    } catch { finish(); return new Response(null, { status: 500 }) }
+    } catch (error) { finish(error); return new Response(null, { status: 500 }) }
+  }
+
+  /** Chromium can report a format error after a failed local GET. Only retire media the decoder actually received. */
+  function invalidateSource(leaseId) {
+    const item = resources.get(leaseId)
+    return item?.servedBytes && !item.readFailed ? call('invalidateSource', { leaseId }) : Promise.resolve(false)
   }
 
   /** Cancel network IO before allowing the application lifecycle to release the Worker. */
@@ -410,10 +449,19 @@ function createPlaylistCacheService({ workerPath, cacheRoot, onState = () => {},
 
   return {
     configure, setSession, getState, stop, handleRequest, releaseSource, changeDirectory, acquireDownloadSource,
+    canCapturePlayback: identity => Boolean(session && !closing && !migrationGate && settings.download?.offlinePlaylistCacheEnabled !== false &&
+      typeof identity === 'string' && identity.startsWith(session.userId + ':')),
+    touchPlaylist: id => call('touchPlaylist', { id }),
+    updatePlaylist: value => call('updatePlaylist', value),
+    listSongs: page => call('listSongs', page),
+    removeSong: request => request?.generation === generation && session && request.userId === session.userId
+      ? call('removeSong', request) : Promise.resolve(null),
+    invalidateSource,
     readPlaylist: id => call('readPlaylist', { id }), putPlaylist: value => call('putPlaylist', value), removePlaylist: id => call('removePlaylist', { id }),
     cacheSong: value => call('cacheSong', value), getSource: value => acquire('getSource', value),
-    readLyrics: hash => call('readLyrics', { hash }), putLyrics: value => call('putLyrics', value),
+    readLyrics: hash => migrationGate ? Promise.resolve(null) : call('readLyrics', { hash }), putLyrics: value => call('putLyrics', value),
     getArtwork: url => acquire('getArtwork', { url }), cacheArtwork: url => call('cacheArtwork', { url }),
+    getArtworkForDisplay: url => acquire('getArtworkForDisplay', { url }),
     pause: id => call('pause', { id }), resume: id => call('resume', { id }),
     retry: id => call('retry', { id }), retryNetwork: () => call('retryNetwork'), clear: () => call('clear')
   }

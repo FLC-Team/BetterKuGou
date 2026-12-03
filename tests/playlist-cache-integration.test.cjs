@@ -103,7 +103,7 @@ test('offline worker paths and media registration cover development and packaged
 
 test('every offline operation rejects auxiliary windows, frames and calls during shutdown', async () => {
   const f = fixture()
-  const names = ['set-session', 'get-state', 'read-playlist', 'put-playlist', 'remove-playlist', 'cache-song', 'get-source', 'release-source', 'read-lyrics', 'put-lyrics', 'get-artwork', 'cache-artwork', 'pause', 'resume', 'retry', 'retry-network', 'clear']
+  const names = ['set-session', 'get-state', 'read-playlist', 'touch-playlist', 'update-playlist', 'put-playlist', 'remove-playlist', 'cache-song', 'get-source', 'release-source', 'invalidate-source', 'list-songs', 'remove-song', 'read-lyrics', 'put-lyrics', 'get-artwork', 'get-artwork-for-display', 'cache-artwork', 'pause', 'resume', 'retry', 'retry-network', 'clear']
   for (const name of names) {
     for (const source of [{ sender: {} }, { sender: f.event.sender, senderFrame: {} }]) {
       assert.throws(() => f.invoke(name, null, source), /主窗口/)
@@ -139,6 +139,10 @@ test('preload provides fixed cache capabilities and detachable state/auth subscr
   assert.equal(result[0], 'playlist-cache:cache-song')
   assert.equal((await cache.getSource({ hash: 'placeholder' }))[0], 'playlist-cache:get-source')
   assert.equal((await cache.clear())[0], 'playlist-cache:clear')
+  assert.deepEqual(await cache.touchPlaylist(7), ['playlist-cache:touch-playlist', 7])
+  assert.deepEqual(await cache.listSongs({ offset: 50 }), ['playlist-cache:list-songs', { offset: 50 }])
+  assert.deepEqual(await cache.removeSong({ hash: 'a' }), ['playlist-cache:remove-song', { hash: 'a' }])
+  assert.deepEqual(await cache.invalidateSource('lease'), ['playlist-cache:invalidate-source', 'lease'])
   assert.deepEqual(await cache.chooseDirectory('/caller-controlled-path'), ['playlist-cache:choose-directory'])
   const received = []
   const disposeState = cache.onState(value => received.push(value))

@@ -4,13 +4,14 @@ const fs = require('node:fs')
 const path = require('node:path')
 const { spawnSync } = require('node:child_process')
 const { createHash } = require('node:crypto')
-const { Arch } = require('builder-util')
+const { Arch, log } = require('builder-util')
 const { minimatch } = require('minimatch')
 const { load } = require('js-yaml')
 const { PlatformPackager } = require('app-builder-lib')
 const { FileMatcher, copyFiles } = require('app-builder-lib/out/fileMatcher')
 const { default: FpmTarget } = require('app-builder-lib/out/targets/FpmTarget')
 const { default: AppImageTarget } = require('app-builder-lib/out/targets/AppImageTarget')
+const { LinuxTargetHelper } = require('app-builder-lib/out/targets/LinuxTargetHelper')
 const { validateConfiguration } = require('app-builder-lib/out/util/config/config')
 const { configureBuildCommand, createYargs, normalizeOptions } = require('electron-builder/out/builder')
 const { releaseAssetGroups, selectAssets } = require('../electron/services/updateAssets.cjs')
@@ -399,6 +400,43 @@ async function renderLinuxRemove(directory, format) {
   return fs.readFileSync(remove, 'utf8')
 }
 
+function pngSize(filename) {
+  const bytes = fs.readFileSync(filename)
+  assert.deepEqual(bytes.subarray(0, 8), Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
+  return [bytes.readUInt32BE(16), bytes.readUInt32BE(20)]
+}
+
+test('Linux launcher uses standard hicolor sizes and the same identity as the running app', async t => {
+  const directory = testDirectory(t)
+  const packager = makePackager('linux')
+  Object.assign(packager, {
+    executableName: manifest.name,
+    projectDir: root,
+    buildResourcesDir: root,
+    fileAssociations: [],
+    resolveIcon: PlatformPackager.prototype.resolveIcon,
+    expandMacro: () => directory,
+    getDefaultFrameworkIcon: () => null
+  })
+  const helper = new LinuxTargetHelper(packager)
+  const icons = await helper.icons
+  assert.deepEqual(icons.map(icon => icon.size), [16, 32, 48, 64, 128, 256, 512])
+  for (const icon of icons) {
+    assert.deepEqual(pngSize(path.resolve(root, icon.file)), [icon.size, icon.size])
+  }
+
+  assert.equal(manifest.desktopName, `${packager.executableName}.desktop`)
+  const entries = await Promise.all([
+    ...['deb', 'rpm'].map(target => helper.computeDesktopEntry({ ...config.linux, ...config[target] })),
+    new AppImageTarget(null, packager, helper, directory).desktopEntry.value
+  ])
+  for (const entry of entries) {
+    const lines = entry.split('\n')
+    assert.ok(lines.includes(`Icon=${packager.executableName}`))
+    assert.ok(lines.includes(`StartupWMClass=${manifest.productName || manifest.name}`))
+  }
+})
+
 test('the real builder configures both DEB and RPM to remove the registered program target', async t => {
   const directory = testDirectory(t)
   const deb = await renderLinuxRemove(directory, 'deb')
@@ -409,6 +447,10 @@ test('the real builder configures both DEB and RPM to remove the registered prog
 })
 
 test('DEB and RPM write their own package markers without consulting a Git remote', async t => {
+  // Node 20 uses stdout for test IPC; the real builder's raw Unicode logs belong on stderr.
+  const previousLogStream = log.stream
+  log.stream = process.stderr
+  t.after(() => { log.stream = previousLogStream })
   const directory = testDirectory(t)
   const stopped = new Error('package-marker-only')
   const packager = makePackager('linux', async () => {})
@@ -427,6 +469,24 @@ test('DEB and RPM write their own package markers without consulting a Git remot
     assert.equal(fs.readFileSync(path.join(resources, 'package-type'), 'utf8'), name)
     const metadata = load(fs.readFileSync(path.join(resources, 'app-update.yml'), 'utf8'))
     assert.deepEqual([metadata.provider, metadata.owner, metadata.repo], ['github', 'FLC-Team', 'BetterKuGou'])
+  }
+})
+
+test('the package marker fixture keeps real builder diagnostics off stdout', () => {
+  const env = { ...process.env }
+  delete env.NODE_TEST_CONTEXT
+  // Run the fixture directly so the CLI reporter cannot merge stderr back into TAP stdout.
+  const result = spawnSync(process.execPath, [
+    '--test-reporter=tap',
+    '--test-name-pattern=^DEB and RPM write their own package markers without consulting a Git remote$',
+    __filename
+  ], { cwd: root, encoding: 'utf8', env, timeout: 30000 })
+  assert.ifError(result.error)
+  assert.equal(result.status, 0, result.stdout + result.stderr)
+  assert.match(result.stdout, /ok \d+ - DEB and RPM write their own package markers/)
+  assert.doesNotMatch(result.stdout, /adding autoupdate files for:/)
+  for (const format of ['deb', 'rpm']) {
+    assert.ok(result.stderr.includes(`adding autoupdate files for: ${format}.`), result.stderr)
   }
 })
 
@@ -461,11 +521,6 @@ test('Linux removal cleans the registered target and its fallback only on final 
 test('electron-builder accepts installer configuration and static DMG assets have exact 1x/2x dimensions', async () => {
   await validateConfiguration(config, { isEnabled: false })
   const background = path.resolve(root, config.dmg.background)
-  const pngSize = filename => {
-    const bytes = fs.readFileSync(filename)
-    assert.deepEqual(bytes.subarray(0, 8), Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))
-    return [bytes.readUInt32BE(16), bytes.readUInt32BE(20)]
-  }
   assert.deepEqual(pngSize(background), [config.dmg.window.width, config.dmg.window.height])
   assert.deepEqual(pngSize(background.replace(/\.png$/, '@2x.png')), [1280, 840])
 })

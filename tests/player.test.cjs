@@ -3203,18 +3203,26 @@ test('an opening instrumental leaves the first lyric visible below the bridge in
   assert.ok(Number(upcoming.transform.match(/translateY\(([-\d.]+)px\)/)[1]) > 0)
 })
 
-/** Minimal bridge DOM records frame writes without tying the animation to Vue renders. */
-function attachBridgeAnimationElements(lyric) {
-  const particles = Array.from({ length: 21 }, () => ({ style: {} }))
-  const aura = { style: {} }
+/** Record writes to the mounted meter separately from the public lyric render time. */
+function attachBridgeMeter(lyric) {
+  const properties = new Map()
+  let writes = 0
   let queries = 0
-  const element = {
-    style: { setProperty(name, value) { this[name] = value } },
-    querySelectorAll() { queries++; return particles },
-    querySelector() { queries++; return aura }
+  const meter = {
+    style: { setProperty(name, value) { writes++; properties.set(name, Number(value)) } }
   }
-  lyric.$refs.bridgeIndicator = element
-  return { element, particles, aura, get queries() { return queries } }
+  lyric.$refs.bridgeIndicator = {
+    querySelector(selector) {
+      queries++
+      return selector === '.bridge-meter' ? meter : null
+    }
+  }
+  return {
+    get progress() { return properties.get('--bridge-progress') },
+    get open() { return properties.get('--bridge-open') },
+    get writes() { return writes },
+    get queries() { return queries }
+  }
 }
 
 test('bridge animation reads live audio between public progress updates without publishing temporary sources', t => {
@@ -3239,9 +3247,9 @@ test('bridge animation reads live audio between public progress updates without 
   assert.equal(player.getAnimationPlaybackTime(), 20)
 })
 
-test('bridge particles advance on every existing RAF while lyric render time stays throttled', t => {
+test('the bridge meter follows each audio frame while lyric render time stays throttled', t => {
   const { component, lyric, frames } = createLyric(t)
-  const nodes = attachBridgeAnimationElements(lyric)
+  const meter = attachBridgeMeter(lyric)
   lyric.parsedLyrics = [{ time: 0, text: 'completed' }, { time: 40, text: 'next' }]
   lyric.currentPlayTime = 20
   let audioTime = 20
@@ -3249,24 +3257,27 @@ test('bridge particles advance on every existing RAF while lyric render time sta
   component.mounted.call(lyric)
   frames.step()
   const progress = lyric.bridgeProgress
-  let previous = nodes.particles[10].style.transform
+  let previous = meter.progress
   for (let frame = 0; frame < 8; frame++) {
     audioTime += 1 / 60
     frames.step()
-    assert.notEqual(nodes.particles[10].style.transform, previous)
-    previous = nodes.particles[10].style.transform
+    assert.ok(meter.progress > previous)
+    assert.ok(Math.abs(meter.progress - (audioTime - 3) / 37) < 0.0001)
+    assert.equal(meter.open, 1)
+    previous = meter.progress
     assert.equal(lyric.internalPlayTime, 20, 'the full lyric render must retain its public sampled time')
     assert.equal(lyric.bridgeProgress, progress)
   }
-  assert.equal(nodes.queries, 2, 'bridge nodes must be reused instead of queried every frame')
+  assert.equal(meter.queries, 1, 'the meter must be reused across frames')
   assert.equal(frames.callbacks.size, 1, 'the existing RAF must be the only animation loop')
+  const writes = meter.writes
   frames.step()
-  assert.equal(nodes.particles[10].style.transform, previous, 'a stationary audio clock must freeze the choreography')
+  assert.equal(meter.writes, writes, 'a stationary audio clock must not repaint the meter')
 })
 
 test('direct bridge frames retain local preview priority, cancellation and retired-layer isolation', t => {
   const { component, lyric, frames } = createLyric(t)
-  const oldNodes = attachBridgeAnimationElements(lyric)
+  const oldMeter = attachBridgeMeter(lyric)
   lyric.parsedLyrics = [{ time: 0, text: 'completed' }, { time: 40, text: 'next' }]
   lyric.currentPlayTime = 20
   let audioTime = 20.1
@@ -3275,114 +3286,125 @@ test('direct bridge frames retain local preview priority, cancellation and retir
   frames.step()
   lyric.previewTime = 30
   frames.step()
-  const external = oldNodes.particles[10].style.transform
+  const external = oldMeter.progress
   lyric.previewSeek({ target: { value: '35' } })
-  const local = oldNodes.particles[10].style.transform
-  assert.notEqual(local, external)
+  const local = oldMeter.progress
+  assert.ok(local > external)
   audioTime = 21
   frames.step()
-  assert.equal(oldNodes.particles[10].style.transform, local)
+  assert.equal(oldMeter.progress, local)
   lyric.cancelSeek()
-  assert.equal(oldNodes.particles[10].style.transform, external)
+  assert.equal(oldMeter.progress, external)
   lyric.previewTime = null
   frames.step()
-  assert.notEqual(oldNodes.particles[10].style.transform, external)
-  const frozen = oldNodes.particles[10].style.transform
+  assert.ok(oldMeter.progress < external)
+  const frozenWrites = oldMeter.writes
   lyric.pauseUpdates = true
   audioTime = 0
   frames.step()
-  assert.equal(oldNodes.particles[10].style.transform, frozen)
+  assert.equal(oldMeter.writes, frozenWrites)
   assert.equal(frames.callbacks.size, 0)
-  const nextNodes = attachBridgeAnimationElements(lyric)
+  const nextMeter = attachBridgeMeter(lyric)
   lyric.pauseUpdates = false
   audioTime = 22
   lyric.startUpdateLoop()
   frames.step()
-  assert.ok(nextNodes.particles[10].style.transform)
-  assert.equal(oldNodes.particles[10].style.transform, frozen, 'a replaced bridge layer must never receive new writes')
+  assert.ok(Math.abs(nextMeter.progress - (22 - 3) / 37) < 0.0001)
+  assert.equal(oldMeter.writes, frozenWrites, 'a replaced bridge layer must never receive new writes')
 })
 
-test('reduced motion skips hidden bridge choreography and responds to preference changes', t => {
+test('reduced motion uses public bridge progress and resumes live meter updates when re-enabled', t => {
   const { component, lyric, frames, sandbox } = createLyric(t)
   const media = { matches: true }
   sandbox.window.matchMedia = () => media
-  const nodes = attachBridgeAnimationElements(lyric)
+  const meter = attachBridgeMeter(lyric)
   lyric.parsedLyrics = [{ time: 0, text: 'completed' }, { time: 40, text: 'next' }]
   lyric.currentPlayTime = 20
-  lyric.readPlaybackTime = () => 20.05
-  let calculations = 0
-  const original = lyric.getBridgeParticles
-  lyric.getBridgeParticles = motion => { calculations++; return original(motion) }
+  let audioTime = 20.05
+  lyric.readPlaybackTime = () => audioTime
   component.mounted.call(lyric)
   frames.step()
   frames.step()
-  assert.equal(calculations, 0)
-  assert.equal(nodes.particles[0].style.transform, undefined)
+  assert.equal(meter.writes, 0)
   assert.equal(lyric.bridgeRemainingSeconds, 20)
+  const initialProgress = lyric.bridgeProgress
+  lyric.currentPlayTime = 21
+  audioTime = 21.05
+  frames.step()
+  assert.ok(lyric.bridgeProgress > initialProgress)
+  assert.equal(lyric.bridgeIndicatorStyle['--bridge-public-progress'], lyric.bridgeProgress / 100)
+  assert.equal(lyric.bridgeRemainingSeconds, 19)
+  assert.equal(meter.writes, 0)
   media.matches = false
   frames.step()
-  assert.equal(calculations, 1)
-  assert.ok(nodes.particles[0].style.transform)
+  assert.ok(Math.abs(meter.progress - (audioTime - 3) / 37) < 0.0001)
+  const writes = meter.writes
   media.matches = true
+  audioTime = 22
   frames.step()
-  assert.equal(calculations, 1)
+  assert.equal(meter.writes, writes)
+  media.matches = false
+  frames.step()
+  assert.ok(meter.writes > writes)
+  assert.ok(Math.abs(meter.progress - (audioTime - 3) / 37) < 0.0001)
 })
 
-test('bridge choreography stays frozen across paused animation frames and resumes from the playback position', t => {
+test('the bridge meter stays frozen while paused and resumes from the playback position', t => {
   const { component, lyric, frames } = createLyric(t)
+  const meter = attachBridgeMeter(lyric)
   lyric.parsedLyrics = [{ time: 0, text: 'completed' }, { time: 40, text: 'next' }]
   lyric.isPlaying = true
   lyric.currentPlayTime = 20
   component.mounted.call(lyric)
   frames.step()
-  const motion = lyric.bridgeMotion
-  const particles = lyric.bridgeParticles
+  const progress = meter.progress
+  const writes = meter.writes
   const remaining = lyric.bridgeRemainingSeconds
   lyric.isPlaying = false
   for (let count = 0; count < 4; count++) frames.step()
-  assert.deepEqual(lyric.bridgeMotion, motion)
-  assert.deepEqual(lyric.bridgeParticles, particles)
+  assert.equal(meter.progress, progress)
+  assert.equal(meter.writes, writes)
   assert.equal(lyric.bridgeRemainingSeconds, remaining)
   lyric.isPlaying = true
   lyric.currentPlayTime = 21
   frames.step()
-  assert.notDeepEqual(lyric.bridgeParticles, particles)
-  assert.equal(lyric.bridgeMotion.elapsed, motion.elapsed + 1)
+  assert.ok(meter.progress > progress)
+  assert.ok(Math.abs(meter.progress - (21 - 3) / 37) < 0.0001)
   assert.equal(lyric.bridgeRemainingSeconds, remaining - 1)
   assert.equal(frames.callbacks.size, 1, 'choreography must share the existing lyric animation loop')
 })
 
-test('bridge choreography follows preview priority and cancellation restores the latest real position without seeking', t => {
+test('the bridge meter and countdown follow previews and cancellation restores playback without seeking', t => {
   const { component, lyric, frames, emitted } = createLyric(t)
+  const meter = attachBridgeMeter(lyric)
   lyric.parsedLyrics = [{ time: 0, text: 'completed' }, { time: 40, text: 'next' }]
   lyric.currentPlayTime = 12
   component.mounted.call(lyric)
   frames.step()
   lyric.previewTime = 30
   component.watch.previewTime.call(lyric, 30)
-  const externalParticles = lyric.bridgeParticles
+  const external = meter.progress
   assert.equal(lyric.bridgeRemainingSeconds, 10)
   lyric.previewSeek({ target: { value: '39.5' } })
-  const localParticles = lyric.bridgeParticles
-  assert.notDeepEqual(localParticles, externalParticles)
+  const local = meter.progress
+  assert.ok(local > external)
   assert.equal(lyric.bridgeRemainingSeconds, 1)
   lyric.currentPlayTime = 13
   component.watch.currentPlayTime.call(lyric, 13)
   frames.step()
-  assert.deepEqual(lyric.bridgeParticles, localParticles)
+  assert.equal(meter.progress, local)
   lyric.cancelSeek()
-  assert.deepEqual(lyric.bridgeParticles, externalParticles)
+  assert.equal(meter.progress, external)
   lyric.previewTime = null
   component.watch.previewTime.call(lyric, null)
   assert.equal(lyric.internalPlayTime, 13)
-  assert.equal(lyric.bridgeMotion.elapsed, 10)
+  assert.ok(Math.abs(meter.progress - 10 / 37) < 0.0001)
   assert.equal(lyric.bridgeRemainingSeconds, 27)
-  assert.notDeepEqual(lyric.bridgeParticles, externalParticles)
   assert.equal(lyric.isPlaying, false, 'a paused preview must stay paused')
   assert.deepEqual(emitted, [])
 })
 
-test('bridge choreography contracts before lyric entry and handles opening and short KRC bridge boundaries', t => {
+test('the bridge meter opens and recedes at the boundaries of intros, interludes and one-second KRC gaps', t => {
   const { lyric } = createLyric(t)
   for (const scenario of [
     { lines: [{ time: 25, text: 'first' }, { time: 30, text: 'second' }], start: 0, end: 25 },
@@ -3392,17 +3414,24 @@ test('bridge choreography contracts before lyric entry and handles opening and s
     lyric.parsedLyrics = scenario.lines
     lyric.syncPlaybackTime(scenario.start, true)
     assert.equal(lyric.isBridgeActive, true)
-    assert.equal(lyric.bridgeMotion.elapsed, 0)
-    assert.equal(lyric.bridgeMotion.unfold, 0)
+    for (const time of [scenario.start - 1, scenario.start]) {
+      const opening = lyric.getBridgeMotion(time)
+      assert.equal(opening.progress, 0)
+      assert.equal(opening.open, 0)
+    }
     assert.equal(lyric.bridgeRemainingSeconds, scenario.end - scenario.start)
     lyric.syncPlaybackTime((scenario.start + scenario.end) / 2, true)
-    const expanded = lyric.bridgeMotion.unfold
-    assert.ok(expanded > 0)
+    const middle = lyric.getBridgeMotion(lyric.internalPlayTime)
+    assert.equal(middle.progress, 0.5)
+    assert.equal(middle.open, 1)
     lyric.syncPlaybackTime(scenario.end - 0.01, true)
-    assert.ok(lyric.bridgeMotion.unfold < expanded)
+    const nearEnd = lyric.getBridgeMotion(lyric.internalPlayTime)
+    assert.ok(nearEnd.open >= 0 && nearEnd.open < middle.open)
+    assert.ok(nearEnd.progress > middle.progress && nearEnd.progress < 1)
     assert.equal(lyric.bridgeRemainingSeconds, 1, 'the visible countdown must not reach zero before the next lyric')
-    assert.ok(Object.values(lyric.bridgeMotion).every(Number.isFinite))
-    assert.ok(lyric.bridgeParticles.every(particle => !/NaN|Infinity/.test(particle.transform) && Number.isFinite(Number(particle.opacity))))
+    const after = lyric.getBridgeMotion(scenario.end + 1)
+    assert.equal(after.progress, 1, 'a live sample ahead of the public bridge must stop at the end')
+    assert.equal(after.open, 0)
     lyric.syncPlaybackTime(scenario.end, true)
     assert.equal(lyric.isBridgeActive, false)
     assert.equal(lyric.bridgeInfo, null)
@@ -3410,19 +3439,17 @@ test('bridge choreography contracts before lyric entry and handles opening and s
   }
 })
 
-test('manual lyric browsing moves the bridge anchor without changing the playback choreography', t => {
+test('manual lyric browsing moves the bridge anchor without changing meter progress', t => {
   const { lyric, emitted } = createLyric(t)
   lyric.parsedLyrics = [{ time: 0, text: 'completed' }, { time: 40, text: 'next' }, { time: 45, text: 'last' }]
   lyric.syncPlaybackTime(20)
-  const motion = lyric.bridgeMotion
-  const particles = lyric.bridgeParticles
+  const progress = lyric.bridgeProgress
   const transform = lyric.bridgeIndicatorStyle.transform
   lyric.beginLyricBrowsing()
   assert.equal(lyric.bridgeIndicatorStyle.transform, transform, 'entering browsing must not jump the bridge')
   lyric.setBrowsePosition(lyric.browsePosition + 0.5)
   assert.notEqual(lyric.bridgeIndicatorStyle.transform, transform)
-  assert.deepEqual(lyric.bridgeMotion, motion)
-  assert.deepEqual(lyric.bridgeParticles, particles)
+  assert.equal(lyric.bridgeProgress, progress)
   assert.equal(lyric.bridgeRemainingSeconds, 20)
   assert.deepEqual(emitted, [])
 })
@@ -4379,7 +4406,7 @@ test('paused startup does not cache audio or lyrics until actual playback and ne
   await audio.play()
   await flush()
   assert.equal(queued.length, 2)
-  assert.equal(lyrics.length, 2)
+  assert.equal(lyrics.length, 1, 'resuming the same song preserves its acknowledged lyrics')
 })
 
 test('only network failures may use a different cached quality and the actual quality stays truthful', async t => {
@@ -4404,9 +4431,11 @@ test('only network failures may use a different cached quality and the actual qu
 
 test('cached candidate failure restores the old lease and successful replacement releases it only after confirmation', async t => {
   const releases = []
-  const { player, audio, sandbox } = createPlayer(t)
+  const { player, audio, sandbox } = createPlayer(t, {
+    getSongUrl: async () => { throw Object.assign(new Error('offline'), { code: 'ERR_NETWORK' }) }
+  })
   sandbox.window.electronAPI = { playlistCache: {
-    getSource: async request => cachedSource(request.hash),
+    getSource: async request => request.excludeQuality === '128' ? null : cachedSource(request.hash),
     releaseSource: async leaseId => releases.push(leaseId),
     readLyrics: async () => null
   } }
@@ -4430,6 +4459,161 @@ test('cached candidate failure restores the old lease and successful replacement
   await flush()
   assert.deepEqual(releases, ['B-128', 'A-128'])
   assert.equal(player.cacheSourceLeaseId, 'C-128')
+})
+
+for (const failureStage of ['canplay', 'play']) {
+  test(`a cached decoder failure during ${failureStage} invalidates only its lease and plays the online source`, async t => {
+    const invalidated = [], releases = [], urls = []
+    const { player, audio, sandbox } = createPlayer(t, {
+      getSongUrl: async hash => { urls.push(hash); return { status: 1, url: `https://example.test/${hash}.mp3` } }
+    })
+    sandbox.window.electronAPI = { playlistCache: {
+      getSource: async request => cachedSource(request.hash),
+      invalidateSource: async lease => invalidated.push(lease), releaseSource: async lease => releases.push(lease)
+    } }
+    if (failureStage === 'canplay') {
+      const deck = audio.decks[0]
+      const load = deck.load.bind(deck)
+      deck.load = () => {
+        if (deck.src.startsWith('bk-cache:')) {
+          deck.error = { code: 3 }
+          queueMicrotask(() => deck.emit('error'))
+        } else { deck.error = null; load() }
+      }
+    } else {
+      const play = audio.play.bind(audio)
+      audio.play = () => audio.src.startsWith('bk-cache:')
+        ? Promise.reject(Object.assign(new Error('decoder rejected file'), { name: 'NotSupportedError' })) : play()
+    }
+    assert.equal(await player.requestSong(song('A')), true)
+    await flush()
+    assert.equal(audio.src, 'https://example.test/A.mp3')
+    assert.equal(audio.paused, false)
+    assert.deepEqual(urls, ['A'])
+    assert.deepEqual(invalidated, ['A-128'])
+    assert.deepEqual(releases, ['A-128'])
+    assert.equal(player.cacheSourceLeases.size, 0)
+  })
+}
+
+test('a committed cached track encountering a later decoder error switches online at the same position', async t => {
+  const invalidated = [], releases = [], lookups = []
+  const { player, audio, sandbox } = createPlayer(t)
+  sandbox.window.electronAPI = { playlistCache: {
+    getSource: async request => { lookups.push(request); return cachedSource(request.hash) },
+    invalidateSource: async lease => invalidated.push(lease), releaseSource: async lease => releases.push(lease)
+  } }
+  await player.requestSong(song('A'))
+  audio.currentTime = 39
+  audio.error = { code: 3 }
+  audio.emit('error')
+  await flush()
+  assert.equal(audio.src, 'https://example.test/A.mp3')
+  assert.equal(audio.currentTime, 39)
+  assert.equal(audio.paused, false)
+  assert.equal(lookups.length, 1)
+  assert.deepEqual(invalidated, ['A-128'])
+  assert.deepEqual(releases, ['A-128'])
+})
+
+test('autoplay policy rejection cannot invalidate a healthy cache file', async t => {
+  const invalidated = [], online = []
+  const { player, audio, sandbox } = createPlayer(t, {
+    getSongUrl: async hash => { online.push(hash); return { status: 1, url: 'https://example.test/A.mp3' } }
+  })
+  sandbox.window.electronAPI = { playlistCache: {
+    getSource: async request => cachedSource(request.hash),
+    invalidateSource: async lease => invalidated.push(lease), releaseSource: async () => {}
+  } }
+  audio.play = () => Promise.reject(Object.assign(new Error('user gesture required'), { name: 'NotAllowedError' }))
+  assert.equal(await player.requestSong(song('A')), false)
+  assert.deepEqual(invalidated, [])
+  assert.deepEqual(online, [])
+})
+
+test('playing an upgraded online source gives the cache its confirmed tier and matching media lease', async t => {
+  const cacheRequests = []
+  const boundary = effectsBoundary()
+  const store = qualityStore()
+  store.settings.playback.quality = 'flac'
+  const { player, sandbox } = createPlayer(t, { ...boundary.overrides, useSettingsStore: () => store,
+    getSongUrl: async () => ({ status: 1, url: 'https://example.test/upgrade.flac', extname: 'flac' })
+  })
+  sandbox.window.electronAPI.playlistCache = {
+    getSource: async () => ({ ...cachedSource('A', 'flac'), bitrate: 128000 }),
+    releaseSource: async () => {}, cacheSong: async entry => cacheRequests.push(entry)
+  }
+  await player.requestSong(song('A'))
+  await flush()
+  assert.equal(cacheRequests[0].mediaLeaseId, undefined)
+  assert.equal(cacheRequests[0].actualQuality, undefined)
+  assert.equal(await player.changeQuality('flac'), true)
+  await flush()
+  const upgraded = cacheRequests.at(-1)
+  assert.equal(upgraded.actualQuality, 'flac')
+  assert.equal(upgraded.quality, 'flac')
+  assert.equal(upgraded.mediaLeaseId, 'media-1')
+  assert.equal(JSON.stringify(upgraded).includes('example.test'), false)
+})
+
+test('an unusable cache can still fall back to another local quality when the online source is unreachable', async t => {
+  const queries = [], releases = []
+  const { player, audio, sandbox } = createPlayer(t, {
+    getSongUrl: async () => { throw Object.assign(new Error('offline'), { code: 'ERR_NETWORK' }) }
+  })
+  sandbox.window.electronAPI = { playlistCache: {
+    getSource: async request => {
+      queries.push([request.allowFallback, request.excludeQuality])
+      return cachedSource('A', request.excludeQuality === 'flac' ? '128' : 'flac')
+    },
+    invalidateSource: async () => {}, releaseSource: async lease => releases.push(lease)
+  } }
+  const play = audio.play.bind(audio)
+  audio.play = () => audio.src.endsWith('-flac')
+    ? Promise.reject(Object.assign(new Error('unsupported stream'), { name: 'NotSupportedError' })) : play()
+  assert.equal(await player.requestSong(song('A'), 'select', { quality: 'flac' }), true)
+  assert.equal(audio.src, 'bk-cache://media/A-128')
+  assert.deepEqual(queries, [[false, undefined], [true, 'flac']])
+  assert.deepEqual(releases, ['A-flac'])
+})
+
+test('an offline-library selection survives the first song watcher, then normal selections use the preferred quality', async t => {
+  const queries = [], online = []
+  const store = qualityStore()
+  store.settings.playback.quality = 'flac'
+  const { player, audio, sandbox, component } = createPlayer(t, {
+    useSettingsStore: () => store, getSongUrl: async hash => { online.push(hash); return { status: 1, url: `https://example.test/${hash}.flac` } }
+  })
+  let selection = 'A'
+  player.consumeOfflineSelection = entry => { const offline = entry.hash === selection; selection = null; return offline }
+  sandbox.window.electronAPI = { playlistCache: {
+    getSource: async request => {
+      queries.push([request.hash, request.quality, request.allowFallback])
+      return request.allowFallback ? cachedSource(request.hash, '128') : null
+    }, releaseSource: async () => {}
+  } }
+  component.watch.song.handler.call(player, song('A'))
+  await flush()
+  assert.equal(audio.src, 'bk-cache://media/A-128')
+  assert.deepEqual(online, [])
+  audio.pause()
+  audio.currentTime = 25
+  selection = 'A'
+  assert.equal(await player.requestSong(song('A')), true)
+  assert.equal(audio.paused, false)
+  assert.equal(audio.currentTime, 25)
+  assert.equal(await player.requestSong(song('B')), true)
+  assert.deepEqual(queries, [['A', 'flac', true], ['B', 'flac', false]])
+  assert.deepEqual(online, ['B'])
+  // Clicking the same currently online track switches to its offline copy without resetting playback.
+  audio.pause()
+  audio.currentTime = 47
+  selection = 'B'
+  assert.equal(await player.requestSong(song('B')), true)
+  assert.equal(audio.src, 'bk-cache://media/B-128')
+  assert.equal(audio.currentTime, 47)
+  assert.equal(audio.paused, false)
+  assert.deepEqual(online, ['B'])
 })
 
 test('stop, unmount and account changes return late cache leases without playing or caching them', async t => {
@@ -4629,7 +4813,11 @@ test('enabling caching or clearing it allows the same loaded song and lyrics to 
   const { player, audio, sandbox } = createPlayer(t)
   sandbox.window.electronAPI = { playlistCache: {
     getSource: async () => null, readLyrics: async () => null,
-    cacheSong: async entry => { audioRequests.push(entry.song.hash); if (enabled) storedSongs.add(entry.song.hash); return { enabled } },
+    cacheSong: async entry => {
+      audioRequests.push(entry.song.hash)
+      if (enabled) storedSongs.add(entry.song.hash)
+      return { enabled, hasLyrics: storedLyrics.has(entry.song.hash) }
+    },
     putLyrics: async entry => { lyricRequests.push(entry.hash); if (enabled) storedLyrics.add(entry.hash); return enabled ? entry.data : null }
   } }
   await player.requestSong(song('A'))
@@ -4655,15 +4843,21 @@ test('enabling caching or clearing it allows the same loaded song and lyrics to 
 test('resuming a track originally loaded offline can repopulate its retained lyrics after clear', async t => {
   const data = { status: 1, decodeContent: '[00:00.00]Cached lyrics', language: 'retained-translation' }
   const writes = []
+  let hasLyrics = true
   const { player, audio, sandbox } = createPlayer(t)
   sandbox.window.electronAPI = { playlistCache: {
     getSource: async () => cachedSource('A'), releaseSource: async () => {},
-    readLyrics: async () => data, cacheSong: async () => ({}), putLyrics: async entry => writes.push(entry)
+    readLyrics: async () => data, cacheSong: async () => ({ hasLyrics }), putLyrics: async entry => writes.push(entry)
   } }
   await player.requestSong(song('A'))
   await flush()
   assert.equal(writes.length, 0)
   assert.equal(player.currentLyricsFromCache, true)
+  audio.pause()
+  await audio.play()
+  await flush()
+  assert.equal(writes.length, 0)
+  hasLyrics = false
   audio.pause()
   await audio.play()
   await flush()
@@ -4958,7 +5152,7 @@ test('selected library lyrics take priority without leaking edited versions to o
   player.currentSong = song('A')
   player.loadedSongHash = 'A'
   player.loadedCacheSessionVersion = 0
-  player.playedCacheSongs.add('0:A')
+  player.playedCacheSongKey = '0:catalog:a'
   await player.loadLyric(player.currentSong)
   player.cachePlayedLyrics()
   await flush()
@@ -5308,10 +5502,11 @@ test('a timed-out optional cache lookup continues online and releases a late lea
   const lookup = deferred()
   const releases = []
   let expireCache
+  let cacheWait
   let urls = 0
   const { player, sandbox } = createPlayer(t, {
     setTimeout(callback, delay) {
-      if (delay === 15000 && !expireCache) { expireCache = callback; return { cacheWait: true } }
+      if (!expireCache) { cacheWait = delay; expireCache = callback; return { cacheWait: true } }
       return setTimeout(callback, delay)
     },
     getSongUrl: async () => { urls++; return { status: 1, url: 'https://example.test/A.mp3' } }
@@ -5320,6 +5515,7 @@ test('a timed-out optional cache lookup continues online and releases a late lea
     releaseSource: async lease => releases.push(lease) } }
   const loading = player.requestSong(song('A'))
   await flush()
+  assert.ok(cacheWait > 0 && cacheWait <= 250, 'a slow cache cannot delay an online request by the media timeout')
   expireCache()
   assert.equal(await loading, true)
   assert.equal(urls, 1)

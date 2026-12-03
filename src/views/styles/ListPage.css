@@ -22,6 +22,7 @@
 .list-page .section-heading h2 { font-size: var(--font-size-lg); font-weight: 600; letter-spacing: -.35px; }
 .list-page .section-heading > span { color: var(--color-text-secondary); font-size: calc(var(--font-size-xs) - 2px); }
 .list-page .song-list { position: relative; background: transparent; }
+.list-page .song-selection-toolbar { position: sticky; top: 0; z-index: 2; padding-block: 8px; background: var(--color-background); border-bottom: 1px solid var(--color-border); }
 .list-page .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 .list-page .song-list > .list-header, .list-page .song-list > .song-item { display: grid; grid-template-columns: 38px minmax(0, 1.9fr) minmax(0, .9fr) minmax(0, 1fr) 44px 92px; gap: 18px; align-items: center; padding: 12px 14px; }
 .list-page .song-list > .list-header { min-height: 44px; color: var(--color-text-secondary); font-size: calc(var(--font-size-xs) - 2px); border-block: 1px solid var(--color-border); margin-bottom: 7px; }

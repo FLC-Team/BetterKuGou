@@ -3,7 +3,7 @@
  * 凭证只用于请求身份检查，不进入展示状态、快照或日志。
  */
 export function createMusicLibrary({ api, getDirectory, getIdentity, isOnline = () => true,
-  onFavorites = () => {}, onPlaylistChanged = () => {}, getFavoriteBinding = () => null,
+  onFavorites = () => {}, onPlaylistChanged = () => {}, offlineCache, getFavoriteBinding = () => null,
   saveFavoriteBinding = () => {}, reactive = value => value }) {
   const state = reactive({ favorites: [], resource: null, loaded: false, loading: false,
     offlineSnapshot: false, error: '', pending: {}, revision: 0, playlistRevisions: {}, favoriteCandidates: [] })
@@ -13,6 +13,7 @@ export function createMusicLibrary({ api, getDirectory, getIdentity, isOnline = 
   let favoriteQueue = Promise.resolve()
   let confirmedFavorites = false
   const operations = new Map()
+  const playlistReads = new Map()
   const hashOf = song => String(song?.hash || song?.FileHash || '').toLowerCase()
   const identity = () => {
     const value = getIdentity() || {}
@@ -34,6 +35,31 @@ export function createMusicLibrary({ api, getDirectory, getIdentity, isOnline = 
     const key = String(resource.id ?? resource.globalCollectionId ?? resource.listId)
     state.playlistRevisions[key] = (state.playlistRevisions[key] || 0) + 1
     onPlaylistChanged(resource)
+  }
+  /** Share a full, revision-bound read between an active page and a confirmed offline snapshot update. */
+  function getPlaylistTracks(resource) {
+    const scope = capture()
+    const id = String(resource.id ?? resource.globalCollectionId ?? resource.listId)
+    const key = JSON.stringify([scope.generation, id, resource.listId, Boolean(resource.isOwned || resource.isFavorite), state.playlistRevisions[id] || 0])
+    if (playlistReads.has(key)) return playlistReads.get(key)
+    const task = Promise.resolve().then(() => api.getAllPlaylistTracks(resource, { signal: scope.signal }))
+      .then(rows => { requireCurrent(scope); return rows })
+      .finally(() => playlistReads.delete(key))
+    playlistReads.set(key, task)
+    return task
+  }
+  /** Commit confirmed batches before the edit resolves, then reconcile server order and destination file IDs. */
+  async function syncOfflinePlaylist(resource, songs, remove, scope) {
+    if (!offlineCache) return
+    const id = resource.id ?? resource.globalCollectionId ?? resource.listId
+    try {
+      if (!await offlineCache.has(id) || !current(scope)) return
+      if (!await offlineCache.update({ id, edit: remove ? 'remove' : 'add', songs }) || !current(scope)) return
+      const authoritative = await getPlaylistTracks(resource)
+      if (current(scope)) await offlineCache.update({ id, songs: authoritative })
+    } catch (error) {
+      if (current(scope)) offlineCache.onError(error)
+    }
   }
   function publish(songs, resource, scope) {
     requireCurrent(scope)
@@ -174,6 +200,8 @@ export function createMusicLibrary({ api, getDirectory, getIdentity, isOnline = 
       } catch (error) {
         requireCurrent(scope)
         changed(resource)
+        if (completed && !favoriteTarget) await syncOfflinePlaylist(resource, songs.slice(0, completed), remove, scope)
+        requireCurrent(scope)
         if (favoriteTarget) {
           try { await readFavorites(scope) } catch {
             requireCurrent(scope)
@@ -185,6 +213,8 @@ export function createMusicLibrary({ api, getDirectory, getIdentity, isOnline = 
       }
       requireCurrent(scope)
       changed(resource)
+      if (!favoriteTarget) await syncOfflinePlaylist(resource, songs, remove, scope)
+      requireCurrent(scope)
       if (favoriteTarget) {
         try { await readFavorites(scope) } catch (error) {
           requireCurrent(scope)
@@ -202,7 +232,7 @@ export function createMusicLibrary({ api, getDirectory, getIdentity, isOnline = 
     get canWrite() { const account = identity(); return !!(account.userId && account.token && isOnline()) },
     isFavorite: song => state.favorites.some(item => hashOf(item) === hashOf(song)),
     isFavoritePending: song => !!state.pending[`favorite:${hashOf(song)}`],
-    refreshFavorites, toggleFavorite,
+    refreshFavorites, toggleFavorite, getPlaylistTracks,
     /** Hydrate only an explicitly account-owned read snapshot; it never authorizes or triggers a write. */
     hydrateFavorites(songs, _resource, { userId } = {}) {
       const account = identity()

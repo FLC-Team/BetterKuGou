@@ -17,7 +17,7 @@
   overflow: hidden;
   pointer-events: none;
 }
-.background-motion, .background-art, .background-overlay, .background-flow { position: absolute; inset: 0; }
+.background-motion, .background-art, .background-overlay, .background-flow, .quicksand { position: absolute; inset: 0; }
 .background-image {
   display: block;
   width: 100%;
@@ -48,19 +48,35 @@
   background: radial-gradient(ellipse at 48% 65%, var(--color-primary), transparent 74%);
   opacity: calc(var(--lyric-beat, 0) * 0.28);
 }
-[data-background-motion="quicksand"] .background-flow {
-  inset: -25%;
-  background: radial-gradient(ellipse at 22% 42%, var(--color-primary), transparent 48%),
-    radial-gradient(ellipse at 76% 62%, var(--lyric-bridge-yellow), transparent 49%),
-    radial-gradient(ellipse at 53% 82%, var(--lyric-bridge-green), transparent 46%);
-  filter: blur(44px);
-  opacity: 0.48;
-  animation: lyric-quicksand 16s ease-in-out infinite alternate paused;
+/* 两层取自同一封面，柔边遮罩让两处色块以不同速度交汇。 */
+.quicksand { opacity: var(--quicksand-opacity, 0.94); }
+:is([data-background-mode="custom"], [data-background-mode="main"]) { --quicksand-opacity: 0.58; }
+[data-background-mode="frosted"] .lyric-background:has(.quicksand) {
+  --background-tint: color-mix(in srgb, var(--lyric-overlay) 72%, transparent);
 }
-.is-playing[data-background-motion="quicksand"] .background-flow { animation-play-state: running; }
-@keyframes lyric-quicksand {
-  from { transform: translate3d(-8%, -6%, 0) rotate(-12deg) scale(1.05); }
-  to { transform: translate3d(8%, 7%, 0) rotate(16deg) scale(1.28); }
+.quicksand-stream {
+  position: absolute;
+  inset: -20%;
+  animation: lyric-quicksand-drift 19s ease-in-out -4s infinite alternate paused;
+}
+.quicksand-stream + .quicksand-stream {
+  mask-image: radial-gradient(ellipse at 62% 46%, black 12%, transparent 64%);
+  animation: lyric-quicksand-eddy 13s ease-in-out -3s infinite alternate paused;
+}
+.quicksand-texture {
+  width: 100%;
+  height: 100%;
+  object-fit: fill;
+  filter: blur(clamp(28px, 5vmin, 68px)) saturate(1.24);
+}
+.is-playing .quicksand .quicksand-stream { animation-play-state: running; }
+@keyframes lyric-quicksand-drift {
+  from { transform: translate(-6%, 4%) rotate(-13deg) scale(1.06, 1.2); }
+  to { transform: translate(7%, -5%) rotate(15deg) scale(1.18, 1.05); }
+}
+@keyframes lyric-quicksand-eddy {
+  from { transform: translate(9%, -8%) rotate(155deg) scale(1.09); }
+  to { transform: translate(-12%, 10%) rotate(212deg) scale(1.26, 1.08); }
 }
 .track-background-enter-active, .track-background-leave-active { transition: opacity 280ms ease; }
 .track-background-enter-from, .track-background-leave-to { opacity: 0; }
@@ -177,7 +193,7 @@
 .return-current-lyric { position: absolute; bottom: 22px; left: 50%; z-index: 30; transform: translateX(-50%); padding: 8px 16px; border: 1px solid var(--lyric-track); border-radius: 20px; color: var(--lyric-text); background: var(--lyric-background); font-size: 12px; white-space: nowrap; }
 .return-current-lyric:hover { background: var(--lyric-active-hover); }
 .return-current-lyric:focus-visible { outline: 2px solid var(--lyric-text); outline-offset: 3px; }
-.track-lyrics { position: absolute; inset: 0; }
+.track-lyrics { --lyric-inline-padding: 20px; position: absolute; inset: 0; }
 .lyric-loading { position: absolute; inset: 0; display: grid; place-items: center; color: var(--lyric-text-muted); font-size: 14px; letter-spacing: 0.12em; }
 
 /* 只在内容层切歌，歌词行的纵向定位和逐字高亮继续独立更新。 */
@@ -225,7 +241,7 @@
   transform: translate3d(var(--track-out-x, 0px), var(--track-out-y, -16px), 0) scale(var(--track-out-scale, 1));
 }
 .lyric-line {
-  padding: 3px 20px;
+  padding: 3px var(--lyric-inline-padding);
   margin: 0;
   font-size: var(--base-font-size);
   text-align: var(--fullscreen-lyric-alignment, center);
@@ -244,26 +260,65 @@
 @media (prefers-reduced-motion: reduce) { .romanization-lyric { animation: none; } }
 .karaoke-char { display: inline-block; vertical-align: baseline; white-space: pre; font-weight: 500; text-rendering: optimizeLegibility; -webkit-font-smoothing: antialiased; }
 .karaoke-char[data-fill-state="singing"] { background: linear-gradient(90deg, var(--lyric-accent) var(--fill-progress, 0%), var(--lyric-pending) var(--fill-progress, 0%)); background-clip: text; -webkit-background-clip: text; -webkit-text-fill-color: transparent; }
-/* 桥段是一小段光点编舞；外层只定位，避免与手动浏览、歌词滚动争用 transform。 */
-.bridge-indicator { position: absolute; top: 50%; left: 50%; z-index: 20; width: min(180px, 72%); height: var(--bridge-height); color: var(--bridge-color); pointer-events: none; }
-.bridge-body { position: relative; width: 100%; height: 100%; }
-.bridge-choreography { position: absolute; top: 50%; left: 50%; width: 160px; height: 100%; transform: translate(-50%, -50%); }
-.bridge-wave { position: relative; height: calc(100% - 14px); transform: scale(var(--bridge-scale)); }
-.bridge-particle { position: absolute; top: calc(50% - 2px); left: calc(50% - 2px); width: 4px; height: 4px; border-radius: 4px; background: currentColor; }
-.bridge-aura { position: absolute; inset: 2px 12px; border-radius: 50%; background: radial-gradient(ellipse, currentColor, transparent 72%); filter: blur(6px); }
-.bridge-caption { display: flex; align-items: center; justify-content: center; gap: 9px; height: 14px; color: var(--lyric-text-secondary); font-size: 10px; line-height: 1; letter-spacing: 0.18em; }
-.bridge-caption-divider { width: 2px; height: 2px; border-radius: 50%; background: currentColor; opacity: 0.5; }
-.bridge-countdown { min-width: 3.4em; font-variant-numeric: tabular-nums; letter-spacing: 0.06em; }
-.bridge-still { display: none; height: calc(100% - 14px); align-items: center; justify-content: center; gap: 12px; }
-.bridge-still span { width: 5px; height: 5px; border-radius: 50%; background: var(--lyric-text); opacity: 0.25; }
-.bridge-still span.filled { opacity: 0.9; }
-.bridge-morph-enter-active { transition: opacity 0.4s ease; }
-.bridge-morph-leave-active { transition: opacity 0.32s ease; }
-.bridge-morph-enter-active .bridge-body { transition: transform 0.4s cubic-bezier(0.22, 1, 0.36, 1); }
-.bridge-morph-leave-active .bridge-body { transition: transform 0.32s cubic-bezier(0.4, 0, 1, 1); }
+/* 外层跟随歌词定位，短线在固定宽度内舒展，标签与时间始终留在原位。 */
+.bridge-indicator {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  z-index: 20;
+  display: grid;
+  justify-items: var(--fullscreen-lyric-alignment, center);
+  width: 100%;
+  padding-inline: var(--lyric-inline-padding);
+  pointer-events: none;
+}
+.bridge-body {
+  display: inline-flex;
+  align-items: center;
+  gap: 12px;
+  color: var(--lyric-text-secondary);
+  font-size: 12px;
+  line-height: 1.5;
+  white-space: nowrap;
+}
+.bridge-label { font-weight: 500; letter-spacing: 0.08em; }
+.bridge-countdown { color: var(--lyric-text-muted); font-variant-numeric: tabular-nums; }
+.bridge-meter {
+  --mark-width: calc(4px + 12px * var(--bridge-open, 1));
+  --meter-position: var(--bridge-progress, var(--bridge-public-progress));
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  width: 56px;
+}
+.bridge-mark {
+  --mark-index: 0;
+  --mark-tint: var(--lyric-bridge-green);
+  width: var(--mark-width);
+  height: 4px;
+  overflow: hidden;
+  border-radius: 2px;
+  background: color-mix(in srgb, var(--lyric-track) 70%, var(--lyric-text-secondary));
+}
+.bridge-mark:nth-child(2) { --mark-index: 1; --mark-tint: var(--lyric-bridge-yellow); }
+.bridge-mark:nth-child(3) { --mark-index: 2; --mark-tint: var(--lyric-bridge-red); }
+.bridge-mark::after {
+  content: '';
+  display: block;
+  width: 100%;
+  height: 100%;
+  border-radius: inherit;
+  background: color-mix(in srgb, var(--lyric-text) 72%, var(--mark-tint));
+  transform: translateX(calc((clamp(0, var(--meter-position) * 3 - var(--mark-index), 1) - 1) * 100%));
+}
+.bridge-morph-enter-active { transition: opacity 260ms ease-out; }
+.bridge-morph-leave-active { transition: opacity 180ms ease-in; }
+.bridge-morph-enter-active .bridge-body { transition: transform 260ms ease-out; }
+.bridge-morph-leave-active .bridge-body { transition: transform 180ms ease-in; }
 .bridge-morph-enter-from, .bridge-morph-leave-to { opacity: 0; }
-.bridge-morph-enter-from .bridge-body { transform: translateY(10px) scale(0.82); }
-.bridge-morph-leave-to .bridge-body { transform: translateY(-12px) scale(0.92); }
+.bridge-morph-enter-from .bridge-body { transform: translateY(3px); }
+.bridge-morph-leave-to .bridge-body { transform: translateY(-3px); }
 
 @media (max-height: 600px) {
   .lyric-view { --album-size: clamp(120px, 30vh, 190px); }
@@ -293,10 +348,9 @@
   .bridge-indicator, .bridge-body, .track-switch-status { transition: none !important; }
   .track-background-enter-active, .track-background-leave-active { transition: none; }
   [data-background-motion="beat"] .background-motion { transform: none; }
-  [data-background-motion="quicksand"] .background-flow { animation: none; }
+  .quicksand .quicksand-stream { animation: none; }
   .bridge-body { transform: none !important; }
-  .bridge-wave { display: none; }
-  .bridge-still { display: flex; }
+  .bridge-meter { --mark-width: 16px; --meter-position: var(--bridge-public-progress); }
 }
 /* State feedback stays inside controls, separate from track/lyric transforms. */
 .control-state-stage { display: grid; place-items: center; }

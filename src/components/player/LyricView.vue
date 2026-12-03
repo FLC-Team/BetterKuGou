@@ -10,7 +10,14 @@
             <img v-else :src="backgroundUrl" class="background-image" alt="" draggable="false" />
           </div>
         </Transition>
-        <div class="background-flow"></div>
+        <div v-if="backgroundMotion === 'beat'" class="background-flow"></div>
+        <Transition name="track-background">
+          <div v-if="backgroundMotion === 'quicksand' && coverUrl" :key="coverUrl" class="quicksand">
+            <div v-for="layer in 2" :key="layer" class="quicksand-stream">
+              <ArtworkCover image-only loading="eager" :src="coverUrl" alt="" class="quicksand-texture" />
+            </div>
+          </div>
+        </Transition>
       </div>
       <div class="background-overlay"></div>
     </div>
@@ -222,8 +229,7 @@
             <div v-if="line.translation" class="translation-stage" :class="{ 'is-visible': showTranslation }" :aria-hidden="!showTranslation"><div class="translation-clip"><div class="translation-lyric">{{ line.translation }}</div></div></div>
           </div>
 
-          <!-- 外层随歌词浏览定位，内层由歌曲时间驱动展开与收拢。 -->
-          <Transition name="bridge-morph" @before-enter="updateBridgeAnimation">
+          <Transition name="bridge-morph" @before-enter="updateBridgeAnimation" @before-leave="retireTrackLayer">
             <div 
               v-if="lyrics && isBridgeActive && bridgeInfo"
               :key="`${lyricContentKey}:${bridgeInfo.startTime}:${bridgeInfo.endTime}`"
@@ -238,20 +244,11 @@
               aria-valuemax="100"
             >
               <div class="bridge-body" aria-hidden="true">
-                <div class="bridge-choreography">
-                  <div class="bridge-wave">
-                    <span class="bridge-aura"></span>
-                    <span v-for="index in 21" :key="index" class="bridge-particle"></span>
-                  </div>
-                  <div class="bridge-still">
-                    <span v-for="step in 3" :key="step" :class="{ filled: bridgeProgress >= (step - 1) * 100 / 3 }"></span>
-                  </div>
-                  <div class="bridge-caption">
-                    <span>{{ bridgeInfo.startLyricIndex === -1 ? '前奏' : '间奏' }}</span>
-                    <span class="bridge-caption-divider"></span>
-                    <span class="bridge-countdown">{{ formatTime(bridgeRemainingSeconds) }}</span>
-                  </div>
-                </div>
+                <span class="bridge-label">{{ bridgeInfo.startLyricIndex === -1 ? '前奏' : '间奏' }}</span>
+                <span class="bridge-meter">
+                  <span v-for="mark in 3" :key="mark" class="bridge-mark"></span>
+                </span>
+                <span class="bridge-countdown">{{ formatTime(bridgeRemainingSeconds) }}</span>
               </div>
             </div>
           </Transition>

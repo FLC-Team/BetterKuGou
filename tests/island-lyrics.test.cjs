@@ -60,6 +60,12 @@ function islandFixture(t, platform = 'linux') {
       this.destroyed = false
       this.shows = 0
       this.focuses = 0
+      this.focused = false
+      this.visibleBlurs = 0
+      this.hidden = options.show === false
+      this.focusable = options.focusable !== false
+      this.skipTaskbar = options.skipTaskbar === true
+      this.focusableCalls = []
       this.messages = []
       this.webContents = Object.assign(new EventEmitter(), {
         mainFrame: {}, send: (...args) => this.messages.push(args),
@@ -79,13 +85,21 @@ function islandFixture(t, platform = 'linux') {
     showInactive() { this.hidden = false; this.shows++; this.emit('show') }
     hide() { this.hidden = true; this.emit('hide') }
     isVisible() { return !this.hidden }
-    focus() { this.focuses++ }
+    isFocused() { return this.focused }
+    focus() { this.focuses++; this.focused = true }
+    blur() { if (this.isVisible()) this.visibleBlurs++; this.focused = false }
     getBounds() { return { ...this.bounds } }
     setBounds(bounds) { this.bounds = { ...bounds }; this.emit('resize') }
     setPosition(x, y) { this.bounds.x = x; this.bounds.y = y }
     setSize(width, height) { this.bounds.width = width; this.bounds.height = height }
     setIgnoreMouseEvents(value, options) { this.ignoresMouse = value; this.mouseOptions = options }
-    setFocusable(value) { this.focusable = value }
+    isFocusable() { return this.focusable }
+    setFocusable(value) {
+      this.focusableCalls.push({ value, visible: this.isVisible() })
+      this.focusable = value
+      if (platform === 'win32') this.skipTaskbar = !value
+    }
+    setSkipTaskbar(value) { this.skipTaskbar = value }
     setOpacity(value) { this.opacity = value }
     setAlwaysOnTop() {}
     setVisibleOnAllWorkspaces() {}
@@ -607,6 +621,53 @@ test('island preload exposes fixed validated operations and independently dispos
     api[method](null)()
     ipc.removeListener(name, other)
   }
+})
+
+test('Windows island session checkpoints leave native focus alone in docked and floating modes', async t => {
+  const fixture = islandFixture(t, 'win32')
+  fixture.update({ islandLyrics: { mode: 'mainland', autoHide: false } })
+  const win = await fixture.open()
+  const checkpoint = time => fixture.update({ session: { playbackState: { currentTime: time } } })
+  assert.equal(win.options.focusable, false)
+  assert.equal(win.isVisible(), true)
+  assert.equal(win.skipTaskbar, true)
+  const shows = win.shows
+  for (const time of [5, 10, 15]) checkpoint(time)
+  assert.deepEqual(win.focusableCalls, [])
+  assert.equal(win.shows, shows)
+
+  fixture.update({ islandLyrics: { mode: 'floating' } })
+  checkpoint(20)
+  assert.equal(win.isFocusable(), true)
+  assert.equal(win.isVisible(), true)
+  assert.equal(win.skipTaskbar, true)
+  fixture.update({ islandLyrics: { mode: 'mainland' } })
+  checkpoint(25)
+  assert.equal(win.isFocusable(), false)
+  assert.equal(win.isVisible(), true)
+  assert.equal(win.skipTaskbar, true)
+  assert.equal(win.focuses, 0)
+  assert.equal(win.visibleBlurs, 0, 'blurring a visible background window can also change the Windows foreground')
+  assert.deepEqual(win.focusableCalls, [{ value: true, visible: false }, { value: false, visible: false }])
+})
+
+test('Linux keeps the floating keyboard target and releases its focus when docked', async t => {
+  const fixture = islandFixture(t, 'linux')
+  fixture.update({ islandLyrics: { mode: 'mainland' } })
+  const win = await fixture.open()
+  assert.equal(win.options.focusable, true)
+  fixture.update({ islandLyrics: { mode: 'floating' } })
+  fixture.update({ islandLyrics: { mode: 'mainland' } })
+  assert.equal(win.visibleBlurs, 0, 'docking an inactive island must leave the active window alone')
+  fixture.update({ islandLyrics: { mode: 'floating' } })
+  win.focus()
+  fixture.update({ session: { playbackState: { currentTime: 5 } } })
+  assert.equal(win.isFocused(), true)
+  fixture.update({ islandLyrics: { mode: 'mainland' } })
+  assert.equal(win.isFocused(), false)
+  assert.equal(win.visibleBlurs, 1)
+  assert.equal(win.isFocusable(), true)
+  assert.deepEqual(win.focusableCalls, [])
 })
 
 test('top docking uses display bounds, selected screens and scaled native opacity without moving to the taskbar work area', async t => {

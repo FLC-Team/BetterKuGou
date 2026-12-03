@@ -4,7 +4,7 @@ const { createAudioEffectsMedia } = require('./audioEffectsMedia')
 
 /** Register a fixed capability surface; native paths and process handles stay in the main process. */
 function createAudioEffectsIntegration({ app, ipcMain, protocol, utilityProcess, MessageChannelMain, dialog,
-  getMainWindow, isMainWindowSender, isQuitting, getSettings, setSettings, logger }) {
+  getMainWindow, isMainWindowSender, isQuitting, getSettings, setSettings, logger, canCapturePlayback }) {
   const nativeDirectory = app.isPackaged ? path.join(process.resourcesPath, 'audio-effects', `${process.platform}-${process.arch}`)
     : path.join(app.getAppPath(), 'native', 'audio-effects', 'bin', `${process.platform}-${process.arch}`)
   const service = createAudioEffectsService({
@@ -15,7 +15,7 @@ function createAudioEffectsIntegration({ app, ipcMain, protocol, utilityProcess,
     utilityProcess, logger, persistConfig: audioEffects => setSettings({ audioEffects }),
     onStatus: state => { const window = getMainWindow(); if (!isQuitting() && window && !window.isDestroyed()) window.webContents.send('audio-effects:status', state) }
   })
-  const media = createAudioEffectsMedia()
+  const media = createAudioEffectsMedia({ canCapturePlayback })
   let directorySelection = false, connectionEpoch = 0, lifetimeEpoch = 0
   const channels = []
   function handle(operation, action) {
@@ -56,6 +56,7 @@ function createAudioEffectsIntegration({ app, ipcMain, protocol, utilityProcess,
   })
   protocol.handle('bk-audio', request => media.handleRequest(request))
   return {
+    openCacheStream: media.openCacheStream,
     initialize: () => service.initialize(getSettings().audioEffects),
     configure: settings => service.configure(settings.audioEffects),
     reset() { ++connectionEpoch; ++lifetimeEpoch; media.dispose(); void service.releaseAudio().catch(failure => logger.warn('audio-effects', '释放播放连接失败', failure)) },

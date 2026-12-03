@@ -200,11 +200,10 @@ test('unavailable music preserves current playback, repeats its notice and exclu
 test('multi-select keeps original song rights and isolates cloud entries from different accounts', () => {
   const songs = [{ hash: 'same', source: 'cloud', sourceUserId: 'a', fileid: 1, privilege: 8 },
     { hash: 'same', source: 'cloud', sourceUserId: 'b', fileid: 1, privilege: 9 }]
-  const { view } = fixture('src/components/common/LibrarySongs.vue', {}, { songs })
+  const { view } = fixture('src/components/common/LibrarySongs.vue', {}, { songs, showToolbar: true })
   view.selectSong(songs[0], 0, true)
   assert.equal(view.selectedSongs.length, 0, 'selection is unavailable until explicit batch mode')
-  view.startSelection()
-  view.selectSong(songs[0], 0, true)
+  view.startSelection(songs[0], 0)
   assert.deepEqual(plain(view.selectedSongs), [songs[0]])
   view.selectAll(true)
   assert.equal(view.selectedSongs[1], songs[1])

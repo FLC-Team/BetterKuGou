@@ -18,7 +18,7 @@ function parseByteRange(header, size) {
 }
 
 /** Serve only a previously granted resource; no caller-controlled path is interpreted. */
-function createMediaResponse(request, resource, onClose = () => {}) {
+function createMediaResponse(request, resource, onClose = () => {}, onFirstBytes = () => {}) {
   const method = request.method || 'GET'
   if (!['GET', 'HEAD'].includes(method)) return new Response(null, { status: 405, headers: { Allow: 'GET, HEAD' } })
   const range = parseByteRange(request.headers?.get?.('range'), resource.size)
@@ -37,9 +37,10 @@ function createMediaResponse(request, resource, onClose = () => {}) {
   if (method === 'HEAD') return new Response(null, { status: range ? 206 : 200, headers })
   const stream = fs.createReadStream(resource.path, { start, end })
   let closed = false
-  const finish = () => { if (!closed) { closed = true; onClose() } }
+  const finish = error => { if (!closed) { closed = true; onClose(error) } }
   stream.once('close', finish)
   stream.once('error', finish)
+  stream.once('data', onFirstBytes)
   return new Response(Readable.toWeb(stream), { status: range ? 206 : 200, headers })
 }
 

@@ -58,7 +58,7 @@
           </div>
 
           <div class="col-title">
-            <ArtworkCover :src="song.imgurl || song.album_img || ''" class="song-cover" />
+            <ArtworkCover :src="song.imgurl || song.album_img || ''" class="song-cover" viewport />
             <div class="song-info">
               <div class="song-title-line">
                 <SongTitle class="song-name" :song="song" @search="$emit('search', $event)" @play="handlePlay" :title="song.songname || song.filename || '未知歌曲'">{{ song.songname || song.filename }}</SongTitle>

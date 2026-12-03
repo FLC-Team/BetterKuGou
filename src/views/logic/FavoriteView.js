@@ -16,6 +16,7 @@ import { useSettingsStore } from '../../stores/settingsStore.js'
 import { filterSongs, getSongSearchKeyword } from '../../utils/songMetadata.js'
 import { callPlaylistCache } from '../../utils/playlistCache.js'
 import { cloneDeep } from '../../utils/objectUtils.js'
+import { holdSongToSelect, toggleSongOnRowClick } from '../../utils/songSelectionPress.js'
 
 // 引入图标
 import nextplayIcon from '../../assets/icons/nextplay.svg'
@@ -72,18 +73,31 @@ export default {
       favoriteList: [],
       selectionMode: false,
       selectedIndices: [],
+      cancelSelectionPress: null,
+      selectionOrigin: null,
       searchQuery: '',
       favoritePlaylistId: null, // 收藏歌单的 ID
       contextMenuVisible: false,
       contextMenuPosition: { x: 0, y: 0 },
       currentContextSong: null,
       sortOrder: 'none', // 排序状态: 'none', 'asc', 'desc'
+      sortPreferenceError: '',
       lastRequestedSong: null,
       nextplayIcon: nextplayIcon
     }
   },
   computed: {
     isPlaylistView() { return this.playlistId != null },
+    /** 全局歌单可跨入口识别，本账号的目录 ID 使用独立的命名空间。 */
+    playlistKey() {
+      if (!this.isPlaylistView) return 'favorites'
+      const resource = this.playlistResource
+      if (resource?.globalCollectionId != null) return `global:${resource.globalCollectionId}`
+      if (resource?.source === 'owned' || resource?.source === 'favorite' || resource?.isOwned) {
+        return `owned:${resource.listId ?? this.playlistId}`
+      }
+      return `global:${this.playlistId}`
+    },
     playlistRevision() {
       const resource = this.playlistResource
       const key = resource?.id ?? resource?.globalCollectionId ?? resource?.listId ?? this.playlistId
@@ -205,7 +219,7 @@ export default {
     playlistRevision() {
       if (this.isActive && this.playlistNeedsRefresh) this.loadFavorites(true)
     },
-    playlistId() { this.finishSelection(); this.loadFavorites() },
+    playlistKey() { this.finishSelection(); this.loadFavorites() },
     playlistsLoaded(ready) {
       if (ready && !this.loaded) this.loadFavorites()
     },
@@ -219,6 +233,7 @@ export default {
   activated() {
     this.$nextTick(() => setListMotionActive(this.$refs?.songList?.$el, true))
     this.isActive = true
+    if (this.loaded && this.requestScope && this.hasCurrentScope(this.requestScope)) this.restoreSortOrder()
     if (this.playlistNeedsRefresh) this.loadFavorites(true)
     else if (this.loaded && !this.loadPromise && this.offlineCacheAvailable) this.touchPlaylistSnapshot()
     else this.loadFavorites()
@@ -231,6 +246,7 @@ export default {
   },
   beforeUnmount() {
     this.isDisposed = true
+    this.finishSelection()
     this.requestGeneration += 1
     this.loadPromise = null
     clearTimeout(this.playSongTimer)
@@ -248,11 +264,10 @@ export default {
         token: localStorage.getItem('kugou_token')
       }
     },
-    playlistKey() { return this.playlistId == null ? 'favorites' : `playlist:${this.playlistId}` },
     hasCurrentScope(scope) {
       const identity = this.readIdentity()
       return (this.isPublicPlaylist || (!!scope.userid && !!scope.token)) && scope.userid === identity.userid &&
-        scope.token === identity.token && scope.playlistKey === this.playlistKey()
+        scope.token === identity.token && scope.playlistKey === this.playlistKey
     },
     isCurrentRequest(generation, scope) {
       return !this.isDisposed && generation === this.requestGeneration && this.hasCurrentScope(scope)
@@ -262,11 +277,12 @@ export default {
     loadFavorites(force = false) {
       if (this.isDisposed) return Promise.resolve()
       const identity = this.readIdentity()
-      const playlistKey = this.playlistKey()
+      const playlistKey = this.playlistKey
       const previous = this.requestScope
       if (!previous || previous.userid !== identity.userid || previous.token !== identity.token || previous.playlistKey !== playlistKey) {
         this.requestGeneration += 1
         this.requestScope = { ...identity, playlistKey }
+        this.restoreSortOrder()
         this.loadPromise = null
         this.loading = false
         this.loaded = false
@@ -322,7 +338,7 @@ export default {
             this.applyCloudFavorites()
           } else {
             const resource = this.playlistResource || { id: this.playlistId, globalCollectionId: this.playlistId }
-            const songs = await getAllPlaylistTracks(resource)
+            const songs = await (this.musicLibrary.getPlaylistTracks?.(resource) ?? getAllPlaylistTracks(resource))
             if (!this.isCurrentRequest(generation, scope) || revision !== this.playlistRevision) return
             this.favoritePlaylistId = resource.id
             this.favoriteList = songs.map((song, index) => ({ ...song, index: index + 1 }))
@@ -458,8 +474,8 @@ export default {
       const generation = this.requestGeneration
       if (!scope || this.favoritePlaylistId == null || !this.hasCurrentScope(scope) || this.isDisposed) return
       try {
-        const snapshot = await callPlaylistCache('readPlaylist', this.favoritePlaylistId)
-        if (!snapshot && this.isCurrentRequest(generation, scope)) this.persistPlaylistSnapshot(scope)
+        const present = await callPlaylistCache('touchPlaylist', this.favoritePlaylistId)
+        if (present === false && this.isCurrentRequest(generation, scope)) this.persistPlaylistSnapshot(scope)
       } catch (error) {
         if (this.isCurrentRequest(generation, scope)) logger.warn('FavoriteView', '更新歌单最近访问失败', { name: error?.name })
       }
@@ -555,11 +571,29 @@ export default {
       try { await this.musicLibrary.bindFavorites(resource); this.applyCloudFavorites() }
       catch (error) { this.errorMessage = error.message || '绑定失败，请重试' }
     },
-    startSelection() { this.selectedIndices = []; this.selectionMode = true },
+    beginSelectionPress(event, song) {
+      if (this.selectionMode || event.repeat) return
+      this.cancelSelectionPress?.()
+      this.cancelSelectionPress = holdSongToSelect(event, row => this.startSelection(song, row))
+    },
+    startSelection(song, row) {
+      if (!this.filteredFavoriteList.includes(song)) return
+      this.selectionOrigin = row
+      this.selectedIndices = [song.index]
+      this.selectionMode = true
+      this.$nextTick(() => row?.querySelector('input[type=checkbox]')?.focus({ preventScroll: true }))
+    },
+    handleSelectionClick(event, song) {
+      toggleSongOnRowClick(event, () => this.toggleSelected(song, !this.selectedIndices.includes(song.index)))
+    },
     finishSelection(restoreFocus = false) {
+      this.cancelSelectionPress?.()
+      this.cancelSelectionPress = null
+      const origin = this.selectionOrigin
+      this.selectionOrigin = null
       this.selectedIndices = []
       this.selectionMode = false
-      if (restoreFocus) this.$nextTick(() => this.$refs?.selectionToggle?.focus())
+      if (restoreFocus) this.$nextTick(() => (origin?.isConnected ? origin.querySelector('.song-name') : this.$refs?.playlistSearch)?.focus({ preventScroll: true }))
     },
     selectAll(checked) {
       if (this.selectionMode) this.selectedIndices = checked ? this.filteredFavoriteList.map(song => song.index) : []
@@ -729,7 +763,25 @@ export default {
       if (id || name) this.$emit('navigate', 'album', { id, name })
     },
 
-    // 切换排序顺序
+    /** 收藏快捷入口与账号目录里有明确收藏标记的歌单共用排序偏好。 */
+    sortStorageKey() {
+      const { userid, playlistKey } = this.requestScope
+      const owner = userid ? `user:${encodeURIComponent(userid)}` : 'guest'
+      const key = this.playlistResource?.isFavorite && !this.isPublicPlaylist ? 'favorites' : playlistKey
+      return `betterkugou_playlist_sort_v1:${owner}:${key}`
+    },
+    restoreSortOrder() {
+      this.sortPreferenceError = ''
+      try {
+        const order = localStorage.getItem(this.sortStorageKey())
+        this.sortOrder = order === 'asc' || order === 'desc' ? order : 'none'
+      } catch (error) {
+        this.sortOrder = 'none'
+        this.sortPreferenceError = '无法读取本机保存的歌单排序，已使用原始顺序。'
+        logger.warn('FavoriteView', '读取本机歌单排序失败', { name: error?.name })
+      }
+    },
+    /** 只有手动切换才写入本机偏好，恢复及刷新不覆盖其他歌单。 */
     toggleSortOrder() {
       if (this.sortOrder === 'none') {
         this.sortOrder = 'asc'
@@ -737,6 +789,16 @@ export default {
         this.sortOrder = 'desc'
       } else {
         this.sortOrder = 'none'
+      }
+      if (!this.requestScope || !this.hasCurrentScope(this.requestScope)) return
+      try {
+        const key = this.sortStorageKey()
+        if (this.sortOrder === 'none') localStorage.removeItem(key)
+        else localStorage.setItem(key, this.sortOrder)
+        this.sortPreferenceError = ''
+      } catch (error) {
+        this.sortPreferenceError = '歌单排序已切换，但未能保存到本机。'
+        logger.warn('FavoriteView', '保存本机歌单排序失败', { name: error?.name })
       }
     }
   }

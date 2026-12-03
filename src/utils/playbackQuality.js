@@ -10,6 +10,14 @@ export function normalizePlaybackQuality(value) {
   return PLAYBACK_QUALITY_OPTIONS.some(option => option.value === value) ? value : '128'
 }
 
+/** Map confirmed source properties to the cache comparison tiers without assuming the requested quality was delivered. */
+export function confirmedCacheQuality(quality) {
+  if (['flac', 'wav', 'ape', 'alac'].includes(quality?.format)) return 'flac'
+  if (quality?.bitrate >= 320) return '320'
+  if (quality?.bitrate > 0) return '128'
+  return null
+}
+
 /** 读取当前音源的响应元数据；缺少格式时仅检查实际播放地址的文件扩展名，不推断码率或请求档位。 */
 export function readPlaybackQuality(response) {
   const formats = ['mp3', 'flac', 'wav', 'ape', 'alac', 'aac', 'm4a', 'ogg', 'opus', 'wma']

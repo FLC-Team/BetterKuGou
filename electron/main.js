@@ -550,7 +550,7 @@ function getIslandLyricService() {
   if (!islandLyricService) {
     const { createIslandLyricService } = require('./services/islandLyricService')
     islandLyricService = createIslandLyricService({
-      BrowserWindow, screen, logger, platform: process.platform,
+      BrowserWindow, screen, logger, platform: process.platform, setLyricWindowFocusable,
       preload: path.join(__dirname, 'preload.js'), page: path.join(__dirname, 'islandLyric.html'),
       isQuitting: () => isQuitting, onReady: replayIslandLyrics,
       onCloseRequest: () => { void runIslandTrayAction(() => saveIslandEnabled(false)) },
@@ -711,8 +711,18 @@ function desktopPlaybackSnapshot() {
     available: mainWindowReady && currentTrack.title !== '暂无播放' && !isQuitting && !installPreparation }
 }
 
+/** Electron 32 在 Windows 上设置可聚焦性时会激活下一扇可见窗口，并改写任务栏登记。
+ * 只在锁定或模式变化时调用，先隐藏原生窗口，交给歌词显隐策略决定是否无焦点恢复。 */
+function setLyricWindowFocusable(win, focusable) {
+  const temporarilyHidden = process.platform === 'win32' && win.isVisible()
+  if (temporarilyHidden) win.hide()
+  win.setFocusable(focusable)
+  if (process.platform === 'win32' && focusable) win.setSkipTaskbar(true)
+  return temporarilyHidden
+}
+
 /** Apply native visibility, opacity and the single unlock hotspot without changing persisted preferences. */
-function updateDesktopLyricPolicy() {
+function updateDesktopLyricPolicy(temporarilyHidden = false) {
   const win = desktopLyricWindow
   const state = win && desktopWindowStates.get(win)
   if (!win || win.isDestroyed() || !state?.loaded || state.closing || isQuitting) return
@@ -742,6 +752,8 @@ function updateDesktopLyricPolicy() {
   if (previous?.ignoreMouse !== policy.ignoreMouse) win.setIgnoreMouseEvents?.(policy.ignoreMouse, { forward: true })
   if (previous?.hidden !== policy.hidden) {
     win.webContents.send('desktop-lyric:runtime-state', { hidden: policy.hidden })
+  }
+  if (previous?.hidden !== policy.hidden || (temporarilyHidden && !policy.hidden)) {
     if (policy.hidden) win.hide?.()
     else if (win.showInactive) win.showInactive()
     else win.show()
@@ -796,23 +808,23 @@ function replayDesktopLyrics() {
 function createDesktopLyricWindow() {
   if (isQuitting) return null
   if (desktopLyricWindow && !desktopLyricWindow.isDestroyed()) return desktopLyricWindow
-  let saved = lastDesktopBounds
-  if (!saved) {
-    try { saved = getSettings().desktopLyrics?.bounds } catch (error) {
-      logger.trace('main', '桌面歌词使用初始位置，等待设置就绪', error)
-    }
+  let savedPreferences
+  try { savedPreferences = getSettings().desktopLyrics } catch (error) {
+    logger.trace('main', '桌面歌词使用默认窗口设置，等待设置就绪', error)
   }
+  const saved = lastDesktopBounds ?? savedPreferences?.bounds
+  const locked = savedPreferences?.locked === true
   const win = new BrowserWindow({
     ...getDesktopLyricBounds(saved), minWidth: 420, minHeight: 180,
     frame: false, transparent: true, alwaysOnTop: true, skipTaskbar: true,
     // 透明窗口使用界面缩放手柄，避免平台原生 resize 破坏透明背景。
-    resizable: false, movable: true, minimizable: false, maximizable: false,
-    closable: true, focusable: true, show: false,
+    resizable: false, movable: !locked, minimizable: false, maximizable: false,
+    closable: true, focusable: !locked, show: false,
     webPreferences: { preload: path.join(__dirname, 'preload.js'), nodeIntegration: false,
       contextIsolation: true, backgroundThrottling: false }
   })
   desktopLyricWindow = win
-  const state = { loaded: false, closing: false, resize: null, resolve: null, timeout: null }
+  const state = { loaded: false, closing: false, locked, resize: null, resolve: null, timeout: null }
   state.ready = new Promise(resolve => { state.resolve = resolve })
   desktopWindowStates.set(win, state)
   const finish = (success) => { clearTimeout(state.timeout); state.resolve(success) }
@@ -964,14 +976,15 @@ function syncDesktopLyricSettings(settings) {
   const { bounds: _bounds, ...display } = normalizeDesktopLyrics(value)
   const preferences = { ...display, showTranslation: settings?.playback?.showTranslation !== false }
   const windowState = desktopWindowStates.get(desktopLyricWindow)
-  if (windowState) {
+  windowState.preferences = preferences
+  let temporarilyHidden = false
+  if (windowState.locked !== preferences.locked) {
     windowState.locked = preferences.locked
-    windowState.preferences = preferences
     if (preferences.locked) windowState.resize = null
+    desktopLyricWindow.setMovable(!preferences.locked)
+    temporarilyHidden = setLyricWindowFocusable(desktopLyricWindow, !preferences.locked)
   }
-  desktopLyricWindow.setMovable?.(!preferences.locked)
-  desktopLyricWindow.setFocusable?.(!preferences.locked)
-  updateDesktopLyricPolicy()
+  updateDesktopLyricPolicy(temporarilyHidden)
   const custom = settings?.custom
   const hasDesktopStyles = Array.isArray(custom?.themePackages) && custom.themePackages.some(theme => theme?.id === custom.theme && theme.desktopCss)
   // Ordinary preference/session broadcasts must not briefly remove an active appearance sheet.
@@ -1049,6 +1062,7 @@ function initializeAudioEffects() {
   const { createAudioEffectsIntegration } = require('./services/audioEffectsIntegration')
   audioEffectsIntegration = createAudioEffectsIntegration({ app, ipcMain, protocol, utilityProcess, MessageChannelMain,
     dialog, getMainWindow: () => mainWindow, isMainWindowSender, isQuitting: () => isQuitting,
+    canCapturePlayback: identity => playlistCacheService?.canCapturePlayback(identity) === true,
     getSettings, setSettings, logger })
   void audioEffectsIntegration.initialize().catch(error => logger.error('audio-effects', '初始化音频效果失败', error))
 }
@@ -1095,6 +1109,7 @@ function initializePlaylistCacheService() {
       ? path.join(process.resourcesPath, 'playlist-cache', 'playlistCacheWorker.cjs')
       : path.join(app.getAppPath(), 'electron', 'services', 'playlistCacheWorker.cjs'),
     cacheRoot: getSettings().download.offlineCachePath || path.join(app.getPath('userData'), 'offline-playlists'),
+    openPlaybackStream: (leaseId, url, size, identity) => audioEffectsIntegration?.openCacheStream(leaseId, url, size, identity),
     logger,
     onState: (state) => {
       if (!isQuitting && mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('playlist-cache:state', state)
@@ -1222,9 +1237,10 @@ ipcMain.handle('playlist-cache:choose-directory', async (event) => {
 
 for (const [channel, method] of Object.entries({
   'set-session': 'setSession', 'get-state': 'getState', 'read-playlist': 'readPlaylist',
+  'touch-playlist': 'touchPlaylist', 'update-playlist': 'updatePlaylist', 'list-songs': 'listSongs', 'remove-song': 'removeSong', 'invalidate-source': 'invalidateSource',
   'put-playlist': 'putPlaylist', 'remove-playlist': 'removePlaylist', 'cache-song': 'cacheSong', 'get-source': 'getSource',
   'release-source': 'releaseSource', 'read-lyrics': 'readLyrics', 'put-lyrics': 'putLyrics',
-  'get-artwork': 'getArtwork', 'cache-artwork': 'cacheArtwork', pause: 'pause', resume: 'resume',
+  'get-artwork': 'getArtwork', 'get-artwork-for-display': 'getArtworkForDisplay', 'cache-artwork': 'cacheArtwork', pause: 'pause', resume: 'resume',
   retry: 'retry', 'retry-network': 'retryNetwork', clear: 'clear'
 })) {
   ipcMain.handle(`playlist-cache:${channel}`, (event, argument) => {

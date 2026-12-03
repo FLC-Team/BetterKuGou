@@ -25,7 +25,7 @@
       </header>
 
       <PlaylistOverview v-if="isPlaylistView" :resource="playlistResource || { id: playlistId, name: playlistName }" @navigate="(view, data) => $emit('navigate', view, data)" />
-      <div class="section-heading"><h2>曲目</h2><span>每一首，都是喜欢的理由</span></div>
+      <div class="section-heading"><h2>曲目</h2><span v-if="favoriteList.length && !selectionMode" class="selection-hint" title="用键盘操作时，可聚焦歌名并按住空格键">长按歌曲可批量操作</span></div>
       <div v-if="!isPlaylistView && !musicLibrary?.state.loaded && musicLibrary?.state.favoriteCandidates.length" class="favorite-binding">
         <span>请确认酷狗账号的收藏歌单。此选择只绑定目标，不会修改任何歌曲。</span>
         <button v-for="candidate in musicLibrary.state.favoriteCandidates" :key="candidate.listId" type="button" class="action-btn" @click="bindFavoritePlaylist(candidate)">{{ candidate.name }} · {{ candidate.listId }}</button>
@@ -39,19 +39,17 @@
         </div>
         <p class="playlist-search-count" role="status" aria-live="polite">{{ hasSearchQuery ? `找到 ${filteredFavoriteList.length} 首 / 共 ${favoriteList.length} 首` : `共 ${favoriteList.length} 首歌曲` }}</p>
       </div>
-      <div v-if="favoriteList.length" class="collection-actions selection-actions">
-        <button v-if="!selectionMode" ref="selectionToggle" type="button" class="action-btn selection-toggle" :disabled="!filteredFavoriteList.length" @click="startSelection">批量操作</button>
-        <template v-else>
+      <div v-if="selectionMode" class="collection-actions selection-actions song-selection-toolbar">
         <button type="button" class="action-btn" @click="finishSelection(true)">完成</button>
         <label><input type="checkbox" :checked="selectedSongs.length === filteredFavoriteList.length && selectedSongs.length > 0" :indeterminate="selectedSongs.length > 0 && selectedSongs.length < filteredFavoriteList.length" @change="selectAll($event.target.checked)" />{{ hasSearchQuery ? '选择搜索结果' : '全选' }}</label>
         <span>已选择 {{ selectedSongs.length }} 首</span>
         <button v-if="selectedSongs.length" type="button" class="action-btn" @click="$emit('add-to-playlist', selectedSongs)">添加到歌单</button>
         <button v-if="selectedSongs.length" type="button" class="action-btn" @click="$emit('download', selectedSongs)">下载所选</button>
         <button v-if="selectedSongs.length && (!isPlaylistView || playlistResource?.isOwned)" type="button" class="action-btn" :disabled="!musicLibrary?.canWrite" @click="removeSelectedSongs()">从云端歌单移除</button>
-        </template>
       </div>
 
       <AppNotice :message="errorMessage" :title="pageTitle" type="error" :actions="[{ label: '重试', run: () => loadFavorites(true), disabled: loading }]" />
+      <AppNotice :message="sortPreferenceError" title="歌单排序" type="warning" @close="sortPreferenceError = ''" />
 
       <Transition name="ui-fade" mode="out-in" @before-leave="$event.setAttribute('inert', '')" @before-enter="$event.removeAttribute('inert')" @leave-cancelled="$event.removeAttribute('inert')">
       <!-- 加载状态 -->
@@ -109,6 +107,10 @@
           class="song-item"
           :class="{ playing: isCurrentlyPlaying(song), 'is-striped': index % 2 === 1 }"
           :aria-current="isCurrentlyPlaying(song) ? 'true' : undefined"
+          @pointerdown="beginSelectionPress($event, song)"
+          @keydown.space="beginSelectionPress($event, song)"
+          @click.capture="selectionMode && handleSelectionClick($event, song)"
+          @dblclick.capture="selectionMode && handleSelectionClick($event, song)"
           @dblclick="playSong(song)"
           @contextmenu.prevent.stop="showContextMenu($event, song)"
         >
@@ -121,7 +123,7 @@
             <ArtworkCover :src="song.cover || ''" viewport class="song-cover" />
             <div class="song-info">
               <div class="song-title-line">
-                <SongTitle class="song-name" :song="song" @search="searchSong" @play="playSong" :title="getSongName(song)">
+                <SongTitle class="song-name" :song="song" @search="searchSong" @play="playSong" :title="getSongName(song)" aria-description="按住空格键进入批量操作">
                   {{ getSongName(song) }}
                   <span v-if="song.relate_goods && song.relate_goods.some(g => g.level >= 5)" class="quality-badge">SQ</span>
                 </SongTitle>

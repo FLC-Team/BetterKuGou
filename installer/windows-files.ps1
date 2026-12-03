@@ -59,58 +59,31 @@ function Assert-DirectoryPath([string] $Path) {
     }
 }
 
-function Assert-ProtectedDirectory([string] $Path) {
-    if (!$machine -or ![IO.Directory]::Exists($Path)) { return }
-    $acl = Get-Acl -LiteralPath $Path
-    $sid = [Security.Principal.SecurityIdentifier]
-    $trusted = @(
-        'S-1-5-18',
-        'S-1-5-32-544',
-        'S-1-5-80-956008885-3418522649-1831038044-1853292631-2271478464'
-    )
-    $descriptor = [Security.AccessControl.RawSecurityDescriptor]::new($acl.GetSecurityDescriptorBinaryForm(), 0)
-    $owner = $acl.GetOwner($sid)
-    if ($null -eq $descriptor.DiscretionaryAcl -or $null -eq $owner -or $owner.Value -notin $trusted) {
-        throw "无法验证全局安装目录的所有者或访问权限。$Path"
-    }
-    foreach ($rule in $acl.GetAccessRules($true, $true, $sid)) {
-        # File and directory writes, deletion, attribute changes and ACL ownership.
-        if ($rule.AccessControlType -eq 'Allow' -and ($rule.FileSystemRights -band 0x500D0156) -and
-            $rule.IdentityReference.Value -notin $trusted -and
-            !($rule.IdentityReference.Value -eq 'S-1-3-0' -and
-              ($rule.PropagationFlags -band [Security.AccessControl.PropagationFlags]::InheritOnly))) {
-            throw "普通用户可以修改全局安装目录。$Path"
-        }
-    }
-}
-
+# Reject unsafe path types and shared system directories before examining the destination's contents.
 function Assert-TargetLocation {
     $drive = [IO.DriveInfo]::new([IO.Path]::GetPathRoot($target))
     if ($drive.DriveType -notin @('Fixed', 'Removable')) {
         throw '安装位置必须在本地固定或可移动驱动器上。'
     }
     Assert-DirectoryPath $target
+
+    $programRoots = @(
+        $env:ProgramFiles, $env:ProgramW6432, [Environment]::GetEnvironmentVariable('ProgramFiles(x86)'),
+        $env:BK_INSTALL_MACHINE_ROOT, $env:BK_INSTALL_MACHINE_ROOT_X86
+    )
     if ($machine) {
-        $machineRoots = @($env:BK_INSTALL_MACHINE_ROOT, $env:BK_INSTALL_MACHINE_ROOT_X86) |
-            Where-Object { $_ } | ForEach-Object { Get-AbsolutePath $_ }
-        if ($parent -notin $machineRoots) {
-            throw '全局安装位置必须是 Windows Program Files 的直接子目录。'
+        $sharedRoots = $programRoots + @(
+            $env:windir, $env:ProgramData, $env:CommonProgramW6432,
+            [Environment]::GetFolderPath('CommonProgramFiles'), [Environment]::GetFolderPath('CommonProgramFilesX86')
+        )
+        if ($target -in $sharedRoots -or ($env:windir -and
+                $target.StartsWith($env:windir.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase))) {
+            throw '请选择专用安装文件夹。Windows 系统目录和共用目录不能作为安装位置。'
         }
-        if ((!$registered -and [IO.Path]::GetFileName($target) -ne [IO.Path]::GetFileNameWithoutExtension($appExe)) -or
-            [IO.Path]::GetFileName($target) -eq 'Common Files' -or
-            $target -in @([Environment]::GetFolderPath('CommonProgramFiles'), [Environment]::GetFolderPath('CommonProgramFilesX86'))) {
-            throw '请选择 BetterKuGou 的专用全局安装目录。'
-        }
-        Assert-ProtectedDirectory $parent
-        Assert-ProtectedDirectory $target
         return
     }
 
-    $systemRoots = @(
-        $env:windir, $env:ProgramData, $env:ProgramFiles, $env:ProgramW6432,
-        [Environment]::GetEnvironmentVariable('ProgramFiles(x86)'),
-        $env:BK_INSTALL_MACHINE_ROOT, $env:BK_INSTALL_MACHINE_ROOT_X86
-    )
+    $systemRoots = $programRoots + @($env:windir, $env:ProgramData)
     foreach ($root in $systemRoots) {
         if ($root -and ($target -eq $root -or
                 $target.StartsWith($root.TrimEnd('\') + '\', [StringComparison]::OrdinalIgnoreCase))) {
@@ -168,7 +141,6 @@ function Assert-RecordId([string] $Id) {
 function Get-Transaction {
     if ($null -eq (Get-Attributes $workspace)) { return $null }
     Assert-DirectoryPath $workspace
-    Assert-ProtectedDirectory $workspace
     $record = Read-Record ([IO.Path]::Combine($workspace, $transactionName))
     if ($record.product -ne 'BetterKuGou' -or $record.target -ne $target) {
         throw "无法识别安装工作目录，其中的文件已保留。$workspace"
@@ -184,8 +156,6 @@ function Get-Transaction {
     $oldPath = "$target.BetterKuGou-old-$($record.id)"
     Assert-DirectoryPath $newPath
     Assert-DirectoryPath $oldPath
-    Assert-ProtectedDirectory $newPath
-    Assert-ProtectedDirectory $oldPath
     $marker = [IO.Path]::Combine($workspace, $committedName)
     $committed = $false
     if (Test-OrdinaryFile $marker) {
@@ -210,7 +180,6 @@ function Get-Inventory([string] $Root) {
     $pending.Push($Root)
     while ($pending.Count) {
         $directory = $pending.Pop()
-        Assert-ProtectedDirectory $directory
         foreach ($entry in [IO.Directory]::GetFileSystemEntries($directory)) {
             $relative = $entry.Substring($Root.Length + 1)
             Assert-PathSegment ([IO.Path]::GetFileName($entry))
@@ -322,7 +291,6 @@ function Remove-Inventory([string] $Root, $Inventory, [bool] $HasManifest) {
     foreach ($relative in $Inventory.directories) {
         $directory = [IO.Path]::Combine($Root, $relative)
         Assert-DirectoryPath $directory
-        Assert-ProtectedDirectory $directory
     }
     foreach ($relative in $Inventory.files) {
         $path = [IO.Path]::Combine($Root, $relative)

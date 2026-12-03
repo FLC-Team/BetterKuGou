@@ -38,7 +38,7 @@ function loadFavorites({ props = {}, api = {}, cache = {}, reactiveView = false,
     .replace(/^import\b[^\n]+$/gm, '')
     .replace('export default', 'module.exports =')
   const sandbox = vm.createContext({ listMotion: {}, setListMotionActive() {}, contentSize: {}, freezeGridLeave() {}, clearGridLeave() {}, setContentSizeActive() {},
-    module: { exports: {} },
+    module: { exports: {} }, AbortController,
     ContextMenu: {},
     WindowedList: {},
     ArtworkCover: {}, LibraryActions: {}, PlaylistOverview: {},
@@ -72,6 +72,7 @@ function loadFavorites({ props = {}, api = {}, cache = {}, reactiveView = false,
     setTimeout(callback, delay) { const id = ++timerId; timers.set(id, { callback, delay }); return id },
     clearTimeout(id) { timers.delete(id) }
   })
+  vm.runInContext(fs.readFileSync(path.join(__dirname, '../src/utils/songSelectionPress.js'), 'utf8').replace(/^export /gm, ''), sandbox)
   vm.runInContext(source, sandbox)
   const options = sandbox.module.exports
   const values = {
@@ -132,7 +133,13 @@ function mountFavoriteActions(t, ordinaryPlaylist) {
     ...(this.items || []).flatMap((item, index) => this.$slots.default?.({ item, index }) || [])]) } }
   const render = new Function('Vue', template.code)({ ...vue, vModelText: {}, vModelCheckbox: {},
     Transition: { setup(_props, { slots }) { return () => slots.default?.()[0] } } })
-  const node = (type, text = '') => ({ type, text, props: {}, children: [], parent: null, focus() {} })
+  const viewport = new EventTarget()
+  const node = (type, text = '') => {
+    const events = new EventTarget()
+    return { type, text, props: {}, children: [], parent: null, focus() {}, closest: () => null, querySelector: () => null,
+      get isConnected() { return !!this.parent }, ownerDocument: { defaultView: viewport },
+      addEventListener: events.addEventListener.bind(events) }
+  }
   const renderer = vue.createRenderer({
     createElement: type => node(type), createText: text => node('text', text), createComment: text => node('comment', text),
     setText: (item, text) => { item.text = text },
@@ -173,8 +180,38 @@ function mountFavoriteActions(t, ordinaryPlaylist) {
   const allNodes = item => [item, ...item.children.flatMap(allNodes)]
   const nodeText = item => item.type === 'comment' ? '' : item.text + item.children.map(nodeText).join('')
   return { ...f, root, emitted, refreshes, instance: componentRef.value,
+    rows: () => allNodes(root).filter(item => String(item.props.class || '').split(' ').includes('song-item')),
     buttons: () => allNodes(root).filter(item => item.type === 'button'),
     checkboxes: () => allNodes(root).filter(item => item.type === 'input' && item.props.type === 'checkbox'), nodeText }
+}
+
+/** Deliver the press to the rendered row and the subsequent events to its window. */
+function pressFavoriteRow(f, index, pointer = {}) {
+  const row = f.rows()[index]
+  const viewport = row.ownerDocument.defaultView
+  const event = { type: 'pointerdown', currentTarget: row, target: row, isPrimary: true, button: 0, pointerId: 1,
+    pointerType: 'mouse', clientX: 120, clientY: 150, preventDefault() {}, ...pointer }
+  if (event.type === 'keydown') row.props.onKeydown(event)
+  else row.props.onPointerdown(event)
+  return {
+    wait() {
+      for (const [id, timer] of [...f.timers]) {
+        f.timers.delete(id)
+        timer.callback()
+      }
+    },
+    send(type, props = {}) {
+      return viewport.dispatchEvent(Object.assign(new Event(type, { cancelable: true }),
+        { pointerId: event.pointerId, clientX: event.clientX, clientY: event.clientY, ...props }))
+    }
+  }
+}
+
+async function holdFavoriteRow(f, index) {
+  const press = pressFavoriteRow(f, index)
+  press.wait()
+  press.send('pointerup')
+  await vue.nextTick()
 }
 
 for (const ordinaryPlaylist of [false, true]) test(`collection actions omit bulk shortcuts while keeping playback, refresh and chosen downloads (playlist: ${ordinaryPlaylist})`, async t => {
@@ -194,10 +231,10 @@ for (const ordinaryPlaylist of [false, true]) test(`collection actions omit bulk
 
   assert.equal(button('下载所选'), undefined, 'no download shortcut is shown before explicit selection')
   assert.equal(f.checkboxes().length, 0, 'ordinary browsing shows song indices without checkboxes')
-  button('批量操作').props.onClick()
-  await vue.nextTick()
+  assert.equal(button('批量操作'), undefined)
+  await holdFavoriteRow(f, 0)
   assert.equal(f.checkboxes().length, 4, 'explicit batch mode shows select-all and each visible song')
-  f.checkboxes()[1].props.onChange({ target: { checked: true } })
+  assert.equal(f.checkboxes()[1].props.checked, true, 'the held song starts checked')
   f.checkboxes()[3].props.onChange({ target: { checked: true } })
   await vue.nextTick()
   button('下载所选').props.onClick()
@@ -223,12 +260,60 @@ for (const ordinaryPlaylist of [false, true]) test(`collection actions omit bulk
   assert.equal(f.instance.selectedSongs.length, 0)
 })
 
+test('short clicks, scrolling, cancelled pointers and right clicks leave playlist rows in browsing mode', async t => {
+  const f = mountFavoriteActions(t, true)
+  for (const [options, cancelledBy, position] of [
+    [{}, 'pointerup'],
+    [{ pointerType: 'touch' }, 'pointermove', { clientY: 185 }],
+    [{ pointerType: 'touch' }, 'pointercancel'],
+    [{ button: 2 }],
+    [{ isPrimary: false }]
+  ]) {
+    const press = pressFavoriteRow(f, 1, options)
+    if (cancelledBy) press.send(cancelledBy, position)
+    press.wait()
+    await vue.nextTick()
+    assert.equal(f.instance.selectionMode, false)
+    assert.equal(f.checkboxes().length, 0)
+    assert.deepEqual(f.emitted, [])
+  }
+  const touch = pressFavoriteRow(f, 2, { pointerType: 'touch' })
+  touch.wait()
+  touch.send('pointerup')
+  assert.equal(touch.send('click'), false, 'touch release cannot also activate the row or title')
+  await vue.nextTick()
+  assert.equal(f.checkboxes()[3].props.checked, true)
+  const otherRow = f.rows()[1]
+  const rowEvent = { target: otherRow, type: 'click', detail: 1, preventDefault() {}, stopPropagation() {} }
+  otherRow.props.onClickCapture(rowEvent)
+  otherRow.props.onDblclickCapture({ ...rowEvent, type: 'dblclick', detail: 2 })
+  await vue.nextTick()
+  assert.deepEqual(Array.from(f.instance.selectedSongs, song => song.hash), ['fixture-1', 'fixture-2'])
+})
+
+test('holding Space on a playlist title selects it once while tapping Space keeps its regular activation', async t => {
+  const f = mountFavoriteActions(t, false)
+  const title = f.buttons().find(item => item.props.class === 'song-name')
+  const keydown = { type: 'keydown', key: ' ', target: title }
+  const tap = pressFavoriteRow(f, 0, keydown)
+  assert.equal(tap.send('keyup', { key: ' ' }), true)
+  tap.wait()
+  assert.equal(f.instance.selectionMode, false)
+  title.props.onClick({ detail: 0, stopPropagation() {} })
+  assert.equal(f.emitted.at(-1)[0], 'search')
+  const held = pressFavoriteRow(f, 0, keydown)
+  held.wait()
+  assert.equal(held.send('keyup', { key: ' ' }), false)
+  await vue.nextTick()
+  assert.equal(f.checkboxes()[1].props.checked, true)
+  assert.equal(f.emitted.length, 1)
+})
+
 test('favorite batch selections cannot leak across searches, reordered results or replaced rows', async t => {
   const f = mountFavoriteActions(t, false)
   const view = f.instance
   const selectFirst = async () => {
-    view.startSelection()
-    view.toggleSelected(view.filteredFavoriteList[0], true)
+    await holdFavoriteRow(f, 0)
     await vue.nextTick()
     assert.equal(view.selectedSongs.length, 1)
   }
@@ -241,7 +326,7 @@ test('favorite batch selections cannot leak across searches, reordered results o
   await vue.nextTick()
   assert.equal(f.checkboxes().length, 0)
 
-  view.startSelection()
+  await holdFavoriteRow(f, 0)
   view.selectAll(true)
   assert.deepEqual(Array.from(view.selectedSongs, song => song.hash), ['fixture-2'])
   view.sortOrder = 'desc'
@@ -249,6 +334,11 @@ test('favorite batch selections cannot leak across searches, reordered results o
   await selectFirst()
   view.favoriteList = view.favoriteList.map(song => ({ ...song, hash: `${song.hash}-new` }))
   assert.equal(view.selectedSongs.length, 0)
+  assert.equal(view.selectionMode, false)
+  await vue.nextTick()
+  const pending = pressFavoriteRow(f, 0)
+  view.searchQuery = 'no matching songs'
+  pending.wait()
   assert.equal(view.selectionMode, false)
 })
 
@@ -600,7 +690,7 @@ test('playlist confirmations act only on the account and resource that opened th
     musicLibrary: library,
     askAppDialog(options) { requests.push(options); return answer.promise }
   } })
-  view.requestScope = { ...view.readIdentity(), playlistKey: view.playlistKey() }
+  view.requestScope = { ...view.readIdentity(), playlistKey: view.playlistKey }
 
   const binding = view.bindFavoritePlaylist(playlist)
   assert.equal(requests.at(-1).defaultAction, 'cancel')
@@ -758,6 +848,77 @@ test('search and sorting keep row identity, whole-playlist playback and right-cl
   assert.equal(favorites.emitted.at(-1)[1], selected)
   assert.equal(favorites.view.favoriteList, complete)
   favorites.unmount()
+})
+
+test('the chosen song order survives reopening and stays separate for each account, playlist and favorites', async () => {
+  const api = { getPlaylistTracks: async () => page([{ hash: 'first' }, { hash: 'second' }]) }
+  const first = loadFavorites({ props: { playlistId: 12 }, api })
+  await first.view.loadFavorites()
+  first.view.toggleSortOrder()
+  first.view.toggleSortOrder()
+  assert.equal(first.view.sortOrder, 'desc')
+  first.unmount()
+
+  const reopened = loadFavorites({ props: { playlistId: 12 }, api, cache: Object.fromEntries(first.storage) })
+  const { view, storage } = reopened
+  await view.loadFavorites()
+  assert.equal(view.sortOrder, 'desc')
+  assert.deepEqual(Array.from(view.filteredFavoriteList, song => song.hash), ['second', 'first'])
+  assert.deepEqual(Array.from(view.favoriteList, song => song.hash), ['first', 'second'])
+
+  view.playlistId = 13
+  await view.loadFavorites()
+  assert.equal(view.sortOrder, 'none')
+  view.toggleSortOrder()
+  view.playlistId = null
+  await view.loadFavorites()
+  assert.equal(view.sortOrder, 'none')
+  view.playlistId = 12
+  await view.loadFavorites()
+  assert.equal(view.sortOrder, 'desc')
+  storage.set('kugou_userid', 'account-b')
+  await view.loadFavorites()
+  assert.equal(view.sortOrder, 'none')
+  storage.set('kugou_userid', 'account-a')
+  storage.set('kugou_token', 'example-renewed-token')
+  await view.loadFavorites()
+  assert.equal(view.sortOrder, 'desc')
+  view.toggleSortOrder()
+  await view.loadFavorites(true)
+  assert.equal(view.sortOrder, 'none')
+  view.playlistId = 13
+  await view.loadFavorites()
+  assert.equal(view.sortOrder, 'asc')
+  view.playlistId = 12
+  await view.loadFavorites()
+  assert.equal(view.sortOrder, 'none')
+  reopened.unmount()
+})
+
+test('sort preferences identify shared and favorite playlists across entry points and isolate private IDs and guests', async () => {
+  const { view, storage } = loadFavorites({ props: { playlistId: 15 } })
+  const open = async (playlistId, playlistResource) => {
+    view.playlistId = playlistId
+    view.playlistResource = playlistResource
+    await view.loadFavorites()
+    return view.sortOrder
+  }
+  await open(15, { source: 'public', globalCollectionId: 15 })
+  view.toggleSortOrder()
+  assert.equal(await open(8, { source: 'owned', globalCollectionId: 15, listId: 8 }), 'asc')
+  assert.equal(await open(15, { source: 'owned', listId: 15 }), 'none')
+  assert.equal(await open(null, null), 'none')
+  view.toggleSortOrder()
+  view.toggleSortOrder()
+  assert.equal(await open(9, { source: 'owned', listId: 9, isFavorite: true }), 'desc')
+  storage.delete('kugou_userid')
+  storage.delete('kugou_token')
+  assert.equal(await open(15, { source: 'public', globalCollectionId: 15 }), 'none')
+  view.toggleSortOrder()
+  view.toggleSortOrder()
+  storage.set('kugou_userid', 'account-a')
+  storage.set('kugou_token', 'example-new-token')
+  assert.equal(await open(15, { source: 'public', globalCollectionId: 15 }), 'asc')
 })
 
 test('cached playlists retain separate search text on reactivation, refresh, and reset it on identity changes', async () => {

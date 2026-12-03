@@ -101,6 +101,55 @@ test('single byte ranges cover suffix, end clamping and malformed/unsatisfiable 
   for (const range of ['bytes=100-', 'bytes=3-2', 'bytes=-0', 'bytes=1-2,3-4', 'bytes=-', 'bytes=1.5-3', 'items=0-1', 'bytes=9007199254740992-']) assert.equal(parseByteRange(range, 100), false)
 })
 
+test('a song outside any playlist can be listed, played and removed without deleting its active lease', async t => {
+  const f = await fixture(t)
+  const { userId, generation } = f.service.getState()
+  assert.equal(f.service.canCapturePlayback(userId + ':catalog:from-search'), true)
+  assert.equal(f.service.canCapturePlayback('another-user:catalog:from-search'), false)
+  const song = { hash: 'from-search', name: 'Search track', album_audio_id: 7 }
+  await f.service.cacheSong({ song, quality: '128' })
+  const lease = await until(() => f.service.getSource({ hash: song.hash, quality: '128' }))
+  await f.service.putLyrics({ hash: song.hash, data: { decodeContent: 'lyrics' } })
+  assert.equal(await f.service.touchPlaylist('missing'), false)
+  assert.equal(await f.service.touchPlaylist('favorite-id'), true)
+  const page = await f.service.listSongs({ offset: 0, limit: 1 })
+  assert.equal(page.total, 1)
+  assert.equal(page.items[0].song.hash, song.hash)
+  assert.equal(page.items[0].size, f.audio.length)
+  assert.deepEqual(page.items[0].formats, ['WAV'])
+  assert.equal((await f.service.listSongs({ offset: 1, limit: 1 })).items.length, 0)
+  assert.equal(await f.service.removeSong({ hash: song.hash, userId, generation: generation - 1 }), null)
+  await f.service.removeSong({ hash: song.hash, userId, generation })
+  assert.equal((await f.service.listSongs()).total, 0)
+  assert.equal(await f.service.readLyrics(song.hash), null)
+  assert.ok(await f.service.readPlaylist('favorite-id'))
+  assert.deepEqual(Buffer.from(await (await f.service.handleRequest(new Request(lease.url))).arrayBuffer()), f.audio)
+  await f.service.releaseSource(lease.leaseId)
+  assert.equal((await f.service.handleRequest(new Request(lease.url))).status, 404)
+})
+
+test('a local protocol read failure preserves the file even if the decoder reports an unsupported format', async t => {
+  const f = await fixture(t)
+  const query = { hash: 'song-a', quality: '128' }
+  await f.service.cacheSong({ song: { hash: query.hash, album_audio_id: 7 }, quality: query.quality })
+  const lease = await until(() => f.service.getSource(query))
+  const file = await f.service.acquireDownloadSource(query)
+  assert.equal(await f.service.invalidateSource(lease.leaseId), false, 'unused leases cannot invalidate a file')
+  await fs.rename(file.path, file.path + '.held')
+  try {
+    const response = await f.service.handleRequest(new Request(lease.url))
+    await assert.rejects(response.arrayBuffer())
+  } finally { await fs.rename(file.path + '.held', file.path) }
+  assert.equal(await f.service.invalidateSource(lease.leaseId), false)
+  await f.service.releaseSource(lease.leaseId)
+  const served = await f.service.getSource(query)
+  assert.deepEqual(Buffer.from(await (await f.service.handleRequest(new Request(served.url))).arrayBuffer()), f.audio)
+  assert.equal(await f.service.invalidateSource(served.leaseId), true, 'a decoder failure after receiving media can retire only that file')
+  await f.service.releaseSource(served.leaseId)
+  await file.release()
+  assert.equal(await f.service.getSource(query), null)
+})
+
 test('private download leases keep the old cache file alive until copying releases it after migration', async t => {
   const f=await fixture(t)
   await f.service.cacheSong({song:{hash:'song-a'},quality:'128'})
@@ -289,6 +338,8 @@ test('migration queues account changes and cache writes while existing playback 
   let saving = false
   const migration = f.service.changeDirectory(target, async () => { saving = true; await save })
   await until(() => saving)
+  assert.equal(await f.service.getSource({ hash: 'another-song', quality: '128' }), null,
+    'optional reads return an immediate miss before the migration commits, leaving online playback available')
   await assert.rejects(f.service.changeDirectory(target, async () => {}), { code: 'CACHE_MIGRATION_BUSY' })
   let loggedOut = false
   const logout = f.service.setSession(null).then(() => { loggedOut = true })

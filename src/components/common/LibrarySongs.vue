@@ -1,14 +1,13 @@
 <template>
-  <section class="library-songs list-page" :aria-label="label">
-    <div v-if="songs.length && showToolbar" class="library-toolbar">
+  <section class="library-songs list-page" :aria-label="label" @keydown.esc="selectionMode && finishSelection(true)">
+    <div v-if="songs.length && showToolbar" class="library-toolbar" :class="{ 'song-selection-toolbar': selectionMode }">
       <label v-if="selectionMode"><input type="checkbox" aria-label="选择全部已加载歌曲" :checked="selectedSongs.length === songs.length" :indeterminate="selectedSongs.length > 0 && selectedSongs.length < songs.length" @change="selectAll($event.target.checked)">已选择 {{ selectedSongs.length }} 首</label>
-      <span v-else>{{ songs.length }} 首{{ total != null ? ` / 共 ${total} 首` : '' }}</span>
+      <span v-else title="用键盘操作时，可聚焦歌名并按住空格键">{{ songs.length }} 首{{ total != null ? ` / 共 ${total} 首` : '' }} · 长按歌曲可批量操作</span>
       <div class="library-toolbar-actions">
         <button type="button" class="action-btn" :disabled="selectionMode && !selectedSongs.length" @click="$emit('play-all', selectionMode ? selectedSongs : songs)">{{ selectionMode ? '播放所选' : '播放已加载歌曲' }}</button>
         <button v-if="selectionMode" type="button" class="action-btn" :disabled="!selectedSongs.length" @click="$emit('add-to-playlist', selectedSongs)">添加到歌单</button>
         <button v-if="selectionMode" type="button" class="action-btn" :disabled="!selectedSongs.length" @click="$emit('download', selectedSongs)">下载所选</button>
         <button v-if="selectionMode" type="button" class="action-btn selection-toggle" @click="finishSelection(true)">完成</button>
-        <button v-else ref="selectionToggle" type="button" class="action-btn selection-toggle" @click="startSelection">批量操作</button>
       </div>
     </div>
     <WindowedList class="song-list" :items="songs" item-key="hash" :threshold="200" scroll-container-selector=".library-page, .song-panel-body">
@@ -19,14 +18,17 @@
         </div>
       </template>
       <template #default="{ item: song, index }">
-        <div class="library-song song-item" :data-window-index="index" :class="{ playing: sameSong(song, currentSong), 'is-striped': index % 2 === 1 }" :aria-current="sameSong(song, currentSong) ? 'true' : undefined" @dblclick="$emit('play', song)">
+        <div class="library-song song-item" :data-window-index="index" :class="{ playing: sameSong(song, currentSong), 'is-striped': index % 2 === 1, 'selectable-song': showToolbar }" :aria-current="sameSong(song, currentSong) ? 'true' : undefined"
+          @pointerdown="beginSelectionPress($event, song, index)" @keydown.space="beginSelectionPress($event, song, index)"
+          @click.capture="selectionMode && handleSelectionClick($event, song, index)" @dblclick.capture="selectionMode && handleSelectionClick($event, song, index)"
+          @dblclick="$emit('play', song)">
           <div class="col-index">
             <input v-if="selectionMode" type="checkbox" :aria-label="`选择 ${title(song)}`" :checked="selectedKeys.includes(selectionKey(song, index))" @change="selectSong(song, index, $event.target.checked)" @click.stop @dblclick.stop>
             <span v-else class="index-number">{{ String(index + 1).padStart(2, '0') }}</span>
           </div>
           <div class="col-title">
             <ArtworkCover :src="song.cover || song.sizable_cover || song.imgurl || ''" viewport class="song-cover" />
-            <div class="song-info"><div class="song-title-line"><SongTitle class="song-name" :song="song" @search="$emit('search', $event)" @play="$emit('play', $event)">{{ title(song) }}</SongTitle><SongBadges :song="song" /></div><ArtistLinks class="artist-link mobile-artist" :song="song" @select="$emit('navigate', 'artist', $event)" /></div>
+            <div class="song-info"><div class="song-title-line"><SongTitle class="song-name" :song="song" @search="$emit('search', $event)" @play="$emit('play', $event)" :aria-description="showToolbar ? '按住空格键进入批量操作' : undefined">{{ title(song) }}</SongTitle><SongBadges :song="song" /></div><ArtistLinks class="artist-link mobile-artist" :song="song" @select="$emit('navigate', 'artist', $event)" /></div>
           </div>
           <div class="col-artist"><ArtistLinks class="artist-link" :song="song" @select="$emit('navigate', 'artist', $event)" /></div>
           <div class="col-album"><button type="button" class="album-link" :disabled="!albumId(song)" @click.stop="$emit('navigate', 'album', { id: albumId(song), name: song.album_name })" @dblclick.stop>{{ song.album_name || '—' }}</button></div>
@@ -53,6 +55,7 @@ import ContextMenu from './ContextMenu.vue'
 import contextMenuManager from '../../utils/contextMenuManager.js'
 import { getSongSearchKeyword, formatSongDuration } from '../../utils/songMetadata.js'
 import { librarySongKey } from '../../utils/libraryMetadata.js'
+import { holdSongToSelect, toggleSongOnRowClick } from '../../utils/songSelectionPress.js'
 
 export default {
   name: 'LibrarySongs',
@@ -62,7 +65,7 @@ export default {
     total: { type: Number, default: null }, label: { type: String, default: '歌曲列表' }, showToolbar: { type: Boolean, default: true },
     selectionScope: { type: [String, Number], default: '' } },
   emits: ['play', 'play-all', 'play-next', 'navigate', 'search', 'toggle-favorite', 'add-to-playlist', 'download', 'share', 'show-details'],
-  data() { return { menuSong: null, menuPosition: { x: 0, y: 0 }, selectionMode: false, selectedKeys: [] } },
+  data() { return { menuSong: null, menuPosition: { x: 0, y: 0 }, selectionMode: false, selectedKeys: [], cancelSelectionPress: null, selectionOrigin: null } },
   computed: {
     selectionRows() { return this.songs.slice() },
     selectedSongs() { return this.songs.filter((song, index) => this.selectedKeys.includes(this.selectionKey(song, index))) },
@@ -86,13 +89,31 @@ export default {
     }
   },
   deactivated() { this.finishSelection(); this.closeMenu() },
-  beforeUnmount() { this.closeMenu() },
+  beforeUnmount() { this.finishSelection(); this.closeMenu() },
   methods: {
-    startSelection() { this.selectedKeys = []; this.selectionMode = true },
+    beginSelectionPress(event, song, index) {
+      if (!this.showToolbar || this.selectionMode || event.repeat) return
+      this.cancelSelectionPress?.()
+      this.cancelSelectionPress = holdSongToSelect(event, row => this.startSelection(song, index, row))
+    },
+    startSelection(song, index, row) {
+      if (!this.showToolbar || this.songs[index] !== song) return
+      this.selectionOrigin = row
+      this.selectedKeys = [this.selectionKey(song, index)]
+      this.selectionMode = true
+      this.$nextTick(() => row?.querySelector('input[type=checkbox]')?.focus({ preventScroll: true }))
+    },
+    handleSelectionClick(event, song, index) {
+      toggleSongOnRowClick(event, () => this.selectSong(song, index, !this.selectedKeys.includes(this.selectionKey(song, index))))
+    },
     finishSelection(restoreFocus = false) {
+      this.cancelSelectionPress?.()
+      this.cancelSelectionPress = null
+      const origin = this.selectionOrigin
+      this.selectionOrigin = null
       this.selectedKeys = []
       this.selectionMode = false
-      if (restoreFocus) this.$nextTick(() => this.$refs.selectionToggle?.focus())
+      if (restoreFocus) this.$nextTick(() => (origin?.isConnected ? origin.querySelector('.song-name') : this.$el.querySelector('.library-toolbar button'))?.focus({ preventScroll: true }))
     },
     selectionKey(song, index) { return `${librarySongKey(song)}:${song.fileid ?? ''}:${index}` },
     selectSong(song, index, selected) {
@@ -124,6 +145,7 @@ export default {
 .library-toolbar-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .library-toolbar .action-btn { min-height: 32px; padding: 6px 12px; font-size: var(--font-size-xs); }
 .library-toolbar .selection-toggle { color: var(--color-primary); }
+.library-songs .selectable-song { user-select: none; }
 .library-toolbar label { display: flex; align-items: center; gap: 8px; }
 .library-songs input[type=checkbox] { width: 15px; height: 15px; margin: 0; accent-color: var(--color-primary); cursor: pointer; }
 .library-songs input:focus-visible { outline: 2px solid var(--color-primary); outline-offset: 3px; }

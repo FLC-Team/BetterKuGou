@@ -32,6 +32,48 @@ const deferred = () => {
   return { promise, resolve, reject }
 }
 
+test('confirmed edits to a hidden playlist survive an offline restart, including loss of network during readback', async t => {
+  const fsp = require('node:fs/promises')
+  const { createCacheEngine } = require('../electron/services/playlistCacheWorker.cjs')
+  const root = path.resolve(__dirname, '../.agent/tools')
+  await fsp.mkdir(root, { recursive: true })
+  const directory = await fsp.mkdtemp(path.join(root, 'hidden-playlist-'))
+  let engine = createCacheEngine({ cacheRoot: directory })
+  t.after(async () => {
+    await engine.stop()
+    assert.equal(path.dirname(directory), root)
+    await fsp.rm(directory, { recursive: true, force: true })
+  })
+  const resource = { id: 'hidden', listId: 72, isOwned: true }
+  const login = () => engine.dispatch('setSession', { userId: 'test-account', token: 'fixture' }, 1)
+  const send = (action, payload) => engine.dispatch(action, payload, 1)
+  await login()
+  await send('putPlaylist', { id: resource.id, songs: [{ hash: 'old', fileid: 3 }] })
+  const errors = []
+  const offlineCache = {
+    has: id => Promise.resolve(engine.snapshot().playlists.some(list => list.id === id)),
+    update: payload => send('updatePlaylist', payload), onError: error => errors.push(error.message)
+  }
+  const f = fixture({ offlineCache })
+  f.setSongs([{ hash: 'old', fileid: 3 }])
+  await f.library.addSongs(resource, [{ hash: 'new', name: 'New', fileid: 88 }])
+  let rows = (await send('readPlaylist', { id: resource.id })).songs
+  assert.deepEqual(rows.map(song => song.fileid), [3, 100])
+  f.api.getAllPlaylistTracks = async () => { throw new Error('offline') }
+  await f.library.removeSongs(resource, [rows[0]])
+  await f.library.addSongs(resource, [{ hash: 'late', fileid: 88 }])
+  assert.deepEqual(errors, ['offline', 'offline'])
+  await engine.stop()
+  engine = createCacheEngine({ cacheRoot: directory })
+  await login()
+  rows = (await send('readPlaylist', { id: resource.id })).songs
+  assert.deepEqual(rows.map(song => song.hash), ['new', 'late'])
+  assert.equal(rows[1].fileid, undefined, 'a source playlist entry ID cannot be used to mutate the destination')
+  assert.equal(engine.snapshot().cachedSongCount, 0)
+  await send('removePlaylist', { id: resource.id })
+  assert.equal(await send('updatePlaylist', { id: resource.id, songs: rows }), false)
+})
+
 test('cloud favorites use listId/fileid and only publish server-confirmed changes', async () => {
   const f = fixture()
   await f.library.refreshFavorites()

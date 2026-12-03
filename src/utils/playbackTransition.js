@@ -25,15 +25,21 @@ export function waitForPlaybackOperation(operation, { signal, audio, timeout = 1
 }
 
 /** Prepare one paused deck without calling play, including paused startup and quality changes. */
-export function waitForPlaybackReady(audio, signal) {
+export function waitForPlaybackReady(audio, signal, load) {
   if (signal?.aborted) return Promise.reject(Object.assign(new Error('歌曲加载已取消'), { name: 'AbortError' }))
-  if (audio.readyState >= 3) return Promise.resolve(true)
-  let ready
-  const promise = new Promise(resolve => {
+  if (!load && audio.readyState >= 3) return Promise.resolve(true)
+  let ready, rejectLoad
+  const promise = new Promise((resolve, reject) => {
     ready = () => resolve(true)
+    rejectLoad = reject
     audio.addEventListener('canplay', ready)
   })
-  return waitForPlaybackOperation(promise, { signal, audio }).finally(() => audio.removeEventListener('canplay', ready))
+  const waiting = waitForPlaybackOperation(promise, { signal, audio }).finally(() => audio.removeEventListener('canplay', ready))
+  try {
+    load?.()
+    if (audio.readyState >= 3) ready()
+  } catch (error) { rejectLoad(error) }
+  return waiting
 }
 
 /** Linear, bounded-gain crossfade. Wall-clock correction also finishes suspended/background ramps. */

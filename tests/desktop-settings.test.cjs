@@ -6,7 +6,7 @@ const vm = require('node:vm')
 const { EventEmitter } = require('node:events')
 
 /** Load real IPC handlers with isolated windows and no OS registration or backend. */
-function desktopFixture({ realMain = false } = {}) {
+function desktopFixture({ realMain = false, platform = 'linux' } = {}) {
   const ipc = new EventEmitter()
   const handlers = new Map()
   ipc.handle = (channel, handler) => handlers.set(channel, handler)
@@ -28,6 +28,10 @@ function desktopFixture({ realMain = false } = {}) {
     constructor(options = {}) {
       super(); this.messages = []; this.options = options; this.bounds = { x: options.x ?? 0, y: options.y ?? 0, width: options.width ?? 1280, height: options.height ?? 720 }
       this.destroyed = false; this.shows = 0; this.visible = options.show !== false
+      this.movable = options.movable !== false
+      this.focusable = options.focusable !== false
+      this.skipTaskbar = options.skipTaskbar === true
+      this.focusableCalls = []
       this.webContents = Object.assign(new EventEmitter(), { mainFrame: {}, send: (...args) => this.messages.push(args), openDevTools() {} })
       windows.push(this)
     }
@@ -47,7 +51,14 @@ function desktopFixture({ realMain = false } = {}) {
     setBounds(bounds) { this.bounds = { ...bounds }; this.emit('resize') }
     setIgnoreMouseEvents(value) { this.ignoresMouse = value }
     setMovable(value) { this.movable = value }
-    setFocusable(value) { this.focusable = value }
+    isFocusable() { return this.focusable }
+    setFocusable(value) {
+      this.focusableCalls.push({ value, visible: this.isVisible() })
+      this.focusable = value
+      // Electron 32 for Windows changes taskbar membership as a side effect.
+      if (platform === 'win32') this.skipTaskbar = !value
+    }
+    setSkipTaskbar(value) { this.skipTaskbar = value }
     close() { this.emit('close'); if (!delayClose) this.destroy() }
     destroy() { this.destroyed = true; this.emit('closed') }
     static getAllWindows() { return windows }
@@ -83,7 +94,7 @@ function desktopFixture({ realMain = false } = {}) {
       if (name === './services/updateService') return { createUpdateService: () => ({ configure() {}, stop: async () => {} }) }
       return require(name)
     },
-    __dirname: path.resolve(__dirname, '../electron'), process: { platform: 'linux', resourcesPath: '/resources', env: {} }, setTimeout, clearTimeout, setInterval, clearInterval
+    __dirname: path.resolve(__dirname, '../electron'), process: { platform, resourcesPath: '/resources', env: {} }, setTimeout, clearTimeout, setInterval, clearInterval
   })
   vm.runInContext(fs.readFileSync(path.resolve(__dirname, '../electron/main.js'), 'utf8'), sandbox)
   const api = vm.runInContext('({createDesktopLyricWindow, subscribeToSettingsUpdates, closeDesktopLyricWindow, flushDesktopLyricBounds, getDesktopLyricBounds, runDesktopTrayAction, saveDesktopPreference, updateDesktopLyricPolicy})', sandbox)
@@ -102,6 +113,40 @@ function desktopFixture({ realMain = false } = {}) {
     quit() { vm.runInContext('isQuitting = true', sandbox) },
     update(settings) { snapshot = settings; listener?.(snapshot) } }
 }
+
+test('Windows desktop lyrics preserve foreground and taskbar state when playback progress is saved', t => {
+  const fixture = desktopFixture({ platform: 'win32' })
+  t.after(() => fixture.closeDesktopLyricWindow())
+  fixture.ready()
+  fixture.subscribeToSettingsUpdates()
+  const update = (locked, currentTime, autoHidePaused = false) => fixture.update({
+    desktopLyrics: { locked, autoHidePaused }, session: { playbackState: { currentTime } }, software: { updates: {} }
+  })
+  update(true, 0)
+  const win = fixture.open()
+  assert.equal(win.options.focusable, false)
+  assert.equal(win.movable, false)
+  assert.equal(win.skipTaskbar, true)
+  assert.equal(win.isVisible(), true)
+  const shows = win.shows
+  for (const time of [5, 10, 15]) update(true, time)
+  assert.deepEqual(win.focusableCalls, [])
+  assert.equal(win.shows, shows)
+
+  update(false, 15)
+  assert.equal(win.isFocusable(), true)
+  assert.equal(win.movable, true)
+  assert.equal(win.skipTaskbar, true)
+  assert.equal(win.isVisible(), true)
+  update(false, 20)
+  update(false, 25, true)
+  assert.equal(win.isVisible(), false)
+  update(true, 25, true)
+  assert.equal(win.isVisible(), false)
+  assert.equal(win.isFocusable(), false)
+  assert.equal(win.skipTaskbar, true)
+  assert.deepEqual(win.focusableCalls, [{ value: true, visible: false }, { value: false, visible: false }])
+})
 
 test('same-display lyric visibility follows hide/minimize/show and clears on document loss, with a strict sender boundary', t => {
   const fixture = desktopFixture({ realMain: true })

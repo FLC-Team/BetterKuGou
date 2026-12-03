@@ -207,20 +207,11 @@ export default {
       }
       return {
         transform: `translate(-50%, -50%) translateY(${offset}px)`,
-        '--bridge-height': `${Math.min(44, this.lyricLineHeight * 0.72)}px`,
-        '--bridge-scale': Math.min(1, this.lyricLineHeight * 0.72 / 44)
+        '--bridge-public-progress': this.bridgeProgress / 100
       }
     },
-    /** 只用歌词时间编排展开、呼吸和收拢，暂停与进度预览不会产生独立时钟漂移。 */
-    bridgeMotion() {
-      return this.getBridgeMotion(this.internalPlayTime)
-    },
     bridgeRemainingSeconds() {
-      return Math.ceil(this.bridgeMotion.remaining)
-    },
-    /** 三组光点展开为流动波形，结束前回收到三个核心；不模拟真实音频频谱。 */
-    bridgeParticles() {
-      return this.getBridgeParticles(this.bridgeMotion)
+      return this.bridgeInfo ? Math.max(0, Math.ceil(this.bridgeInfo.endTime - this.internalPlayTime)) : 0
     },
     trackTransitionName() {
       const type = ['previous', 'next', 'auto', 'select', 'shuffle'].includes(this.trackTransition)
@@ -927,7 +918,7 @@ export default {
       const time = Number.isFinite(sampledTime) ? sampledTime : displayedTime
       this.updateKaraokeStylesDirectly(time)
       this.syncLongLyric(time)
-      this.updateBridgeAnimation()
+      this.updateBridgeAnimation(this.$refs.bridgeIndicator, time)
       if (this.backgroundMotion === 'beat') this.updateBackgroundMotion()
       
       // 性能监控
@@ -1024,82 +1015,39 @@ export default {
       if (bridge && !wasActive) this.resetKaraokeCharacters()
     },
 
-    /** 从同一音频位置计算编舞；只读动画采样不写回整页响应式时间。 */
+    /** 两端将三段短线收成省略号；短桥段按比例预留中间完整显示的时间。 */
     getBridgeMotion(time) {
-      if (!this.bridgeInfo) return { elapsed: 0, remaining: 0, unfold: 0, pulse: 0 }
-      const { startTime, endTime, duration } = this.bridgeInfo
+      const { startTime, duration } = this.bridgeInfo
       const elapsed = Math.max(0, Math.min(duration, time - startTime))
-      const remaining = Math.max(0, endTime - time)
-      const smooth = value => {
-        const clamped = Math.max(0, Math.min(1, value))
-        return clamped * clamped * (3 - 2 * clamped)
-      }
-      const unfold = smooth(elapsed / Math.min(0.8, duration * 0.25)) *
-        smooth(remaining / Math.min(2.4, duration * 0.3))
-      return { elapsed, remaining, unfold, pulse: (Math.sin(elapsed * 2.4) + 1) / 2 }
+      const phase = Math.min(1, elapsed / Math.min(0.8, duration / 4),
+        (duration - elapsed) / Math.min(1.2, duration / 4))
+      return { progress: elapsed / duration, open: phase * phase * (3 - 2 * phase) }
     },
 
-    /** 21 点共用确定的播放时间，保持展开、波形流动与收拢在跳转前后一致。 */
-    getBridgeParticles({ elapsed, unfold }) {
-      return Array.from({ length: 21 }, (_, index) => {
-        const group = Math.floor(index / 7) - 1
-        const isCore = index % 7 === 3
-        const envelope = Math.sin((index + 1) / 22 * Math.PI)
-        const wave = (Math.sin(elapsed * 3.2 - index * 0.55) + 1) / 2
-        const drift = Math.sin(elapsed * 2.4 - group * 0.8)
-        const x = group * 18 * (1 - unfold) + (index - 10) * 7 * unfold
-        const y = drift * (1 - unfold) * 2
-        const scale = 1 + unfold * envelope * (1 + wave * 3.5)
-        const opacity = isCore ? 0.72 + wave * 0.28 : unfold * (0.3 + wave * 0.6)
-        return {
-          transform: `translate3d(${x.toFixed(3)}px, ${y.toFixed(3)}px, 0) scaleY(${scale.toFixed(3)})`,
-          opacity: opacity.toFixed(3)
-        }
-      })
-    },
-
-    /** 复用歌词 RAF，仅更新桥段 DOM；Vue 管理布局/显隐，不重写这些逐帧样式。 */
-    updateBridgeAnimation(element = this.$refs.bridgeIndicator) {
+    /** 只读歌词时钟直接驱动短线，减少动态时由 CSS 使用公开进度。 */
+    updateBridgeAnimation(element = this.$refs.bridgeIndicator, sampledTime) {
       if (!element || !this.isBridgeActive || !this.bridgeInfo || this.isDisposed || !this.visible || this.pauseUpdates) return
       let frame = bridgeAnimationFrames.get(this)
       if (frame?.element !== element) {
-        frame = { element, particles: element.querySelectorAll('.bridge-particle'), aura: element.querySelector('.bridge-aura'),
-          media: window.matchMedia?.('(prefers-reduced-motion: reduce)'), time: null, reduced: null }
+        frame = { element, meter: element.querySelector('.bridge-meter'),
+          media: window.matchMedia?.('(prefers-reduced-motion: reduce)') }
         bridgeAnimationFrames.set(this, frame)
       }
-      // matchMedia.matches 会跟随系统偏好变化，无需额外监听或动画时钟。
-      if (frame.media?.matches) {
-        if (!frame.reduced) element.style.setProperty('--bridge-color', 'var(--lyric-text)')
-        frame.reduced = true
+      if (!frame.meter || frame.media?.matches) {
         frame.time = null
         return
       }
-      frame.reduced = false
-      const sampledTime = this.seekPreviewTime ?? this.previewTime ?? this.readPlaybackTime?.() ?? this.currentPlayTime
-      const time = Number.isFinite(sampledTime) ? sampledTime : this.currentPlayTime
+      const sample = sampledTime ?? this.seekPreviewTime ?? this.previewTime ?? this.readPlaybackTime?.()
+      const time = Number.isFinite(sample) ? sample : this.internalPlayTime
       if (frame.time === time && frame.bridge === this.bridgeInfo) return
       frame.time = time
       frame.bridge = this.bridgeInfo
-      const motion = this.getBridgeMotion(time)
-      const particles = this.getBridgeParticles(motion)
-      frame.particles.forEach((particle, index) => {
-        particle.style.transform = particles[index].transform
-        particle.style.opacity = particles[index].opacity
-      })
-      if (frame.aura) {
-        frame.aura.style.opacity = String(0.1 + motion.pulse * 0.08)
-        frame.aura.style.transform = `scale(${0.8 + motion.pulse * 0.2})`
+      const { progress, open } = this.getBridgeMotion(time)
+      frame.meter.style.setProperty('--bridge-progress', String(progress))
+      if (open !== frame.open) {
+        frame.meter.style.setProperty('--bridge-open', String(open))
+        frame.open = open
       }
-      const progress = motion.elapsed / this.bridgeInfo.duration * 100
-      element.style.setProperty('--bridge-color', `color-mix(in srgb, var(--lyric-text) 88%, ${this.getBridgeProgressColor(progress)})`)
-    },
-
-    /** 连续插值既有桥段主题色，作为光点的轻微染色，避免中点跳色。 */
-    getBridgeProgressColor(value = this.bridgeProgress) {
-      const progress = Math.max(0, Math.min(100, value))
-      return progress <= 50
-        ? `color-mix(in srgb, var(--lyric-bridge-green) ${100 - progress * 2}%, var(--lyric-bridge-yellow))`
-        : `color-mix(in srgb, var(--lyric-bridge-yellow) ${200 - progress * 2}%, var(--lyric-bridge-red))`
     },
 
     /** 桥段占用中心的一行，已唱完的前句留在其上方；屏外行保留位置以承接跨行跳转。 */

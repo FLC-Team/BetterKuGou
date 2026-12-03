@@ -292,6 +292,7 @@ let unsubscribePlaylistCacheAuth = null
 let playlistCacheInitialization = 0
 let playlistCacheReady = false
 const pageSessionVersion = ref(0)
+let offlineSelectionKey = ''
 const favoritesRevision = ref(0)
 const cachedPageNames = ['HomeView', 'FavoriteView', 'RankDetailView', 'AlbumDetailView', 'ArtistView', 'SearchView', 'DailyRecommendView', 'DiscoverView', 'MyMusicView']
 const pageSessionKey = computed(() => `${userLoggedIn.value ? userInfo.value?.userid || 'user' : 'guest'}:${pageSessionVersion.value}`)
@@ -321,6 +322,7 @@ const resetPageSession = () => {
   navigationPending.value = false
   navigationHistory.value = []
   pageSessionVersion.value++
+  offlineSelectionKey = ''
   playlistDirectoryRequestId++
   playlistDirectoryTask = null
   userPlaylistsLoaded.value = false
@@ -438,6 +440,18 @@ const musicLibrary = createMusicLibrary({
     return onlineUserPlaylists
   },
   getFavoriteBinding: userId => localStorage.getItem(`favorite_playlist_binding:${userId}`),
+  offlineCache: {
+    async has(id) {
+      if (!window.electronAPI?.playlistCache) return false
+      await playlistCacheTask
+      return playlistCacheState.value?.playlists.some(item => String(item.id) === String(id))
+    },
+    update: snapshot => callPlaylistCache('updatePlaylist', cloneDeep(snapshot)),
+    onError(error) {
+      logger.warn('App', '云端歌单已修改，离线副本校验未完成', { name: error?.name, code: error?.code })
+      showLibraryNotice('云端歌单已修改，离线副本尚未完成核对。联网打开歌单可刷新。', 'warning')
+    }
+  },
   saveFavoriteBinding: (userId, listId) => localStorage.setItem(`favorite_playlist_binding:${userId}`, String(listId)),
   onFavorites: (songs, resource) => {
     onlineUserPlaylists = onlineUserPlaylists.map(item => String(item.listId) === String(resource.listId) ? { ...item, isFavorite: true } : item)
@@ -803,8 +817,14 @@ async function handleDownloadSongs(input) {
   } catch (error) { showLibraryNotice(error.message || '创建下载任务失败，请重试', 'error') }
 }
 
+function consumeOfflineSelection(song) {
+  const selected = offlineSelectionKey
+  offlineSelectionKey = ''
+  return Boolean(selected && selected === librarySongKey(song))
+}
 /** 同一音源的显式点播也要恢复暂停或重试。复用已有 prop 避免再触发一次选歌监听。 */
-function startQueueSelection(song, index) {
+function startQueueSelection(song, index, preferOffline = false) {
+  offlineSelectionKey = preferOffline ? librarySongKey(song) : ''
   playlistIndex.value = index
   const player = musicPlayerRef.value
   if (player?.song && librarySongKey(player.song) === librarySongKey(song)) {
@@ -816,7 +836,7 @@ function startQueueSelection(song, index) {
 }
 
 /** 点播已入队歌曲时沿用其位置，新曲紧跟当前选择，保留后续曲目及插播。 */
-const handlePlay = (song) => {
+const handlePlay = (song, preferOffline = false) => {
   if (!librarySongKey(song)) return
   restoredPlaybackState.value = null
   const queue = playlist.value
@@ -825,7 +845,7 @@ const handlePlay = (song) => {
     index = Math.min(playlistIndex.value + 1, queue.length)
     playlist.value = [...queue.slice(0, index), song, ...queue.slice(index)]
   }
-  startQueueSelection(playlist.value[index], index)
+  startQueueSelection(playlist.value[index], index, preferOffline === true)
 }
 
 /** 一次替换整份队列。歌单行可指定起播位置，显式播放全部默认从首项开始。 */
@@ -1641,7 +1661,7 @@ provide('songActions', songActionEvents)
               <SettingsView
                 ref="settingsViewRef"
                 v-else-if="currentView === 'settings'" key="settings" class="page-view view-settings"
-                @close="handleCloseSettings" @settings-changed="handleSettingsChanged"
+                @close="handleCloseSettings" @settings-changed="handleSettingsChanged" @play="handlePlay($event, true)"
                 @open-theme-studio="themeStudioOpen = true"
               />
               <HomeView
@@ -1733,6 +1753,7 @@ provide('songActions', songActionEvents)
         :song="currentSong"
         :playlist="playlist"
         :initial-playback-state="restoredPlaybackState"
+        :consume-offline-selection="consumeOfflineSelection"
         @previous="handlePrevious"
         @next="handleNext"
         @play-next="handlePlayNext"

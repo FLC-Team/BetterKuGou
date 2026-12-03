@@ -14,7 +14,7 @@
 
 ## 直接子目录
 
-- `assets/`：Windows 深浅色 Logo 位图及 macOS DMG 背景图。
+- `assets/` 保存 Windows 深浅色 Logo 位图、macOS DMG 背景及 Linux 启动器图标源文件。
 
 ## 核心流程
 
@@ -26,7 +26,7 @@
 
 发起安装的账户同时有个人和全局记录时阻止继续。提权子进程只识别全局记录，避免把管理员的个人版当作原账户的安装。使用现有应用 ID 和数据目录，完成页由用户选择启动或关闭。静默安装被拒绝，避免绕过许可证与降级确认。
 
-首次选择所有用户时取消管理员授权会停留在范围页。已有全局版升级取消授权会终止安装。首装需要专用空目录，所有用户版使用 Program Files 下受保护的专用目录。目录检查拒绝重解析点、系统目录和不安全路径，空间检查覆盖目标盘与临时盘。
+首次选择所有用户时取消管理员授权会停留在范围页。已有全局版升级取消授权会终止安装。首装允许新建或选择专用空目录，升级沿用已登记并通过验证的原路径。所有用户版可安装到其他本地盘上的普通空目录，文件脚本按目录内容判断是否可用于首装或升级。目录检查拒绝重解析点、系统目录和不安全路径，空间检查覆盖目标盘与临时盘。
 
 新版先在目标卷的同级工作目录解包，解包或校验失败时原目录保持可用。文件全部就绪后用同卷移动完成替换，保留旧目录直到新版本登记成功。安装阶段的失败通过工作目录记录恢复。旧版或包含额外文件的目录在用户确认后保留为同级备份。卸载使用安装时生成的文件清单，只移除对应文件和清空的子目录，并保留应用数据。
 
@@ -58,7 +58,9 @@ macOS 保留 Finder 拖放；DMG 背景说明首次安装与退出后替换。Li
 
 `windows-architecture.nsh` 在读取安装范围和路径前选择与旧通用包一致的注册表视图，64 位 Windows 上的各架构安装与卸载共用 64 位视图。独立 ARM64 安装包校验系统架构并使用该架构的解包大小检查空间，独立 x64 安装包也支持系统明确启用了 x64 用户态仿真的 ARM64 Windows。
 
-静态图像由 `pwsh -NoProfile -File scripts/generate-installer-assets.ps1` 在 Windows PowerShell 7 下从公共 Logo 生成，附加 `-WindowsOnly` 仅更新 NSIS 深浅 Logo；其他平台直接打包已提交的 640 × 420 与 1280 × 840 DMG 背景。Windows 的实际版本比较由 `tests/installer-nsis.test.cjs` 提取原函数编译并执行验证。
+Linux DEB、RPM 和 AppImage 共用 `betterkugou.desktop` 与 `Icon=betterkugou`。DEB/RPM 将图标放入 hicolor 主题目录，AppImage 内置桌面入口和图标，桌面菜单注册由 AppImage 集成工具处理。Electron 的 `desktopName` 匹配该入口文件名，`StartupWMClass` 匹配 X11 窗口类名。
+
+Windows PowerShell 7 下执行 `pwsh -NoProfile -File scripts/generate-installer-assets.ps1` 可从公共 Logo 生成静态图像。`-WindowsOnly` 仅更新 NSIS 深浅 Logo，`-LinuxOnly` 仅更新 Linux 图标源文件。打包直接读取已提交的图像。Windows 的实际版本比较由 `tests/installer-nsis.test.cjs` 提取原函数编译并执行验证。
 
 `node scripts/generate-installer-motion.cjs` 使用纯 Node 生成全部静音原生动画资源，无外部编码器或新增依赖；打包直接读取已提交 AVI。
 

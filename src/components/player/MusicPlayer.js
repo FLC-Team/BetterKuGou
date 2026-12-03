@@ -19,7 +19,7 @@ import VolumeControl from './VolumeControl.vue'
 import AnimatedSlider from '../common/AnimatedSlider.vue'
 import contextMenuManager from '../../utils/contextMenuManager.js'
 import { useSettingsStore } from '../../stores/settingsStore.js'
-import { PLAYBACK_QUALITY_OPTIONS, normalizePlaybackQuality, readPlaybackQuality } from '../../utils/playbackQuality.js'
+import { PLAYBACK_QUALITY_OPTIONS, normalizePlaybackQuality, readPlaybackQuality, confirmedCacheQuality } from '../../utils/playbackQuality.js'
 import { getPlaylistCacheAPI, waitForPlaylistCacheSession, getPlaylistCacheSessionVersion } from '../../utils/playlistCache.js'
 import { cloneDeep } from '../../utils/objectUtils.js'
 import { parseDesktopLyrics } from '../../utils/desktopLyrics.js'
@@ -31,6 +31,8 @@ import playlistIcon from '../../assets/icons/playlist.svg'
 import repeatAllIcon from '../../assets/icons/repeat_all.svg'
 import repeatOneIcon from '../../assets/icons/repeat_one.svg'
 import shuffleIcon from '../../assets/icons/shuffle.svg'
+
+const OPTIONAL_CACHE_WAIT_MS = 200
 
 export default {
   name: 'MusicPlayer',
@@ -60,7 +62,8 @@ export default {
     initialPlaybackState: {
       type: Object,
       default: null
-    }
+    },
+    consumeOfflineSelection: { type: Function, default: null }
   },
   setup() {
     const settingsStore = useSettingsStore()
@@ -177,9 +180,10 @@ export default {
       cacheSourceLeases: new Set(),
       loadedSongDetail: null,
       loadedCacheSessionVersion: null,
-      playedCacheSongs: new Set(),
+      playedCacheSongKey: null,
       queuedCacheSongs: new Set(),
       cachedLyricData: null,
+      pendingLyricData: null,
       currentLyricsFromCache: false,
       currentLyricsFromLibrary: false,
       qualityMessage: '',
@@ -772,38 +776,31 @@ export default {
         sessionVersion: getPlaylistCacheSessionVersion(), deckVersion: ++this.deckVersions[slot],
         leaseId: null, mediaLeaseId: null, ready: false, detail: song, committed: false }
       const valid = () => this.isPreparationValid(preparation)
-      const wait = operation => waitForPlaybackOperation(operation, { signal: controller.signal })
-      const readCache = async allowFallback => {
+      const wait = (operation, timeout) => waitForPlaybackOperation(operation, { signal: controller.signal, timeout })
+      const readCache = async (allowFallback, timeout, excludeQuality) => {
         let lookupActive = true
         try {
           return await wait(this.readCachedSource(song, quality, allowFallback, () => lookupActive && valid(),
-            lease => { preparation.leaseId = lease }))
+            lease => { preparation.leaseId = lease }, excludeQuality), timeout)
         } catch (error) {
           if (controller.signal.aborted) throw error
           logger.trace('MusicPlayer', '本地音源查询未完成，继续在线加载', { name: error?.name, code: error?.code })
           return null
         } finally { lookupActive = false }
       }
-      preparation.promise = (async () => {
-        let response = getPlaylistCacheAPI()?.getSource && !options.refreshCachedSource
-          ? await readCache(Boolean(options.cachedNetworkFallback)) : null
-        if (!valid()) throw Object.assign(new Error('歌曲加载已取消'), { name: 'AbortError' })
-        if (!response && options.cachedNetworkFallback) throw new Error('在线音源连接中断，尚无可用离线缓存')
-        if (!response) {
-          try {
-            if (song.source !== 'cloud' && !song.album_audio_id) {
-              const detail = await wait(getSongDetail(song.hash, { signal: controller.signal }))
-              if (detail?.status === 1 && detail.data?.length) preparation.detail = { ...song, ...detail.data[0] }
-            }
-            const detail = preparation.detail
-            response = await wait(song.source === 'cloud' ? getCloudSongUrl(detail, { signal: controller.signal })
-              : getSongUrl(detail.hash, detail.album_id || 0, detail.album_audio_id || 0, quality, { signal: controller.signal }))
-          } catch (error) {
-            if (!valid() || !this.isPlaybackNetworkFailure(error)) throw error
-            response = await readCache(true)
-            if (!response) throw error
-          }
+      let attemptedOnline = false
+      const onlineSource = async () => {
+        attemptedOnline = true
+        if (song.source !== 'cloud' && !preparation.detail.album_audio_id) {
+          const info = await wait(getSongDetail(song.hash, { signal: controller.signal }))
+          if (!valid()) throw Object.assign(new Error('歌曲加载已取消'), { name: 'AbortError' })
+          if (info?.status === 1 && info.data?.length) preparation.detail = { ...song, ...info.data[0] }
         }
+        const detail = preparation.detail
+        return wait(song.source === 'cloud' ? getCloudSongUrl(detail, { signal: controller.signal })
+          : getSongUrl(detail.hash, detail.album_id || 0, detail.album_audio_id || 0, quality, { signal: controller.signal }))
+      }
+      preparation.promise = (async () => {
         const install = async value => {
           if (!valid()) throw Object.assign(new Error('歌曲加载已取消'), { name: 'AbortError' })
           if (value?.status !== 1) throw new Error(this.getPlayErrorMessage(value))
@@ -845,21 +842,37 @@ export default {
           if (oldMediaLease !== preparation.mediaLeaseId) this.releaseMediaSource(oldMediaLease)
           audio.src = url
           audio.currentTime = 0
-          const ready = waitForPlaybackReady(audio, controller.signal)
-          try { audio.load() } catch (error) {
-            controller.abort()
-            await ready.catch(() => {})
-            throw error
+          await waitForPlaybackReady(audio, controller.signal, () => audio.load())
+        }
+        // Try an online source once. A genuine network failure may still use a different local quality.
+        let triedAlternative = false
+        let failedCacheQuality = options.excludeQuality
+        preparation.recoverSource = async error => {
+          if (!valid() || error?.name === 'AbortError' || error?.name === 'NotAllowedError') throw error
+          if (preparation.leaseId) {
+            this.reportUnplayableCache(preparation.leaseId, audio, error)
+            failedCacheQuality = preparation.response?.requestedQuality || quality
+            this.releaseCacheSource(preparation.leaseId)
+            this.deckLeases[slot] = preparation.leaseId = null
+            if (attemptedOnline) throw error
+            try { await install(await onlineSource()); return } catch (onlineError) { error = onlineError }
           }
-          await ready
+          if (!valid() || triedAlternative || !attemptedOnline || !this.isPlaybackNetworkFailure(error)) throw error
+          triedAlternative = true
+          const alternative = await readCache(true, undefined, failedCacheQuality)
+          if (!alternative) throw error
+          try { await install(alternative) } catch (localError) {
+            if (valid()) this.reportUnplayableCache(preparation.leaseId, audio, localError)
+            throw localError
+          }
         }
-        try { await install(response) }
-        catch (error) {
-          if (preparation.leaseId || !valid() || !this.isPlaybackNetworkFailure(error)) throw error
-          response = await readCache(true)
-          if (!response) throw error
-          await install(response)
-        }
+        const cacheOnly = Boolean(options.cachedNetworkFallback)
+        const useAnyCachedQuality = cacheOnly || options.preferOffline === true
+        const budget = useAnyCachedQuality || navigator.onLine === false ? undefined : OPTIONAL_CACHE_WAIT_MS
+        const cached = getPlaylistCacheAPI()?.getSource && !options.refreshCachedSource ? await readCache(useAnyCachedQuality, budget) : null
+        if (!valid()) throw Object.assign(new Error('歌曲加载已取消'), { name: 'AbortError' })
+        if (!cached && cacheOnly) throw new Error('在线音源连接中断，尚无可用离线缓存')
+        try { await install(cached || await onlineSource()) } catch (error) { await preparation.recoverSource(error) }
         preparation.ready = valid()
         return preparation
       })()
@@ -1078,15 +1091,30 @@ export default {
       for (const leaseId of this.cacheSourceLeases) this.releaseCacheSource(leaseId)
     },
 
+    /** Only confirmed decoder/format failures invalidate the exact leased file. Timeouts can still try online. */
+    reportUnplayableCache(leaseId, audio, error) {
+      if (!leaseId || audio?.getAttribute('src') !== `bk-cache://media/${leaseId}` ||
+          !([3, 4].includes(audio.error?.code) || ['EncodingError', 'NotSupportedError'].includes(error?.name))) return
+      try {
+        Promise.resolve(getPlaylistCacheAPI()?.invalidateSource?.(leaseId)).catch(failure => {
+          logger.warn('MusicPlayer', '标记不可播放缓存失败', { name: failure?.name, code: failure?.code })
+        })
+      } catch (failure) {
+        logger.warn('MusicPlayer', '标记不可播放缓存失败', { name: failure?.name, code: failure?.code })
+      }
+    },
+
     /** 迟到、取消或换账号的查询必须归还租约，不能把候选文件留成正在播放。 */
-    async readCachedSource(song, quality, allowFallback, isCurrent, onLease) {
+    async readCachedSource(song, quality, allowFallback, isCurrent, onLease, excludeQuality) {
       try {
         const api = await waitForPlaylistCacheSession()
         if (!api?.getSource || !isCurrent()) return null
         const source = await api.getSource({ hash: song.hash, quality, allowFallback,
+          ...(excludeQuality ? { excludeQuality } : {}),
           ...(song.source === 'cloud' ? { source: 'cloud', sourceUserId: song.sourceUserId } : {}) })
         if (source?.leaseId) this.cacheSourceLeases.add(source.leaseId)
-        if (!isCurrent() || source?.status !== 1 || typeof source.url !== 'string' || !source.url) {
+        if (!isCurrent() || source?.status !== 1 || typeof source.url !== 'string' || !source.url ||
+            (excludeQuality && source.requestedQuality === excludeQuality)) {
           this.releaseCacheSource(source?.leaseId)
           return null
         }
@@ -1112,22 +1140,25 @@ export default {
       return error
     },
 
-    /** 已提交在线音源发生明确网络错误时，以原进度和播放意图换成本地源。 */
+    /** 从失败的已提交音源切换到另一来源，保留播放意图、位置和身份。 */
     handleAudioError() {
       const audio = this.getActiveAudio()
-      if (this.isDisposed || this.isLoadingSong || this.pendingSong || !audio || audio.error?.code !== 2 ||
-          this.cacheSourceLeaseId || this.loadedSongHash !== this.currentSong?.hash ||
-          !getPlaylistCacheAPI()?.getSource) return
+      if (this.isDisposed || this.isLoadingSong || this.pendingSong || this.loadedSongHash !== this.currentSong?.hash ||
+          ![2, 3, 4].includes(audio?.error?.code) || !getPlaylistCacheAPI()?.getSource ||
+          this.loadedCacheSessionVersion !== getPlaylistCacheSessionVersion()) return
+      const fromCache = Boolean(this.cacheSourceLeaseId)
+      if (!fromCache && audio.error.code !== 2) return
+      if (fromCache) this.reportUnplayableCache(this.cacheSourceLeaseId, audio)
       this.requestSong(this.currentSong, this.trackTransition, {
         quality: this.loadedQualityPreference || this.qualityPreference,
         qualityChange: true,
-        cachedNetworkFallback: true,
+        ...(fromCache ? { refreshCachedSource: true, excludeQuality: this.loadedQualityPreference } : { cachedNetworkFallback: true }),
         restoreState: { songHash: this.currentSong.hash, currentTime: audio.currentTime, isPlaying: this.isPlaying }
       })
     },
 
     /** 只在已确认音源实际播放后入队；暂停恢复和待选歌曲都不能触发下载。 */
-    cachePlayedSong(recacheLyrics = false) {
+    cachePlayedSong(checkStoredLyrics = false) {
       const audio = this.getActiveAudio()
       if (this.isDisposed || !audio || audio.paused || !this.currentSong?.hash ||
           this.loadedSongHash !== this.currentSong.hash || this.isLoadingSong ||
@@ -1135,9 +1166,13 @@ export default {
       const song = this.loadedSongDetail || this.currentSong
       const version = this.loadedCacheSessionVersion
       const quality = song.source === 'cloud' ? 'original' : this.loadedQualityPreference || this.qualityPreference
-      const songKey = `${version}:${song.hash}`
-      this.playedCacheSongs.add(songKey)
-      const key = `${songKey}:${quality}`
+      const songKey = `${version}:${librarySongKey(song)}`
+      this.playedCacheSongKey = songKey
+      const key = `${songKey}:${quality}:${this.audioSourceVersion}`
+      const mediaLeaseId = this.deckMediaLeases[this.activeAudioSlot]
+      const actualQuality = !this.cacheSourceLeaseId && song.source !== 'cloud' ? confirmedCacheQuality(this.currentQuality) : null
+      const storedLyrics = checkStoredLyrics && (this.currentLyricsFromCache || this.cachedLyricData === this.currentLyricData)
+        ? this.currentLyricData : null
       if (!this.queuedCacheSongs.has(key)) {
         this.queuedCacheSongs.add(key)
         Promise.resolve().then(async () => {
@@ -1146,12 +1181,19 @@ export default {
             this.queuedCacheSongs.delete(key)
             return
           }
-          await api.cacheSong({ song: cloneDeep(song), quality })
+          const state = await api.cacheSong({ song: cloneDeep(song), quality,
+            ...(mediaLeaseId ? { mediaLeaseId } : {}), ...(actualQuality ? { actualQuality } : {}) })
+          if (storedLyrics && state?.hasLyrics === false && state.enabled !== false && !this.isDisposed &&
+              version === getPlaylistCacheSessionVersion() && this.samePlaybackSource(song, this.currentSong) &&
+              storedLyrics === this.currentLyricData) {
+            this.currentLyricsFromCache = false
+            this.cachedLyricData = null
+            this.cachePlayedLyrics()
+          }
         }).catch(error => {
           logger.warn('MusicPlayer', '保存已播放歌曲缓存失败', { name: error?.name, code: error?.code })
         }).finally(() => this.queuedCacheSongs.delete(key))
       }
-      if (recacheLyrics) this.currentLyricsFromCache = false
       this.cachePlayedLyrics()
     },
 
@@ -1160,20 +1202,19 @@ export default {
       const data = this.currentLyricData
       const hash = this.currentSong?.hash
       const version = this.loadedCacheSessionVersion
-      if (!hash || !data || this.isLyricPlaceholder || this.currentLyricsFromCache || this.currentLyricsFromLibrary || this.cachedLyricData === data ||
+      if (!hash || !data || this.isLyricPlaceholder || this.currentLyricsFromCache || this.currentLyricsFromLibrary ||
+          this.cachedLyricData === data || this.pendingLyricData === data ||
           this.loadedSongHash !== hash || version !== getPlaylistCacheSessionVersion() ||
-          !this.playedCacheSongs.has(`${version}:${hash}`)) return
-      this.cachedLyricData = data
+          this.playedCacheSongKey !== `${version}:${librarySongKey(this.currentSong)}`) return
+      this.pendingLyricData = data
       Promise.resolve().then(async () => {
         const api = await waitForPlaylistCacheSession()
-        if (this.isDisposed || version !== getPlaylistCacheSessionVersion() || !api?.putLyrics) {
-          if (this.cachedLyricData === data) this.cachedLyricData = null
-          return
-        }
-        await api.putLyrics({ hash, data: cloneDeep(data) })
+        if (this.isDisposed || version !== getPlaylistCacheSessionVersion() || !api?.putLyrics) return
+        const stored = await api.putLyrics({ hash, data: cloneDeep(data) })
+        if (stored != null && this.currentLyricData === data && version === getPlaylistCacheSessionVersion()) this.cachedLyricData = data
       }).catch(error => {
         logger.warn('MusicPlayer', '保存已播放歌词缓存失败', { name: error?.name, code: error?.code })
-      }).finally(() => { if (this.cachedLyricData === data) this.cachedLyricData = null })
+      }).finally(() => { if (this.pendingLyricData === data) this.pendingLyricData = null })
     },
 
     /** 只读动画时钟绕过界面进度节流；换源和回滚期间不泄漏临时音源的零时间。 */
@@ -1216,6 +1257,7 @@ export default {
     /** 将选歌及动效来源一起排队，并使尚未完成的歌曲及歌词响应失效。 */
     requestSong(song, transition = 'select', options = {}) {
       if (!song?.hash || this.isDisposed) return Promise.resolve(false)
+      if (this.consumeOfflineSelection?.(song)) options = { ...options, preferOffline: true }
       // Retry navigation is still the user's original action: a later pause must survive unavailable tracks.
       if (!options.preservePlaybackIntent) {
         this.playbackIntentVersion++
@@ -1264,7 +1306,8 @@ export default {
       this.cancelProgressDrag()
       this.naturalLoopSeek = null
       this.getAudioTransition().settle()
-      const qualityChange = Boolean(options.qualityChange && this.samePlaybackSource(this.currentSong, song) &&
+      const switchToOffline = options.preferOffline && !this.cacheSourceLeaseId
+      const qualityChange = Boolean((options.qualityChange || switchToOffline) && this.samePlaybackSource(this.currentSong, song) &&
         this.loadedSongHash === song.hash && previousAudio.getAttribute('src'))
       const requestedQuality = song.source === 'cloud' ? 'original' : normalizePlaybackQuality(options.quality ?? this.qualityPreference)
       const restoreState = options.restoreState?.songHash === song.hash ? options.restoreState : null
@@ -1327,7 +1370,7 @@ export default {
           return true
         }
         const prepared = this.preparedNext
-        if (!options.refreshCachedSource && !options.cachedNetworkFallback && prepared &&
+        if (!options.refreshCachedSource && !options.cachedNetworkFallback && !options.preferOffline && prepared &&
             prepared.key === this.preparationKey(song, requestedQuality) && !prepared.controller.signal.aborted) {
           preparation = prepared
           this.preparedNext = null
@@ -1356,18 +1399,18 @@ export default {
             // An explicit pause while play was pending cancels autoplay, not the selected song.
             if (!controller.signal.aborted && this.playbackIntentVersion !== intentVersion && !this.desiredPlaying &&
                 error?.name === 'AbortError' && !incoming.error) incoming.pause()
-            else if (!preparation.leaseId && this.isPlaybackNetworkFailure(error) && this.isCurrentSongRequest(requestId)) {
-              const slot = preparation.slot
-              this.releasePreparation(preparation)
-              controller = new AbortController()
-              this.songAbortController = controller
-              preparation = this.createSongPreparation(song, requestedQuality, slot, { cachedNetworkFallback: true }, controller)
-              await preparation.promise
-              if (!this.isCurrentSongRequest(requestId)) return false
+            else {
+              await preparation.recoverSource(error)
+              if (!this.isCurrentSongRequest(requestId) || !this.isPreparationValid(preparation)) return false
               const resumeTime = restoreState ? restoreState.currentTime : qualityChange ? previousAudio.currentTime : 0
               incoming.currentTime = Math.max(0, Number.isFinite(resumeTime) ? resumeTime : 0)
-              if (this.desiredPlaying) await waitForPlaybackOperation(incoming.play(), { signal: controller.signal, audio: incoming })
-            } else throw error
+              if (this.desiredPlaying) {
+                try { await waitForPlaybackOperation(incoming.play(), { signal: controller.signal, audio: incoming }) } catch (retryError) {
+                  if (this.isPreparationValid(preparation)) this.reportUnplayableCache(preparation.leaseId, incoming, retryError)
+                  throw retryError
+                }
+              }
+            }
           }
         }
         if (!this.isCurrentSongRequest(requestId) || !this.isPreparationValid(preparation)) return false
@@ -1404,6 +1447,7 @@ export default {
           this.currentLyricData = null
           this.cachedLyricData = null
           this.currentLyricsFromCache = false
+          this.playedCacheSongKey = null
           this.playbackInstanceId++
           this.beginListeningHistory()
           this.syncDesktopTrack(preparation.detail)
@@ -1429,7 +1473,8 @@ export default {
         if (qualityChange) this.qualityMessage = `音质切换失败：${message}。已保留原音源。`
         else {
           this.failedSong = song
-          this.failedSongOptions = { quality: requestedQuality, ...(restoreState ? { restoreState } : {}) }
+          this.failedSongOptions = { quality: requestedQuality, ...(restoreState ? { restoreState } : {}),
+            ...(options.preferOffline ? { preferOffline: true } : {}) }
           this.songLoadError = `“${getSongSearchKeyword(song) || '所选歌曲'}”加载失败：${message}`
           this.showError(this.songLoadError)
         }

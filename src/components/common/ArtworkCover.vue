@@ -79,8 +79,9 @@ const sourceGeneration = ref(0)
 const coverElement = shallowRef(null)
 const active = ref(true)
 const visible = ref(false)
-const useViewport = computed(() => props.viewport && props.loading !== 'eager')
-const canLoad = computed(() => !useViewport.value || (active.value && visible.value))
+const hasDisplayLookup = typeof getPlaylistCacheAPI()?.getArtworkForDisplay === 'function'
+const useViewport = computed(() => (props.viewport || hasDisplayLookup) && props.loading !== 'eager')
+const canLoad = computed(() => active.value && (!useViewport.value || visible.value))
 const imageLoading = computed(() => useViewport.value ? 'eager' : props.loading)
 let artworkLeaseId = null
 let disposed = false
@@ -106,9 +107,9 @@ onDeactivated(() => {
   visible.value = false
 })
 
-/** A viewport exit drops unfinished work while retaining images that already loaded. */
+/** Keep loaded remote images on scrolling, but release disk leases that are no longer displayed. */
 watch([source, canLoad], ([url, allowed], [previousUrl], onCleanup) => {
-  if (url !== previousUrl || (!allowed && displaySource.value && !loaded.value && !failed.value)) {
+  if (url !== previousUrl || (!allowed && displaySource.value && (artworkLeaseId || (!loaded.value && !failed.value)))) {
     sourceGeneration.value++
     releaseArtworkLease(artworkLeaseId)
     artworkLeaseId = null
@@ -124,7 +125,7 @@ watch([source, canLoad], ([url, allowed], [previousUrl], onCleanup) => {
     if (!isCurrent()) return
     let cached = null
     try {
-      if (session === getPlaylistCacheSessionVersion()) cached = await callPlaylistCache('getArtwork', url)
+      if (session === getPlaylistCacheSessionVersion()) cached = await callPlaylistCache(hasDisplayLookup ? 'getArtworkForDisplay' : 'getArtwork', url)
     } catch (error) {
       logger.trace('ArtworkCover', '读取封面缓存失败', { name: error?.name })
     }
@@ -157,7 +158,7 @@ function isCurrentImage(event) {
 function handleLoad(event) {
   if (!isCurrentImage(event)) return
   loaded.value = true
-  if (!source.value || displaySource.value !== source.value) return
+  if (hasDisplayLookup || !source.value || displaySource.value !== source.value) return
   // 不替换已经显示的网络图片，避免下载完成后重复解码和触发 load。
   callPlaylistCache('cacheArtwork', source.value).then(cached => {
     releaseArtworkLease(cached?.leaseId)

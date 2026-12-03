@@ -20,7 +20,8 @@
 @media (prefers-reduced-motion: reduce) { .favorite-view .collection-art { transform: none; } }
 .selection-actions { flex-wrap:wrap; margin:16px 0; color:var(--color-text-secondary); font-size:12px; }
 .selection-actions label { display:flex; align-items:center; gap:8px; }
-.selection-actions .selection-toggle { color:var(--color-primary); }
+.favorite-view .song-item { user-select: none; }
+.favorite-view .section-heading .selection-hint { display: inline; }
 .favorite-view input[type=checkbox] { width:15px; height:15px; margin:0; accent-color:var(--color-primary); cursor:pointer; }
 .favorite-view input[type=checkbox]:focus-visible { outline:2px solid var(--color-primary); outline-offset:3px; }
 

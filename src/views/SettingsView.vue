@@ -58,7 +58,7 @@
           <div class="setting-item">
             <div class="setting-info">
               <label class="setting-label" for="fullscreen-alignment">歌词文字对齐</label>
-              <p class="setting-desc" id="fullscreen-alignment-desc">选择歌词在栏内左对齐、居中或右对齐。</p>
+              <p class="setting-desc" id="fullscreen-alignment-desc">歌词、前奏条和间奏条共用所选的对齐方式。</p>
             </div>
             <AnimatedSelect id="fullscreen-alignment" class="setting-select" v-model="localSettings.fullscreenLyrics.alignment"
               label="歌词文字对齐" :options="fullscreenLyricAlignments" aria-describedby="fullscreen-alignment-desc" />
@@ -125,7 +125,7 @@
             <div class="setting-item">
               <div class="setting-info">
                 <label class="setting-label" for="fullscreen-background-motion">背景动态</label>
-                <p class="setting-desc" id="fullscreen-background-motion-desc">鼓点跳动随音乐节奏起伏，流沙让背景缓慢流动。</p>
+                <p class="setting-desc" id="fullscreen-background-motion-desc">鼓点随音乐节奏起伏。流沙让当前专辑封面的色彩在播放时缓缓流动。</p>
               </div>
               <AnimatedSelect id="fullscreen-background-motion" class="setting-select" v-model="localSettings.fullscreenLyrics.backgroundMotion"
                 label="背景动态" :options="fullscreenBackgroundMotions" aria-describedby="fullscreen-background-motion-desc" />
@@ -165,7 +165,7 @@
 
         <section class="settings-section" id="download-section" :ref="sectionRefs.download" data-section="download" :hidden="!isSectionVisible('download')" :inert="!isSectionVisible('download')" :class="{ 'is-active': isSectionVisible('download') }" aria-labelledby="download-heading">
           <header class="section-header"><div><p class="eyebrow">{{ activeCategory }}</p><h2 id="download-heading" tabindex="-1">下载与缓存</h2><p>管理听过的音乐、存储空间与缓存位置。</p></div></header>
-          <PlaylistCacheSettings v-model="localSettings.download" :before-action="flushEditableSettings" />
+          <PlaylistCacheSettings v-model="localSettings.download" :active="isSectionVisible('download')" :before-action="flushEditableSettings" @play="emit('play', $event)" />
           <div class="setting-group"><MusicDownloadSettings v-model="localSettings.download" :before-action="flushEditableSettings" /></div>
         </section>
 
@@ -236,7 +236,7 @@ import AnimatedSlider from '../components/common/AnimatedSlider.vue'
 import packageInfo from '../../package.json'
 import { applyTheme } from '../utils/themeManager.js'
 
-const emit = defineEmits(['close', 'settings-changed', 'open-theme-studio'])
+const emit = defineEmits(['close', 'settings-changed', 'open-theme-studio', 'play'])
 
 async function openThemeStudio() {
   if (await flushEditableSettings()) emit('open-theme-studio')

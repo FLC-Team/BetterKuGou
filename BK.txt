@@ -2,23 +2,25 @@
 
 本文件保留既有历史资料。当前项目逻辑与维护规则以 BK.md、各目录同名 .md、AGENTS.md 和 agent.md 为准。
 
-## 更新日期：2026-11-08
+## 更新日期：2026-12-03
 
-全屏与桌面歌词默认逐字左右填亮。全屏复用真实音频逐帧采样，可在“歌词窗口”的“全屏歌词”面板调整高亮、模糊强度、控件、排版和背景来源及动效。文字对齐独立于歌词栏位置，悬停渐变去除该行模糊，双击或使用键盘跳转句首。桌面用有上限的权威时间插值，下一句保持句首并自然上移。当前时序、缓存和生命周期说明见 src/components/player/player.md 与 electron/electron.md。
+全屏与桌面歌词默认逐字左右填亮。全屏复用真实音频逐帧采样，可在“歌词窗口”的“全屏歌词”面板调整高亮、模糊强度、控件、排版和背景来源及动效。前奏和间奏条以三段短线与倒计时显示进度，跟随歌词文字对齐，独立于歌词栏位置。流沙通过 ArtworkCover 加载当前歌曲封面并在播放时流动。悬停渐变去除该行模糊，双击或使用键盘跳转句首。桌面用有上限的权威时间插值，下一句保持句首并自然上移。当前时序、缓存和生命周期说明见 src/components/player/player.md 与 electron/electron.md。
 桌面歌词设置由 DesktopLyricSettings 编辑原有草稿，双端 normalizeDesktopLyrics 校验后持久化；独立窗口消费显示/动效/字体配色/阴影，主进程策略处理暂停与同屏全屏隐藏、悬停透明、置顶和解锁热点。Windows 外部全屏观察器按需运行，隐藏窗口停止绘制，节能模式降低刷新频率。详见 electron/services/services.md 与 src/stores/stores.md。
 Windows 任务栏歌词等待 `windowsTaskbar.ps1` 提供首个任务栏快照；`taskbarLyricService.js` 在所选任务栏收起时隐藏歌词并保留已有嵌入，展开后按设置与播放状态恢复。详见 electron/services/services.md。
+
+Windows 后台播放时，桌面歌词和灵动岛只在锁定状态或窗口模式实际切换时调整可聚焦性。保存播放进度沿用当前窗口状态。
 
 ## 模块结构
 
 - `src/App.vue`：根级页面切换、登录状态、播放队列、会话恢复和快捷键。
 - `src/views/`：主页、搜索、收藏、排行、歌手、专辑、登录、推荐和设置页面。
-  - `logic/ArtistView.js`、`logic/FavoriteView.js`：复杂页面逻辑。
+  - `logic/ArtistView.js`、`logic/FavoriteView.js`：歌手与歌单页面逻辑。歌单按账号和资源记住本机排序，收藏和通用曲目列表通过长按歌曲进入批量操作。
   - `styles/`：Artist、Favorite、Settings 的 scoped 样式。
 - `src/components/`：可复用组件。
   - `common/`：`ContextMenu.vue`。
   - `common/AppDialog.vue`：主窗口全屏动画确认，供关闭窗口、更新安装、批量下载和歌单操作共用。
   - `common/AnimatedSlider.vue`：设置、音量和播放进度的原生数值输入，共用主题轨道及悬停、聚焦和按压反馈；播放器继续分开处理预览与提交。
-  - `common/ArtworkCover.vue`：歌单曲目封面进入视口后优先查本地缓存，限制在途查询并清理滑过的未完成加载。
+  - `common/ArtworkCover.vue`：歌单与榜单封面进入视口后共用缓存取图，离开视口或页面停用时释放文件租约。
   - `layout/`：`TitleBar.vue`、`Sidebar.vue`、`UserMenu.vue`。
   - `player/`：播放器、歌词、播放列表及独立逻辑/样式。
 - `src/api/`：登录与音乐 HTTP 封装，目标为 `localhost:6500`；识别酷狗认证失效响应并通知根组件退出假登录状态。
@@ -27,7 +29,7 @@ Windows 任务栏歌词等待 `windowsTaskbar.ps1` 提供首个任务栏快照�
 - `src/components/common/ThemePackages.vue`：主题切换、文件导入更新、移除、独立视觉快照导出及主界面背景选择。
 - `electron/main.js`：窗口、托盘、IPC、快捷键和应用退出编排。
 - `electron/services/backendService.js`：本地 API 启停、健康检查和超时清理。
-- `electron/services/playlistCacheWorker.cjs`：维护离线歌单和媒体缓存。首次或文件变化时读取媒体复核摘要，连续访问共用校验结果并合并写入访问记录。
+- `electron/services/playlistCacheWorker.cjs`：维护账号歌单、音频、歌词和封面。异常索引保留文件，容量按文件变动核算，淘汰前核实可用空间。已授权的完整播放流可供缓存共用，坏音源通过租约失效。设置页可分页查询、播放和移除本账号缓存歌曲，详见 BK.md 与 electron/services/services.md。
 - `electron/settingsStore.js`：主进程设置的串行原子持久化与损坏文件备份。
 - `KuGouMusicApi/server.js`：动态 API 路由、缓存、请求转发和敏感参数脱敏。
 
@@ -74,6 +76,7 @@ Windows 任务栏歌词等待 `windowsTaskbar.ps1` 提供首个任务栏快照�
 - 页面只进入 `src/views/`；通用组件进入 `src/components/<类别>/`。
 - 新复杂服务优先从 `electron/main.js` 抽到 `electron/services/`。
 - Logo 统一使用 `public/logo.png`，Electron 加载页、托盘和渲染页面共同复用；加载状态统一使用全局 `.loading-spinner`。
+- Linux 打包从公共 Logo 派生的方形资源生成 hicolor 图标，窗口与 `betterkugou.desktop` 使用相同的启动器标识。详见 installer/installer.md。
 - 项目当前没有插件加载器，不恢复空的 `plugins/`、`config/` 或第二套 `globalState`。
 - 修改目录或关键调用关系后同步本文件和 `PROJECT_STRUCTURE.md`。
 
@@ -83,7 +86,7 @@ Windows 任务栏歌词等待 `windowsTaskbar.ps1` 提供首个任务栏快照�
 - 编译：`npm run build`
 - 当前平台目录包：`npm run electron:build -- --dir`
 - Windows 安装包：`npm run build:win`
-  Windows NSIS 先校验目录和空间，在目标卷严格解包并替换程序目录。安装失败恢复旧文件，卸载按清单清理，保留额外文件。
+  Windows NSIS 允许自定义首装的专用空目录，升级沿用通过校验的原路径。所有用户安装也可使用其他本地盘上的普通空目录。安装器在目标卷严格解包并替换程序目录。安装失败恢复旧文件，卸载按清单清理并保留额外文件。
   GitHub 按 Windows x64/x86/ARM64、macOS x64/ARM64、Linux x64/ARM64 分开发布。更新随客户端架构选包，Linux 优先同安装格式。
   应用内更新先由 GitHub 官方发布核对资产及 SHA-256。代理用于发现和传输。
 - 输出：`dist/`、`dist-electron/`、`release/`

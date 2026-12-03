@@ -6,6 +6,7 @@ const http = require('node:http')
 const https = require('node:https')
 const dns = require('node:dns')
 const net = require('node:net')
+const { Readable } = require('node:stream')
 const { parentPort, workerData, isMainThread } = require('node:worker_threads')
 
 const API_BASE = 'http://localhost:6500'
@@ -21,6 +22,13 @@ function copy(value) { return value == null ? value : JSON.parse(JSON.stringify(
 function cacheError(code, message) { return Object.assign(new Error(message), { code }) }
 function normalizeHash(value) { return typeof value === 'string' && /^[a-z\d_-]{1,128}$/i.test(value) && !['__proto__', 'constructor', 'prototype'].includes(value.toLowerCase()) ? value.toLowerCase() : null }
 function normalizeQuality(value) { return QUALITY.has(value) ? value : '128' }
+function qualityRank(quality) { return ['128', '320', 'flac', 'high'].indexOf(quality) }
+function encodedQualityRank(record) {
+  if (['flac', 'ape', 'wav'].includes(record.extname)) return qualityRank('flac')
+  const bitrate = Number(record.bitrate)
+  if (!(bitrate > 0)) return -1
+  return qualityRank(Math.round(bitrate > 1000 ? bitrate / 1000 : bitrate) >= 320 ? '320' : '128')
+}
 function songHash(song) { return normalizeHash(song?.hash ?? song?.Hash ?? song?.FileHash ?? song?.filehash) }
 function isCloud(song) { return song?.source === 'cloud' }
 function songIdentity(song) { return `${isCloud(song) ? `cloud:${String(song.sourceUserId || '')}:` : 'catalog:'}${songHash(song)}` }
@@ -147,16 +155,26 @@ function requestStream(rawUrl, { signal, localApi = false, artwork = false, allo
 }
 
 /** All disk state and downloads live in one Worker; the main process only holds opaque leases. */
-function createCacheEngine({ cacheRoot, apiBase = API_BASE, allowLocalTestUrls = false, limitBytesOverride, protectedFiles = [], retryBaseDelayMs = 1000, taglibPath, onState = () => {}, onAuthExpired = () => {}, onSourceReady = () => {} }) {
+function createCacheEngine({ cacheRoot, apiBase = API_BASE, allowLocalTestUrls = false, limitBytesOverride, retryBaseDelayMs = 1000, taglibPath, openPlaybackStream, onState = () => {}, onAuthExpired = () => {}, onSourceReady = () => {} }) {
   let root = path.resolve(cacheRoot)
   const accounts = new Map()
+  const unreadableAccounts = new Set()
+  const unmeasuredAccounts = new Set()
+  const indexDigests = new Map()
+  const fileSizes = new Map()
   const removedPlaylists = new Map()
+  const removingSongs = new Set()
   const active = new Map()
+  const playbackLeases = new WeakMap()
+  const upgrades = new Map()
   const leases = new Map()
   const deferredDeletes = new Map()
   const verifiedFiles = new WeakMap()
+  const verifiedLyrics = new WeakMap()
   const pendingAccess = new Map()
+  const evicting = new Set()
   let session = null
+  let authPaused = false
   let current = null
   let generation = 0
   let revision = 0
@@ -187,24 +205,51 @@ function createCacheEngine({ cacheRoot, apiBase = API_BASE, allowLocalTestUrls =
   function withDisk(operation) { const result = diskChain.then(operation); diskChain = result.catch(() => {}); return result }
   function withCapacity(operation) { const result = capacityChain.then(operation); capacityChain = result.catch(() => {}); return result }
 
-  async function diskUsage(directory = root) {
-    let total = 0
+  /** Maintain the quota from successful file operations; enumerate only when opening a cache directory. */
+  function accountFileSize(filename, size) {
+    const key = path.relative(root, filename)
+    usedBytes += size - (fileSizes.get(key) || 0)
+    if (size) fileSizes.set(key, size)
+    else fileSizes.delete(key)
+  }
+
+  async function discardFile(filename) {
+    await fsp.rm(filename, { force: true })
+    accountFileSize(filename, 0)
+  }
+
+  async function measureDirectory(directory = root) {
     let entries
-    try { entries = await fsp.readdir(directory, { withFileTypes: true }) } catch (error) { if (error.code === 'ENOENT') return 0; throw error }
+    try { entries = await fsp.readdir(directory, { withFileTypes: true }) } catch (error) { if (error.code === 'ENOENT') return; throw error }
     for (const entry of entries) {
       const target = path.join(directory, entry.name)
-      if (entry.isDirectory()) total += await diskUsage(target)
+      if (entry.isDirectory() && directory === root && /^[a-f\d]{64}$/.test(entry.name)) await measureAccount(entry.name)
+      else if (entry.isDirectory()) await measureDirectory(target)
       else if (entry.isFile()) {
-        try { total += (await fsp.stat(target)).size } catch (error) { if (error.code !== 'ENOENT') throw error }
+        if (!fileSizes.has(path.relative(root, target))) {
+          try { accountFileSize(target, (await fsp.stat(target)).size) } catch (error) { if (error.code !== 'ENOENT') throw error }
+        }
       }
     }
-    return total
+  }
+
+  /** A locked account can have unknown size. Keep healthy reads available while quota admissions wait. */
+  async function measureAccount(account) {
+    if (unmeasuredAccounts.has(account)) {
+      for (const key of fileSizes.keys()) if (key.startsWith(account + path.sep)) accountFileSize(path.join(root, key), 0)
+    }
+    try {
+      await measureDirectory(path.join(root, account))
+      unmeasuredAccounts.delete(account)
+    } catch (error) {
+      unmeasuredAccounts.add(account)
+      console.warn('[playlistCacheWorker] 账号目录暂时无法计量', { code: error.code })
+    }
   }
 
   async function writeIndex(index) {
     const access = pendingAccess.get(index)
     const serialized = JSON.stringify(index)
-    if (Buffer.byteLength(serialized) > 16 * 1024 ** 2) throw cacheError('INVALID_PLAYLIST', '歌单缓存内容过大')
     const target = indexPath(index)
     await fsp.mkdir(path.dirname(target), { recursive: true })
     const temp = `${target}.${crypto.randomBytes(6).toString('hex')}.tmp`
@@ -217,44 +262,69 @@ function createCacheEngine({ cacheRoot, apiBase = API_BASE, allowLocalTestUrls =
           await new Promise(resolve => setTimeout(resolve, 25 * (attempt + 1)))
         }
       }
+      accountFileSize(target, Buffer.byteLength(serialized))
+      indexDigests.set(index.account, digest(serialized))
       if (pendingAccess.get(index) === access) pendingAccess.delete(index)
     } finally { await fsp.rm(temp, { force: true }).catch(() => {}) }
   }
 
   function reservedBytes() { return [...active.values()].reduce((sum, item) => sum + Math.max(0, (item.reserved || 0) - (item.written || 0)), 0) }
-  function largestIndexSize() { return Math.max(0, ...[...accounts.values()].map(index => Buffer.byteLength(JSON.stringify(index)))) }
+  function indexWriteBudget(indices) {
+    let bytes = 0
+    for (const index of indices) bytes = Math.max(bytes, Buffer.byteLength(JSON.stringify(index)))
+    return bytes
+  }
 
   // Called only under capacityChain. Metadata's temporary atomic-write copy counts too.
-  async function ensureSpace(extra, canEvict = true) {
-    usedBytes = await diskUsage()
+  async function ensureSpace(extra, canEvict = true, protect = null) {
     const changed = new Set()
+    if (limitBytes >= 0 && unmeasuredAccounts.size) {
+      if (!canEvict) return null
+      throw Object.assign(cacheError('SPACE', '部分缓存目录无法读取，暂无法核实剩余配额。'), { changed })
+    }
     if (limitBytes < 0 || usedBytes + reservedBytes() + extra <= limitBytes) return changed
     if (!canEvict) return null
     const candidates = []
     for (const index of accounts.values()) {
       for (const record of Object.values(index.songs)) {
-        if (record.file && !isLeased(index.account, record.file) && ![...active.values()].some(item => item.record === record)) candidates.push({ index, record, kind: 'song' })
+        if (record.file && !isLeased(index.account, record.file) && ![...active.values()].some(item => item.record === record || item.previous === record)) candidates.push({ index, record, kind: 'song' })
       }
       for (const record of Object.values(index.artworks)) if (record.file && !isLeased(index.account, record.file) && ![...active.values()].some(item => item.record === record)) candidates.push({ index, record, kind: 'artwork' })
+      for (const [key, record] of Object.entries(index.lyrics)) if (record.file && record !== protect) candidates.push({ index, record, key, kind: 'lyric' })
     }
     candidates.sort((a, b) => (a.record.lastUsed || 0) - (b.record.lastUsed || 0))
-    while (usedBytes + reservedBytes() + extra > limitBytes && candidates.length) {
-      const candidate = candidates.shift()
-      await removeRecord(candidate.index, candidate.record, candidate.kind)
-      changed.add(candidate.index)
-      usedBytes = await diskUsage()
+    let required = usedBytes + reservedBytes() + extra - limitBytes
+    let recoverable = 0
+    const selected = []
+    for (const candidate of candidates) {
+      const size = fileSizes.get(path.join(candidate.index.account, candidate.record.file)) || 0
+      if (!size) continue
+      const indexSize = fileSizes.get(path.join(candidate.index.account, 'index.json')) || 0
+      required = Math.max(required, usedBytes + reservedBytes() + indexSize - limitBytes)
+      selected.push(candidate)
+      recoverable += size
+      if (recoverable >= required) break
     }
+    if (recoverable < required) throw Object.assign(cacheError('SPACE', '缓存空间不足'), { changed })
+    for (const candidate of selected) evicting.add(candidate.record)
+    try {
+      for (const candidate of selected) {
+        await removeRecord(candidate.index, candidate.record, candidate.kind, candidate.key)
+        changed.add(candidate.index)
+      }
+    } catch (error) { error.changed = changed; throw error }
+    finally { for (const candidate of selected) evicting.delete(candidate.record) }
     if (usedBytes + reservedBytes() + extra > limitBytes) throw Object.assign(cacheError('SPACE', '缓存空间不足'), { changed })
     return changed
   }
 
-  async function persist(index) {
+  async function persist(index, allowEviction = Boolean(index)) {
     return withCapacity(async () => {
       const indices = index ? new Set([index]) : new Set(pendingAccess.keys())
       if (!indices.size) return
       // Account for the full new index before it is written, including large playlist snapshots.
       let changed
-      try { changed = await ensureSpace(largestIndexSize(), Boolean(index)) } catch (error) {
+      try { changed = await ensureSpace(indexWriteBudget(indices), allowEviction) } catch (error) {
         if (error.changed?.size) await withDisk(async () => { for (const item of error.changed) if (item !== index) await writeIndex(item) })
         throw error
       }
@@ -262,9 +332,13 @@ function createCacheEngine({ cacheRoot, apiBase = API_BASE, allowLocalTestUrls =
       for (const item of indices) changed.add(item)
       return withDisk(async () => {
         for (const item of changed) await writeIndex(item)
-        usedBytes = await diskUsage()
       })
     })
+  }
+
+  /** A removal must publish its smaller index before deleting files, without evicting a different account. */
+  function commitRemoval(index) {
+    return withCapacity(() => withDisk(() => writeIndex(index)))
   }
 
   async function flushAccess() {
@@ -284,67 +358,99 @@ function createCacheEngine({ cacheRoot, apiBase = API_BASE, allowLocalTestUrls =
     accessTimer.unref?.()
   }
 
+  /** A directory whose index cannot be understood stays read-only until it can be reopened safely. */
+  async function loadAccount(account) {
+    const directory = path.join(root, account)
+    const children = await fsp.readdir(directory, { withFileTypes: true })
+    let index
+    let serialized
+    try {
+      serialized = await fsp.readFile(path.join(directory, 'index.json'), 'utf8')
+      index = JSON.parse(serialized)
+    } catch (error) {
+      if (error.code !== 'ENOENT' || children.length) throw error
+      index = emptyIndex(account)
+    }
+    if (!index || index.version !== 1 || index.account !== account || !Array.isArray(index.playlists) ||
+        [index.songs, index.lyrics, index.artworks].some(value => !value || typeof value !== 'object' || Array.isArray(value))) {
+      throw cacheError('CACHE_INDEX_UNAVAILABLE', '缓存索引格式无法识别，已保留原文件。')
+    }
+    index.playlists = index.playlists.filter(item => item && typeof item === 'object' && item.id != null && Array.isArray(item.songs))
+      .map(item => ({ ...publicData(item), id: String(item.id), songs: publicData(item.songs.filter(song => song && typeof song === 'object')), name: String(item.name || '歌单'), isFavorite: item.isFavorite === true }))
+    for (const [key, record] of Object.entries(index.songs)) {
+      if (!record || typeof record !== 'object' || !normalizeHash(record.hash) || !record.song || typeof record.song !== 'object' ||
+          (isCloud(record.song) ? record.quality !== 'original' || !record.song.sourceUserId || digest(String(record.song.sourceUserId)) !== index.account : !QUALITY.has(record.quality)) ||
+          key !== songKey(record.song, record.quality)) { delete index.songs[key]; continue }
+      if (record.status === 'evicted' && !record.file) { delete index.songs[key]; continue }
+      record.kind = 'song'
+      record.key = key
+      record.song = publicData(record.song)
+      if (record.detail) record.detail = publicData(record.detail)
+      if (record.file) {
+        try { filePath(account, record.file) } catch { delete index.songs[key] }
+      }
+    }
+    for (const [key, record] of Object.entries(index.artworks)) {
+      if (!record || typeof record !== 'object' || !/^[a-f\d]{64}$/.test(key) || typeof record.url !== 'string' || digest(record.url) !== key) { delete index.artworks[key]; continue }
+      record.kind = 'artwork'
+      record.key = key
+      if (record.file) { try { filePath(account, record.file) } catch { delete index.artworks[key] } }
+    }
+    for (const [hash, lyric] of Object.entries(index.lyrics)) {
+      if (!normalizeHash(hash) || !lyric || typeof lyric !== 'object' ||
+          (lyric.file && !/^[a-f\d]{64}\.lyric$/.test(lyric.file))) delete index.lyrics[hash]
+    }
+    for (const record of [...Object.values(index.songs), ...Object.values(index.artworks)]) {
+      if (['downloading', 'queued', 'waiting-network'].includes(record.status)) { record.status = 'queued'; record.attempts = 0; record.nextAttempt = 0 }
+      if (record.status === 'complete') {
+        let valid = false
+        try {
+          if (record.file) {
+            const target = filePath(account, record.file)
+            const { size } = await fsp.stat(target)
+            accountFileSize(target, size)
+            valid = size === record.size
+          }
+        } catch (error) { if (error.code !== 'ENOENT') throw error }
+        if (!valid) {
+          if (record.kind === 'artwork') delete index.artworks[record.key]
+          else delete index.songs[record.key]
+        }
+      }
+    }
+    // Interrupted files are never published and are removed before resuming the original request.
+    for (const child of children) {
+      if (child.isFile() && /^(?:[a-f\d]{64}\.[a-f\d]{16}\.part|(?:index\.json|[a-f\d]{64}\.lyric)\.[a-f\d]{12}\.tmp)$/.test(child.name)) await discardFile(path.join(directory, child.name))
+    }
+    accounts.set(account, index)
+    if (serialized == null) indexDigests.delete(account)
+    else indexDigests.set(account, digest(serialized))
+  }
+
+  async function tryLoadAccount(account) {
+    try {
+      await loadAccount(account)
+      unreadableAccounts.delete(account)
+    } catch (error) {
+      unreadableAccounts.add(account)
+      console.warn('[playlistCacheWorker] 无法读取缓存索引，保留该目录中的全部文件', { name: error.name, code: error.code })
+    }
+  }
+
   const ready = (async () => {
     await fsp.mkdir(root, { recursive: true })
     for (const entry of await fsp.readdir(root, { withFileTypes: true })) {
-      if (!entry.isDirectory() || !/^[a-f\d]{64}$/.test(entry.name)) continue
-      let index
-      try { index = JSON.parse(await fsp.readFile(path.join(root, entry.name, 'index.json'), 'utf8')) } catch { index = emptyIndex(entry.name) }
-      if (!index || index.version !== 1 || index.account !== entry.name || !Array.isArray(index.playlists) || !index.songs || typeof index.songs !== 'object' || Array.isArray(index.songs) || !index.lyrics || typeof index.lyrics !== 'object' || Array.isArray(index.lyrics) || !index.artworks || typeof index.artworks !== 'object' || Array.isArray(index.artworks)) index = emptyIndex(entry.name)
-      index.playlists = index.playlists.filter(item => item && typeof item === 'object' && item.id != null && Array.isArray(item.songs))
-        .map(item => ({ ...publicData(item), id: String(item.id), songs: publicData(item.songs.filter(song => song && typeof song === 'object')), name: String(item.name || '歌单'), isFavorite: item.isFavorite === true }))
-      for (const [key, record] of Object.entries(index.songs)) {
-        if (!record || typeof record !== 'object' || !normalizeHash(record.hash) || !record.song || typeof record.song !== 'object' ||
-            (isCloud(record.song) ? record.quality !== 'original' || !record.song.sourceUserId || digest(String(record.song.sourceUserId)) !== index.account : !QUALITY.has(record.quality)) ||
-            key !== songKey(record.song, record.quality)) { delete index.songs[key]; continue }
-        record.kind = 'song'
-        record.key = key
-        record.song = publicData(record.song)
-        if (record.detail) record.detail = publicData(record.detail)
-        if (record.file) {
-          try { filePath(entry.name, record.file) } catch { delete index.songs[key] }
-        }
-      }
-      for (const [key, record] of Object.entries(index.artworks)) {
-        if (!record || typeof record !== 'object' || !/^[a-f\d]{64}$/.test(key) || typeof record.url !== 'string' || digest(record.url) !== key) { delete index.artworks[key]; continue }
-        record.kind = 'artwork'
-        record.key = key
-        if (record.file) { try { filePath(entry.name, record.file) } catch { delete index.artworks[key] } }
-      }
-      for (const hash of Object.keys(index.lyrics)) if (!normalizeHash(hash) || !index.lyrics[hash] || typeof index.lyrics[hash] !== 'object') delete index.lyrics[hash]
-      accounts.set(entry.name, index)
-      for (const record of Object.values(index.songs)) {
-        if (['downloading', 'queued', 'waiting-network'].includes(record.status)) { record.status = 'queued'; record.attempts = 0; record.nextAttempt = 0 }
-        if (record.status === 'complete') {
-          let valid = false
-          try { valid = record.file && (await fsp.stat(filePath(entry.name, record.file))).size === record.size } catch { /* A missing cache file is recoverable on the next real playback. */ }
-          if (!valid) { delete record.file; record.status = 'evicted' }
-        }
-      }
-      for (const [key, record] of Object.entries(index.artworks)) {
-        if (['downloading', 'queued', 'waiting-network'].includes(record.status)) { record.status = 'queued'; record.attempts = 0; record.nextAttempt = 0 }
-        if (record.status === 'complete') {
-          let valid = false
-          try { valid = record.file && (await fsp.stat(filePath(entry.name, record.file))).size === record.size } catch { /* Loaded artwork can be fetched again. */ }
-          if (!valid) delete index.artworks[key]
-        }
-      }
-      // Interrupted files are never published and are removed before resuming the original request.
-      const referenced = new Set([...Object.values(index.songs), ...Object.values(index.artworks)].map(record => record.file).filter(Boolean))
-      for (const lease of protectedFiles) if (lease.account === entry.name && typeof lease.file === 'string') referenced.add(lease.file)
-      for (const child of await fsp.readdir(path.join(root, entry.name), { withFileTypes: true })) {
-        if (child.isFile() && child.name !== 'index.json' && (!referenced.has(child.name) || /\.(?:part|tmp)$/.test(child.name))) await fsp.rm(path.join(root, entry.name, child.name), { force: true })
-      }
+      if (entry.isDirectory() && /^[a-f\d]{64}$/.test(entry.name)) await tryLoadAccount(entry.name)
     }
-    usedBytes = await diskUsage()
+    await measureDirectory()
   })()
 
   function snapshot() {
     return {
-      revision: ++revision, generation, userId: session?.userId ?? null, enabled, usedBytes, limitBytes,
+      revision: ++revision, generation, userId: session?.userId ?? null, enabled, usedBytes, limitBytes, usageIncomplete: unmeasuredAccounts.size > 0,
       cacheDirectory: root,
       migration: migration ? { phase: migration.phase, copiedBytes: migration.copiedBytes, verifiedBytes: migration.verifiedBytes, totalBytes: migration.totalBytes, targetDirectory: migration.targetRoot } : null,
-      migrationWarning,
+      migrationWarning, ...(session && !current ? { error: { code: 'CACHE_INDEX_UNAVAILABLE', message: '缓存索引暂时无法读取，已有文件已保留。请检查目录权限后重试。' } } : {}),
       cachedSongCount: new Set(Object.values(current?.songs || {}).filter(record => record.status === 'complete' && record.file).map(record => songIdentity(record.song))).size,
       playlists: (current?.playlists || []).map(playlist => {
         const allHashes = playlist.songs.map(songHash)
@@ -353,7 +459,7 @@ function createCacheEngine({ cacheRoot, apiBase = API_BASE, allowLocalTestUrls =
         const hashes = [...new Set(matching.filter(record => record.status === 'complete' && record.file).map(record => record.hash))]
         const cachedIdentities = new Set(matching.filter(record => record.status === 'complete' && record.file).map(record => songIdentity(record.song)))
         const statuses = matching.map(record => record.status)
-        const status = !enabled || current.paused || playlist.paused ? 'paused'
+        const status = !enabled || current.paused || authPaused || playlist.paused ? 'paused'
           : statuses.includes('downloading') || statuses.includes('queued') ? 'caching'
             : statuses.includes('space') ? 'space'
               : statuses.includes('waiting-network') ? 'waiting-network'
@@ -373,20 +479,26 @@ function createCacheEngine({ cacheRoot, apiBase = API_BASE, allowLocalTestUrls =
     return Object.values(current.songs).filter(record => identities.has(songIdentity(record.song)))
   }
   function recordAllowed(record) {
-    if (!current || current.paused || current.suppressed) return false
+    if (removingSongs.has(record)) return false
+    if (!current || current.paused || authPaused || current.suppressed) return false
     if (record.kind === 'artwork') return true
     const playlists = current.playlists.filter(item => item.songs.some(song => songIdentity(song) === songIdentity(record.song)))
     return !playlists.length || playlists.some(item => !item.paused)
   }
 
-  async function removeRecord(index, record, kind) {
+  async function removeRecord(index, record, kind, key) {
     if (record.file) {
       const file = filePath(index.account, record.file)
       if (isLeased(index.account, record.file)) deferredDeletes.set(file, { account: index.account, file: record.file })
-      else await fsp.rm(file, { force: true })
+      else await discardFile(file)
     }
-    if (kind === 'song') { delete record.file; delete record.sha256; delete record.size; record.status = 'evicted'; record.error = null }
-    else delete index.artworks[record.key]
+    if (kind === 'song') {
+      if (index.songs[record.key] === record) delete index.songs[record.key]
+      delete record.file
+      record.status = 'evicted'
+    }
+    else if (kind === 'lyric') delete index.lyrics[key]
+    else if (index.artworks[record.key] === record) delete index.artworks[record.key]
   }
 
   /** Reserve all in-flight bytes before writing; active downloads and granted leases are protected. */
@@ -397,7 +509,7 @@ function createCacheEngine({ cacheRoot, apiBase = API_BASE, allowLocalTestUrls =
       task.reserved = bytes
       try {
         // Reserve metadata growth for completion as well as its full temporary atomic copy.
-        const changed = await ensureSpace(largestIndexSize() + 4096)
+        const changed = await ensureSpace(indexWriteBudget([task.index]) + 4096)
         await withDisk(async () => { for (const index of changed) await writeIndex(index) })
       } catch (error) {
         task.reserved = 0
@@ -426,8 +538,8 @@ function createCacheEngine({ cacheRoot, apiBase = API_BASE, allowLocalTestUrls =
     return result
   }
 
-  async function download(task, url, artwork, responseMeta = {}) {
-    const response = await requestStream(url, { signal: task.controller.signal, artwork, allowLocalTestUrls })
+  async function download(task, url, artwork, responseMeta = {}, sharedResponse) {
+    const response = sharedResponse || await requestStream(url, { signal: task.controller.signal, artwork, allowLocalTestUrls })
     const declared = response.headers['content-length'] == null ? null : Number(response.headers['content-length'])
     const expected = declared ?? (Number(responseMeta.filesize) || (artwork ? 8 * 1024 ** 2 : 64 * 1024 ** 2))
     if (artwork && expected > 16 * 1024 ** 2) { response.destroy(); throw cacheError('INVALID_IMAGE', '封面文件过大') }
@@ -446,9 +558,9 @@ function createCacheEngine({ cacheRoot, apiBase = API_BASE, allowLocalTestUrls =
         sha.update(chunk)
         await handle.writeFile(chunk)
         task.written += chunk.length
+        accountFileSize(temporary, task.written)
         if (Date.now() - lastUsageReport >= 500) {
           lastUsageReport = Date.now()
-          usedBytes = await diskUsage()
           publish()
         }
       }
@@ -463,16 +575,47 @@ function createCacheEngine({ cacheRoot, apiBase = API_BASE, allowLocalTestUrls =
       // A cleared resource can still have an active playback lease; never overwrite it.
       const file = `${base}.${crypto.randomBytes(8).toString('hex')}.${format}`
       await fsp.rename(temporary, filePath(task.account, file))
+      accountFileSize(temporary, 0)
+      accountFileSize(filePath(task.account, file), task.written)
       if (!isCurrent(task) || task.controller.signal.aborted) {
-        await fsp.rm(filePath(task.account, file), { force: true })
+        await discardFile(filePath(task.account, file))
         throw cacheError('CANCELLED', '缓存任务已停止')
       }
       return { file, size: task.written, sha256: sha.digest('hex'), extname: format, mime: MIME[format], bitrate: Number(responseMeta.bitrate) || null }
     } finally {
       response.destroy()
       if (handle) await handle.close().catch(() => {})
-      await fsp.rm(temporary, { force: true }).catch(() => {})
+      await discardFile(temporary).catch(error => console.warn('[playlistCacheWorker] 临时文件清理失败', { code: error.code }))
     }
+  }
+
+  /** Reuse only an authorized full rendition. Interrupted playback falls back through the normal verified download. */
+  async function downloadAuthorizedSong(task, url, response) {
+    const leaseId = playbackLeases.get(task.record)
+    playbackLeases.delete(task.record)
+    if (!isCurrent(task) || task.controller.signal.aborted) throw cacheError('CANCELLED', '缓存任务已停止')
+    const shared = leaseId && await openPlaybackStream?.({ generation, userId: session.userId, leaseId,
+      identity: `${session.userId}:${songIdentity(task.record.song)}`, url, size: Number(response.filesize) || 0 })
+    if (!shared?.stream) return download(task, url, false, response)
+    const input = Readable.fromWeb(shared.stream, { signal: task.controller.signal })
+    input.on('error', () => { /* The async iterator receives failures even while reserving disk space. */ })
+    const timeout = setTimeout(() => input.destroy(cacheError('PLAYBACK_STREAM_LOST', '播放流已停止')), 8000)
+    const body = Readable.from(async function* () {
+      try {
+        for await (const chunk of input) { timeout.refresh(); yield chunk }
+      } catch { throw cacheError('PLAYBACK_STREAM_LOST', '播放流未完整传输') }
+    }())
+    body.headers = { 'content-length': String(shared.size) }
+    try { return await download(task, url, false, response, body) }
+    catch (error) {
+      if (!isCurrent(task) || task.controller.signal.aborted || !['PLAYBACK_STREAM_LOST', 'INVALID_AUDIO'].includes(error.code)) throw error
+      task.written = 0
+      task.reserved = 0
+    } finally {
+      clearTimeout(timeout)
+      input.destroy()
+    }
+    return download(task, url, false, response)
   }
 
   async function run(task) {
@@ -499,12 +642,28 @@ function createCacheEngine({ cacheRoot, apiBase = API_BASE, allowLocalTestUrls =
         if (Number(response.status) !== 1 || isPreview(response)) throw cacheError('PERMISSION', '没有完整歌曲的缓存权限')
         const url = Array.isArray(response.url) ? response.url[0] : response.url
         if (typeof url !== 'string' || !url) throw cacheError('PERMISSION', '没有完整歌曲的缓存权限')
-        result = await download(task, url, false, response)
+        result = await downloadAuthorizedSong(task, url, response)
         result.detail = publicData(detail)
       }
-      if (!isCurrent(task)) return
+      if (!isCurrent(task) || task.controller.signal.aborted) {
+        // Logout or disable may arrive after rename while download() closes and cleans the temporary file.
+        await discardFile(filePath(index.account, result.file))
+        return
+      }
+      if (task.previous && encodedQualityRank(result) <= encodedQualityRank(task.previous)) {
+        await discardFile(filePath(index.account, result.file))
+        return
+      }
       Object.assign(record, result, { status: 'complete', error: null, attempts: 0, lastUsed: Date.now() })
-      await persist(index)
+      if (task.previous) index.songs[record.key] = record
+      try { await persist(index) } catch (error) {
+        if (task.previous) index.songs[record.key] = task.previous
+        throw error
+      }
+      if (task.previous) {
+        try { await removeRecord(index, task.previous, 'song') }
+        catch (error) { console.warn('[playlistCacheWorker] 原音质文件暂未清理', { code: error.code }) }
+      }
       if (!task.artwork && isCurrent(task)) {
         try {
           onSourceReady({ generation, userId: session.userId,
@@ -518,7 +677,7 @@ function createCacheEngine({ cacheRoot, apiBase = API_BASE, allowLocalTestUrls =
       if (!isCurrent(task) || task.controller.signal.aborted) return
       // Publication can succeed before an index write fails; do not leave unusable quota behind.
       if (record.file) {
-        await fsp.rm(filePath(index.account, record.file), { force: true }).catch(() => {})
+        await discardFile(filePath(index.account, record.file)).catch(error => console.warn('[playlistCacheWorker] 未提交的文件清理失败', { code: error.code }))
         delete record.file
         delete record.size
         delete record.sha256
@@ -529,14 +688,14 @@ function createCacheEngine({ cacheRoot, apiBase = API_BASE, allowLocalTestUrls =
       record.error = { code: error.code || 'CACHE_FAILED', message: error.code === 'SPACE' ? '缓存空间不足' : permission ? '歌曲或封面无法完整缓存' : '缓存下载失败，请联网后重试' }
       record.nextAttempt = Date.now() + Math.min(30_000, Math.max(10, retryBaseDelayMs) * 2 ** record.attempts)
       if (error.code === 'AUTH_EXPIRED' && isCurrent(task)) {
-        index.paused = true
+        authPaused = true
         onAuthExpired({ generation, userId: session.userId })
         for (const other of active.values()) if (other !== task) { other.record.status = 'queued'; other.controller.abort() }
       }
-      await persist(index)
+      await persist(index, false)
     } finally {
+      if (upgrades.get(record.key) === record) upgrades.delete(record.key)
       if (active.get(task.id) === task) active.delete(task.id)
-      usedBytes = await diskUsage()
       publish()
       schedule()
     }
@@ -544,15 +703,16 @@ function createCacheEngine({ cacheRoot, apiBase = API_BASE, allowLocalTestUrls =
 
   function schedule() {
     if (schedulerTimer) { clearTimeout(schedulerTimer); schedulerTimer = null }
-    if (stopped || migration || !enabled || !session || !current || current.paused || current.suppressed) return
-    const queue = [...Object.values(current.songs), ...Object.values(current.artworks)]
+    if (stopped || migration || !enabled || !session || !current || current.paused || authPaused || current.suppressed) return
+    const queue = [...Object.values(current.songs), ...upgrades.values(), ...Object.values(current.artworks)]
       .filter(record => (record.status === 'queued' || record.status === 'waiting-network' && record.nextAttempt <= Date.now()) && recordAllowed(record))
     queue.sort((a, b) => (b.requestedAt || 0) - (a.requestedAt || 0))
     for (const record of queue) {
       if (active.size >= concurrency) break
       const id = `${current.account}:${record.key}`
       if (active.has(id)) continue
-      const task = { id, account: current.account, index: current, record, generation, artwork: record.kind === 'artwork', controller: new AbortController(), reserved: 0, written: 0 }
+      const previous = upgrades.get(record.key) === record ? current.songs[record.key] : null
+      const task = { id, account: current.account, index: current, record, previous, generation, artwork: record.kind === 'artwork', controller: new AbortController(), reserved: 0, written: 0 }
       active.set(id, task)
       task.promise = run(task).catch(() => { record.status = 'failed'; record.error = { code: 'DISK', message: '缓存文件写入失败，请检查磁盘' }; publish() })
     }
@@ -564,11 +724,11 @@ function createCacheEngine({ cacheRoot, apiBase = API_BASE, allowLocalTestUrls =
     }
   }
 
-  async function cancelActive(status = 'queued', predicate = () => true) {
+  async function cancelActive(status = 'queued', predicate = () => true, save = true) {
     const tasks = [...active.values()].filter(predicate)
     for (const task of tasks) { if (task.record.status === 'downloading') task.record.status = status; task.controller.abort() }
     await Promise.allSettled(tasks.map(task => task.promise))
-    for (const index of new Set(tasks.map(task => task.index))) await persist(index)
+    if (save) for (const index of new Set(tasks.map(task => task.index))) await persist(index, false)
   }
 
   /** Resolve every existing directory component without following user-supplied links. */
@@ -639,7 +799,7 @@ function createCacheEngine({ cacheRoot, apiBase = API_BASE, allowLocalTestUrls =
           const account = path.dirname(entry.relative)
           const name = path.basename(entry.relative)
           const index = accounts.get(account)
-          const referenced = name === 'index.json' || isLeased(account, name) || index && [...Object.values(index.songs), ...Object.values(index.artworks)].some(record => record.file === name)
+          const referenced = name === 'index.json' || isLeased(account, name) || index && [...Object.values(index.songs), ...Object.values(index.artworks), ...Object.values(index.lyrics)].some(record => record.file === name)
           if (referenced) {
             const destination = path.join(root, entry.relative)
             await migrationDirectory(path.dirname(destination))
@@ -662,6 +822,31 @@ function createCacheEngine({ cacheRoot, apiBase = API_BASE, allowLocalTestUrls =
     return complete
   }
 
+  /** Validate every account before migration rewrites any source index, including accounts added after startup. */
+  async function checkMigrationIndexes() {
+    const owners = new Set([...accounts.keys(), ...unreadableAccounts])
+    for (const entry of await fsp.readdir(root, { withFileTypes: true })) {
+      if (entry.isDirectory() && /^[a-f\d]{64}$/.test(entry.name)) owners.add(entry.name)
+    }
+    for (const account of owners) {
+      try {
+        if (!accounts.has(account) || unreadableAccounts.has(account)) await tryLoadAccount(account)
+        if (unmeasuredAccounts.has(account)) await measureAccount(account)
+        if (unreadableAccounts.has(account) || unmeasuredAccounts.has(account)) throw cacheError('CACHE_MIGRATION_INDEX', '无法核对缓存目录')
+        let stored = null
+        try { stored = digest(await fsp.readFile(path.join(root, account, 'index.json'))) }
+        catch (error) { if (error.code !== 'ENOENT') throw error }
+        if (stored !== (indexDigests.get(account) || null)) throw cacheError('CACHE_MIGRATION_INDEX', '原缓存索引发生变化')
+      } catch (error) {
+        unreadableAccounts.add(account)
+        pendingAccess.delete(accounts.get(account))
+        accounts.delete(account)
+        if (current?.account === account) current = null
+        throw Object.assign(cacheError('CACHE_MIGRATION_INDEX', '源目录中存在无法读取或已变化的账号索引，已有缓存保留在原位置。'), { cause: error })
+      }
+    }
+  }
+
   /** Freeze writes, copy all account data to a private staging folder, then publish a verified target. */
   async function prepareMigration(payload) {
     if (migration) throw cacheError('CACHE_MIGRATION_BUSY', '缓存正在迁移，请等待完成。')
@@ -680,9 +865,10 @@ function createCacheEngine({ cacheRoot, apiBase = API_BASE, allowLocalTestUrls =
     try {
       if (schedulerTimer) clearTimeout(schedulerTimer)
       schedulerTimer = null
-      await cancelActive()
+      await cancelActive('queued', () => true, false)
       await capacityChain
       await diskChain
+      await checkMigrationIndexes()
       // Flush normalized indices and the cancelled queue before any file is copied.
       await withDisk(async () => { for (const index of accounts.values()) await writeIndex(index) })
       for (const directory of await fsp.readdir(sourceRoot, { withFileTypes: true })) {
@@ -798,6 +984,9 @@ function createCacheEngine({ cacheRoot, apiBase = API_BASE, allowLocalTestUrls =
     if (!migration?.published || migration.phase !== 'committing') throw cacheError('CACHE_MIGRATION_STATE', '缓存迁移尚未完成复制校验。')
     const transaction = migration
     root = transaction.targetRoot
+    fileSizes.clear()
+    usedBytes = 0
+    for (const entry of transaction.entries) accountFileSize(path.join(root, entry.relative), entry.size)
     for (const lease of leases.values()) lease.path = filePath(lease.account, lease.file)
     const deferred = [...deferredDeletes.values()]
     deferredDeletes.clear()
@@ -863,13 +1052,25 @@ function createCacheEngine({ cacheRoot, apiBase = API_BASE, allowLocalTestUrls =
     generation = nextGeneration
     session = null
     await cancelActive()
+    upgrades.clear()
+    authPaused = false
     current = null
     if (value?.userId && value?.token) {
       session = { userId: String(value.userId), token: String(value.token) }
       const account = digest(session.userId)
+      if (unreadableAccounts.has(account)) await tryLoadAccount(account)
+      if (unmeasuredAccounts.has(account)) await measureAccount(account)
+      if (unreadableAccounts.has(account)) { publish(); return snapshot() }
       current = accounts.get(account) || emptyIndex(account)
       accounts.set(account, current)
       await fsp.mkdir(path.join(root, account), { recursive: true })
+      const expired = [...Object.values(current.songs), ...Object.values(current.artworks)].filter(record => record.error?.code === 'AUTH_EXPIRED')
+      if (expired.length) {
+        // Older indexes used the manual pause bit for expiry; new records use a session-only pause.
+        if (current.paused && current.manualPause !== true) current.paused = false
+        for (const record of expired) Object.assign(record, { status: 'queued', attempts: 0, nextAttempt: 0, error: null })
+        await persist(current, false)
+      }
     }
     publish()
     schedule()
@@ -890,7 +1091,6 @@ function createCacheEngine({ cacheRoot, apiBase = API_BASE, allowLocalTestUrls =
     let count = 0
     index.playlists = index.playlists.filter(playlist => playlist.isFavorite || ++count <= 10)
     try { await persist(index) } catch (error) { index.playlists = previousPlaylists; throw error }
-    usedBytes = await diskUsage()
     publish()
     schedule()
     return copy(item)
@@ -905,14 +1105,36 @@ function createCacheEngine({ cacheRoot, apiBase = API_BASE, allowLocalTestUrls =
     const quality = isCloud(payload.song) ? 'original' : normalizeQuality(payload.quality ?? qualityPreference)
     const key = songKey(payload.song, quality)
     const existing = current.songs[key]
-    if (existing?.status === 'complete' || active.has(`${current.account}:${key}`)) return snapshot()
+    const result = async () => {
+      try {
+        const hasLyrics = await readLyrics(hash, true)
+        return { ...snapshot(), hasLyrics }
+      } catch (error) {
+        // A locked lyric file does not invalidate it or change the outcome of the audio operation.
+        console.warn('[playlistCacheWorker] 暂时无法确认歌词文件', { code: error.code })
+        return snapshot()
+      }
+    }
+    const upgrading = existing?.status === 'complete'
+    if (active.has(`${current.account}:${key}`) || (upgrading && (isCloud(payload.song) ||
+        !QUALITY.has(payload.actualQuality) || qualityRank(payload.actualQuality) <= encodedQualityRank(existing)))) return result()
     current.suppressed = false
     const record = { key, hash, quality, kind: 'song', song: { ...publicData(payload.song), hash }, status: 'queued', attempts: 0, nextAttempt: 0, requestedAt: Date.now(), error: null }
-    current.songs[key] = record
-    await persist(current)
+    if (typeof payload.mediaLeaseId === 'string') playbackLeases.set(record, payload.mediaLeaseId)
+    if (upgrading) upgrades.set(key, record)
+    else {
+      const index = current
+      index.songs[key] = record
+      // Pending metadata alone must never evict a song before the incoming media size is known.
+      try { await persist(index, false) } catch (error) {
+        if (existing) index.songs[key] = existing
+        else delete index.songs[key]
+        throw error
+      }
+    }
     schedule()
     publish()
-    return snapshot()
+    return result()
   }
 
   /** Remove only this account's directory snapshot; audio records and active leases remain valid. */
@@ -922,10 +1144,9 @@ function createCacheEngine({ cacheRoot, apiBase = API_BASE, allowLocalTestUrls =
     const index = current
     const previous = index.playlists
     index.playlists = previous.filter(playlist => String(playlist.id) !== String(payload.id))
-    try { await persist(index) } catch (error) { index.playlists = previous; throw error }
+    try { await commitRemoval(index) } catch (error) { index.playlists = previous; throw error }
     if (!removedPlaylists.has(index.account)) removedPlaylists.set(index.account, new Set())
     removedPlaylists.get(index.account).add(String(payload.id))
-    usedBytes = await diskUsage()
     publish()
     return snapshot()
   }
@@ -946,10 +1167,14 @@ function createCacheEngine({ cacheRoot, apiBase = API_BASE, allowLocalTestUrls =
       if (verified?.target === target && verified.sha256 === sha256 && sameFileVersion(verified.stat, stat)) return true
       const hash = crypto.createHash('sha256')
       for await (const chunk of fs.createReadStream(target)) hash.update(chunk)
-      if (hash.digest('hex') !== sha256 || !sameFileVersion(stat, await fsp.lstat(target, { bigint: true }))) return false
+      if (!sameFileVersion(stat, await fsp.lstat(target, { bigint: true }))) throw cacheError('CACHE_FILE_CHANGED', '缓存文件正在变化，请重试')
+      if (hash.digest('hex') !== sha256) return false
       verifiedFiles.set(record, { target, sha256, stat })
       return true
-    } catch { return false }
+    } catch (error) {
+      if (error.code === 'ENOENT') return false
+      throw error
+    }
   }
 
   /** Analysis metadata is read only on demand; ordinary playback never loads the tag reader. */
@@ -975,7 +1200,7 @@ function createCacheEngine({ cacheRoot, apiBase = API_BASE, allowLocalTestUrls =
 
   async function acquire(record, analysis = false) {
     const index = current
-    if (!index || !record?.file || record.status !== 'complete') return null
+    if (!index || !record?.file || evicting.has(record) || record.status !== 'complete') return null
     // A just-completed download can still be publishing its index.
     const task = active.get(`${index.account}:${record.key}`)
     if (task?.record === record) {
@@ -988,12 +1213,12 @@ function createCacheEngine({ cacheRoot, apiBase = API_BASE, allowLocalTestUrls =
     const resource = { leaseId, account: index.account, file: record.file, path: filePath(index.account, record.file), size: record.size, mime: record.mime, extname: record.extname, bitrate: record.bitrate, requestedQuality: record.quality, detail: record.detail || record.song || null, status: 1 }
     if (analysis) Object.assign(resource, { sha256: record.sha256, audioMetadata })
     leases.set(leaseId, resource)
-    if (!(await verify(resource.path, record))) {
-      leases.delete(leaseId)
-      await removeRecord(index, record, record.kind)
-      await persist(index)
-      publish()
-      return null
+    let valid = false
+    try {
+      valid = await verify(resource.path, record)
+      if (!valid) { await retireMedia(index, record, resource.file); return null }
+    } finally {
+      if (!valid) await releaseSource(leaseId, false)
     }
     record.lastUsed = Date.now()
     touchIndex(index)
@@ -1004,7 +1229,7 @@ function createCacheEngine({ cacheRoot, apiBase = API_BASE, allowLocalTestUrls =
     return withCapacity(async () => {
       let changed
       try {
-        changed = await ensureSpace(largestIndexSize())
+        changed = await ensureSpace(0)
         trimPending = false
       } catch (error) {
         if (error.code !== 'SPACE') throw error
@@ -1013,7 +1238,6 @@ function createCacheEngine({ cacheRoot, apiBase = API_BASE, allowLocalTestUrls =
       }
       if (changed.size) await withDisk(async () => {
         for (const index of changed) await writeIndex(index)
-        usedBytes = await diskUsage()
       })
     })
   }
@@ -1028,13 +1252,45 @@ function createCacheEngine({ cacheRoot, apiBase = API_BASE, allowLocalTestUrls =
     const quality = cloud ? 'original' : normalizeQuality(payload.quality)
     const key = songKey({ ...payload, hash }, quality)
     const preferred = current.songs[key]
-    const exact = await acquire(preferred, analysis)
+    const exact = quality === payload.excludeQuality ? null : await acquire(preferred, analysis)
     if (exact || analysis || cloud || !payload.allowFallback) return exact
-    for (const record of Object.values(current.songs)) if (!isCloud(record.song) && record.hash === hash && record !== preferred) { const source = await acquire(record); if (source) return source }
+    const alternatives = [...QUALITY].filter(tier => tier !== quality && tier !== payload.excludeQuality)
+      .map(tier => current.songs[hash + ':' + tier]).filter(record => record?.file)
+      .sort((left, right) => encodedQualityRank(right) - encodedQualityRank(left))
+    for (const record of alternatives) {
+      const source = await acquire(record)
+      if (source) return source
+    }
     return null
   }
 
-  async function releaseSource(leaseId) {
+  /** Publish only the removal of the verified bad version before releasing its bytes. */
+  async function retireMedia(index, record, file) {
+    const collection = record.kind === 'artwork' ? 'artworks' : 'songs'
+    const task = active.get(`${index.account}:${record.key}`)
+    if (task?.previous === record && index[collection][record.key] === record) await cancelActive('queued', candidate => candidate === task, false)
+    const removed = await withCapacity(async () => {
+      const entries = index[collection]
+      if (accounts.get(index.account) !== index || entries[record.key] !== record || record.file !== file) return false
+      delete entries[record.key]
+      try { await withDisk(() => writeIndex(index)) } catch (error) { entries[record.key] = record; throw error }
+      return true
+    })
+    if (!removed) return false
+    await removeRecord(index, record, record.kind)
+    publish()
+    return true
+  }
+
+  async function invalidateSource(payload) {
+    const lease = leases.get(payload?.leaseId)
+    const index = current
+    if (!lease || !index || lease.account !== index.account) return false
+    const record = Object.values(index.songs).find(item => item.file === lease.file)
+    return record ? retireMedia(index, record, lease.file) : false
+  }
+
+  async function releaseSource(leaseId, retryTrim = true) {
     const lease = leases.get(leaseId)
     if (!lease) return false
     leases.delete(leaseId)
@@ -1042,13 +1298,12 @@ function createCacheEngine({ cacheRoot, apiBase = API_BASE, allowLocalTestUrls =
     const target = filePath(lease.account, lease.file)
     const index = accounts.get(lease.account)
     const referenced = index && [...Object.values(index.songs), ...Object.values(index.artworks)].some(record => record.file === lease.file)
-    if (deferredDeletes.has(target) || !referenced) {
-      await fsp.rm(target, { force: true })
+    if (!unreadableAccounts.has(lease.account) && (deferredDeletes.has(target) || !referenced)) {
+      await discardFile(target)
       deferredDeletes.delete(target)
-      usedBytes = await diskUsage()
       publish()
     }
-    if (trimPending) await trim()
+    if (retryTrim && trimPending) await trim()
     return true
   }
 
@@ -1061,23 +1316,121 @@ function createCacheEngine({ cacheRoot, apiBase = API_BASE, allowLocalTestUrls =
       schedule()
       return snapshot()
     }
-    current.artworks[key] = { key, kind: 'artwork', url: raw, status: 'queued', attempts: 0, requestedAt: Date.now() }
-    await persist(current)
+    const index = current
+    index.artworks[key] = { key, kind: 'artwork', url: raw, status: 'queued', attempts: 0, requestedAt: Date.now() }
+    try { await persist(index, false) } catch (error) {
+      if (existing) index.artworks[key] = existing
+      else delete index.artworks[key]
+      throw error
+    }
     schedule()
     return snapshot()
   }
 
+  /** Visible images share the scheduler's single download and then display its leased file. */
+  async function prepareArtworkForDisplay(url) {
+    const owner = current
+    const version = generation
+    if (!owner || typeof url !== 'string' || url.length > 4096) return null
+    const key = digest(url)
+    const cached = await acquire(owner.artworks[key])
+    if (cached) return cached
+    if (owner !== current || version !== generation || !enabled || owner.paused || owner.suppressed || authPaused || migration) return null
+    await cacheArtwork(url)
+    const record = owner.artworks[key]
+    if (!record) return null
+    async function waitForArtwork() {
+      let timer
+      const deadline = new Promise(resolve => { timer = setTimeout(() => resolve(true), 5000) })
+      try {
+        while (!stopped && owner === current && version === generation && owner.artworks[key] === record && !migration) {
+          if (record.status === 'complete') return true
+          if (!enabled || !recordAllowed(record) || !['downloading', 'queued'].includes(record.status)) break
+          const running = [...active.values()].map(task => task.promise)
+          if (!running.length || await Promise.race([deadline, ...running.map(task => task.then(() => false, () => false))])) break
+        }
+        return false
+      } finally { clearTimeout(timer) }
+    }
+    return { waitForArtwork, acquireIfCurrent() {
+      return !stopped && !migration && owner === current && version === generation && owner.artworks[key] === record
+        ? acquire(record) : null
+    } }
+  }
+
+  /** Read older inline lyrics as well as independently published lyric documents. */
+  async function readLyrics(hash, checkOnly = false) {
+    const index = current
+    hash = normalizeHash(hash)
+    const record = index?.lyrics[hash]
+    if (!record?.file) return checkOnly ? Boolean(record) : copy(record || null)
+    const target = filePath(index.account, record.file)
+    try {
+      const stat = await fsp.lstat(target, { bigint: true })
+      if (!stat.isFile() || !Number.isSafeInteger(record.size) || stat.size !== BigInt(record.size)) throw cacheError('INVALID_LYRICS', '歌词文件长度异常')
+      const known = verifiedLyrics.get(record)
+      if (checkOnly && known && sameFileVersion(known, stat)) return true
+      const serialized = await fsp.readFile(target, 'utf8')
+      if (!sameFileVersion(stat, await fsp.lstat(target, { bigint: true }))) throw cacheError('CACHE_FILE_CHANGED', '歌词文件正在变化，请重试')
+      if (record.file !== digest(hash + ':' + serialized) + '.lyric') throw cacheError('INVALID_LYRICS', '歌词文件内容已更改')
+      const data = JSON.parse(serialized)
+      verifiedLyrics.set(record, stat)
+      if (checkOnly) return true
+      record.lastUsed = Date.now()
+      touchIndex(index)
+      return data
+    } catch (error) {
+      if (!['ENOENT', 'INVALID_LYRICS'].includes(error.code) && !(error instanceof SyntaxError)) throw error
+      await withCapacity(async () => {
+        if (index.lyrics[hash] !== record) return
+        delete index.lyrics[hash]
+        try { await withDisk(() => writeIndex(index)) } catch (failure) { index.lyrics[hash] = record; throw failure }
+        await discardFile(target)
+        publish()
+      })
+      return checkOnly ? false : null
+    }
+  }
+
+  /** Publish a lyric's bytes first, then atomically point the index at them; a failed save keeps the previous version. */
   async function putLyrics(payload) {
-    if (!current || !enabled || current.suppressed || !normalizeHash(payload?.hash) || !payload.data || typeof payload.data !== 'object') return null
+    const index = current
+    const hash = normalizeHash(payload?.hash)
+    if (!index || !enabled || index.suppressed || !hash || !payload.data || typeof payload.data !== 'object') return null
     const data = {}
     for (const [key, value] of Object.entries(payload.data)) if (LYRIC_FIELDS.has(key)) data[key] = publicData(value, 0, 2 * 1024 ** 2)
-    if (Buffer.byteLength(JSON.stringify(data)) > 2 * 1024 ** 2) throw cacheError('INVALID_LYRICS', '歌词缓存过大')
-    const delta = Buffer.byteLength(JSON.stringify(data))
-    usedBytes = await diskUsage()
-    if (limitBytes >= 0 && usedBytes + delta + 4096 > limitBytes) return null
-    current.lyrics[normalizeHash(payload.hash)] = data
-    await persist(current)
-    usedBytes = await diskUsage()
+    const serialized = JSON.stringify(data)
+    const size = Buffer.byteLength(serialized)
+    if (size > 2 * 1024 ** 2) throw cacheError('INVALID_LYRICS', '歌词缓存过大')
+    const file = digest(hash + ':' + serialized) + '.lyric'
+    const existing = index.lyrics[hash]
+    if ((existing?.file === file && await readLyrics(hash, true)) ||
+        (existing && !existing.file && JSON.stringify(existing) === serialized)) return copy(data)
+    const previous = index.lyrics[hash]
+    await withCapacity(async () => {
+      const record = { file, size, lastUsed: Date.now() }
+      const changed = await ensureSpace(size + Buffer.byteLength(JSON.stringify(index)) + 256, true, previous)
+      const target = filePath(index.account, file)
+      const temp = target + '.' + crypto.randomBytes(6).toString('hex') + '.tmp'
+      try {
+        await fsp.writeFile(temp, serialized, { mode: 0o600, flag: 'wx' })
+        await fsp.rename(temp, target)
+        accountFileSize(target, size)
+        index.lyrics[hash] = record
+        try {
+          await withDisk(async () => {
+            for (const other of changed) if (other !== index) await writeIndex(other)
+            await writeIndex(index)
+          })
+        } catch (error) {
+          if (previous) index.lyrics[hash] = previous
+          else delete index.lyrics[hash]
+          await discardFile(target)
+          throw error
+        }
+        if (previous?.file) await discardFile(filePath(index.account, previous.file))
+      } finally { await fsp.rm(temp, { force: true }) }
+    })
     publish()
     return copy(data)
   }
@@ -1088,11 +1441,11 @@ function createCacheEngine({ cacheRoot, apiBase = API_BASE, allowLocalTestUrls =
     if (id != null && !playlist) return snapshot()
     if (action === 'pause') {
       if (playlist) playlist.paused = true
-      else current.paused = true
+      else { current.paused = true; current.manualPause = true }
       await cancelActive('queued', task => !recordAllowed(task.record))
     } else {
       if (playlist) playlist.paused = false
-      else { current.paused = false; for (const item of current.playlists) item.paused = false }
+      else { current.paused = false; current.manualPause = false; for (const item of current.playlists) item.paused = false }
       current.suppressed = false
       const records = id == null ? [...Object.values(current.songs), ...Object.values(current.artworks)] : recordsFor(id)
       if (action === 'retry') for (const record of records) if (['waiting-network', 'failed', 'space'].includes(record.status)) { record.status = 'queued'; record.attempts = 0; record.nextAttempt = 0; record.error = null }
@@ -1106,15 +1459,18 @@ function createCacheEngine({ cacheRoot, apiBase = API_BASE, allowLocalTestUrls =
   async function clear() {
     if (!current) return snapshot()
     const index = current
+    const previousSuppression = index.suppressed
     index.suppressed = true
+    upgrades.clear()
     await cancelActive()
-    for (const record of Object.values(index.songs)) await removeRecord(index, record, 'song')
-    for (const record of [...Object.values(index.artworks)]) await removeRecord(index, record, 'artwork')
+    const previous = { songs: index.songs, artworks: index.artworks, lyrics: index.lyrics }
     index.songs = {}
     index.artworks = {}
     index.lyrics = {}
-    await persist(index)
-    usedBytes = await diskUsage()
+    try { await commitRemoval(index) } catch (error) { Object.assign(index, previous, { suppressed: previousSuppression }); throw error }
+    for (const record of Object.values(previous.songs)) await removeRecord(index, record, 'song')
+    for (const record of Object.values(previous.artworks)) await removeRecord(index, record, 'artwork')
+    for (const record of Object.values(previous.lyrics)) if (record.file) await discardFile(filePath(index.account, record.file))
     publish()
     return snapshot()
   }
@@ -1130,35 +1486,128 @@ function createCacheEngine({ cacheRoot, apiBase = API_BASE, allowLocalTestUrls =
     await diskChain
   }
 
-  async function readPlaylist(id) {
+  /** Update only an existing offline copy without promoting a hidden playlist or resurrecting a removed one. */
+  async function updatePlaylist(payload) {
+    const index = current
+    if (!index || payload?.id == null) return false
+    const playlist = selectedPlaylist(payload.id)
+    if (!playlist || playlist.isFavorite) return false
+    if (!Array.isArray(payload.songs) || payload.songs.length > 20_000 ||
+        Buffer.byteLength(JSON.stringify(payload.songs)) > 16 * 1024 ** 2) throw cacheError('INVALID_PLAYLIST', '歌单缓存参数无效')
+    const old = playlist.songs
+    if (payload.edit === 'remove') {
+      const ids = new Set(payload.songs.filter(song => song?.fileid != null).map(song => String(song.fileid)))
+      const hashes = new Set(payload.songs.map(songIdentity))
+      playlist.songs = old.filter(song => song.fileid != null ? !ids.has(String(song.fileid)) : !hashes.has(songIdentity(song)))
+    } else if (payload.edit === 'add') {
+      const existing = new Set(old.map(songIdentity))
+      const additions = []
+      for (const song of publicData(payload.songs)) {
+        if (!songHash(song) || existing.has(songIdentity(song))) continue
+        existing.add(songIdentity(song))
+        // A fileid from the source playlist cannot identify the new entry in the destination playlist.
+        delete song.fileid
+        additions.push(song)
+      }
+      if (!additions.length) return true
+      const songs = old.concat(additions)
+      if (songs.length > 20_000 || Buffer.byteLength(JSON.stringify(songs)) > 16 * 1024 ** 2) {
+        throw cacheError('INVALID_PLAYLIST', '更新后的歌单超出缓存上限')
+      }
+      playlist.songs = songs
+    } else if (payload.edit == null) playlist.songs = publicData(payload.songs)
+    else throw cacheError('INVALID_PLAYLIST', '歌单修改类型无效')
+    try { await persist(index) } catch (error) { playlist.songs = old; throw error }
+    publish()
+    return true
+  }
+
+  function touchPlaylist(id) {
     const playlist = selectedPlaylist(id)
-    if (!playlist) return null
+    if (!playlist) return false
     playlist.openedAt = Date.now()
     touchIndex(current)
     if (current.playlists[0] !== playlist) {
       current.playlists = [playlist, ...current.playlists.filter(item => item !== playlist)]
       publish()
     }
-    return copy(playlist)
+    return true
+  }
+
+  /** Build only the requested page for the offline library, grouping quality variants by their playable identity. */
+  function listSongs({ offset = 0, limit = 50 } = {}) {
+    const groups = new Map()
+    for (const record of Object.values(current?.songs || {})) {
+      if (record.status !== 'complete' || !record.file) continue
+      const id = songIdentity(record.song)
+      const group = groups.get(id) || { id, song: record.song, size: 0, formats: [], lastUsed: 0 }
+      group.size += record.size
+      const format = typeof record.extname === 'string' ? record.extname.toUpperCase() : ''
+      if (format && !group.formats.includes(format)) group.formats.push(format)
+      group.lastUsed = Math.max(group.lastUsed, record.lastUsed || 0)
+      groups.set(id, group)
+    }
+    const start = Number.isSafeInteger(offset) ? Math.max(0, offset) : 0
+    const count = Number.isSafeInteger(limit) ? Math.max(1, Math.min(100, limit)) : 50
+    const sorted = [...groups.values()].sort((a, b) => b.lastUsed - a.lastUsed || a.id.localeCompare(b.id))
+    return { total: sorted.length, items: copy(sorted.slice(start, start + count)) }
+  }
+
+  /** Forget this source's quality variants after an explicit removal. Open leases retain their files. */
+  async function removeSong(payload) {
+    if (!current || !normalizeHash(payload?.hash) ||
+        (isCloud(payload) && String(payload.sourceUserId) !== session.userId)) return snapshot()
+    const index = current
+    const id = songIdentity(payload)
+    const records = Object.values(index.songs).filter(record => songIdentity(record.song) === id)
+    if (!records.length) return snapshot()
+    for (const record of records) {
+      removingSongs.add(record)
+      upgrades.delete(record.key)
+    }
+    const hash = normalizeHash(payload.hash)
+    const lyric = index.lyrics[hash]
+    try {
+      await cancelActive('queued', task => removingSongs.has(task.record) || removingSongs.has(task.previous))
+      for (const record of records) delete index.songs[record.key]
+      if (!Object.values(index.songs).some(record => record.hash === hash)) delete index.lyrics[hash]
+      await commitRemoval(index)
+    } catch (error) {
+      for (const record of records) {
+        index.songs[record.key] = record
+      }
+      if (lyric) index.lyrics[hash] = lyric
+      throw error
+    } finally {
+      for (const record of records) removingSongs.delete(record)
+      schedule()
+    }
+    for (const record of records) await removeRecord(index, record, 'song')
+    if (lyric?.file && !index.lyrics[hash]) await discardFile(filePath(index.account, lyric.file))
+    publish()
+    return snapshot()
   }
 
   async function retryNetwork() {
     if (!current || current.suppressed) return snapshot()
+    let changed = false
     for (const record of [...Object.values(current.songs), ...Object.values(current.artworks)]) {
       if (['waiting-network', 'failed'].includes(record.status) && record.error?.code === 'NETWORK') {
+        changed = true
         record.status = 'queued'
         record.attempts = 0
         record.nextAttempt = 0
         record.error = null
       }
     }
-    await persist(current)
+    if (!changed) return snapshot()
+    await persist(current, false)
     publish()
     schedule()
     return snapshot()
   }
 
-  async function dispatch(action, payload, requestGeneration) {
+  async function dispatch(action, payload, requestGeneration, deferArtworkRead = false) {
     await ready
     if (action === 'prepareMigration') return prepareMigration(payload)
     if (action === 'commitMigration') return commitMigration()
@@ -1177,16 +1626,36 @@ function createCacheEngine({ cacheRoot, apiBase = API_BASE, allowLocalTestUrls =
     if (action === 'stop') return stop()
     if (action === 'releaseSource') return releaseSource(payload?.leaseId)
     if (requestGeneration !== generation || stopped) return null
+    if (action === 'retry' && session) {
+      for (const owner of [...unmeasuredAccounts]) await measureAccount(owner)
+      if (!current) {
+        const rebound = await setSession(session, generation)
+        if (rebound.error) return rebound
+      }
+    }
+    if (session && !current && !['getState', 'getSource', 'getArtwork', 'readLyrics', 'readPlaylist', 'listSongs'].includes(action)) {
+      throw cacheError('CACHE_INDEX_UNAVAILABLE', '缓存索引暂时无法读取，已有文件已保留。')
+    }
     switch (action) {
       case 'getState': return snapshot()
-      case 'readPlaylist': return readPlaylist(payload?.id)
+      case 'readPlaylist': return touchPlaylist(payload?.id) ? copy(selectedPlaylist(payload?.id)) : null
+      case 'touchPlaylist': return touchPlaylist(payload?.id)
+      case 'updatePlaylist': return updatePlaylist(payload)
+      case 'listSongs': return listSongs(payload || {})
+      case 'removeSong': return removeSong(payload)
       case 'putPlaylist': return putPlaylist(payload)
       case 'removePlaylist': return removePlaylist(payload)
       case 'cacheSong': return cacheSong(payload)
       case 'getSource': return getSource(payload)
-      case 'readLyrics': return copy(current?.lyrics[normalizeHash(payload?.hash)] || null)
+      case 'invalidateSource': return invalidateSource(payload)
+      case 'readLyrics': return readLyrics(payload?.hash)
       case 'putLyrics': return putLyrics(payload)
       case 'getArtwork': return acquire(current?.artworks[digest(String(payload?.url || ''))])
+      case 'getArtworkForDisplay': {
+        const prepared = await prepareArtworkForDisplay(payload?.url)
+        if (!prepared?.waitForArtwork || deferArtworkRead) return prepared
+        return await prepared.waitForArtwork() ? prepared.acquireIfCurrent() : null
+      }
       case 'cacheArtwork': return cacheArtwork(payload?.url)
       case 'pause': case 'resume': case 'retry': return control(action, payload?.id)
       case 'retryNetwork': return retryNetwork()
@@ -1199,14 +1668,43 @@ function createCacheEngine({ cacheRoot, apiBase = API_BASE, allowLocalTestUrls =
 }
 
 if (!isMainThread && parentPort) {
-  const engine = createCacheEngine({ ...workerData, onState: state => parentPort.postMessage({ type: 'state', state }),
+  let nextStreamId = 0
+  const pendingStreams = new Map()
+  function openPlaybackStream(request) {
+    const id = ++nextStreamId
+    return new Promise(resolve => {
+      const timer = setTimeout(() => { pendingStreams.delete(id); resolve(null) }, 750)
+      pendingStreams.set(id, result => { clearTimeout(timer); resolve(result) })
+      parentPort.postMessage({ type: 'playbackStreamRequest', id, ...request })
+    })
+  }
+  const engine = createCacheEngine({ ...workerData, openPlaybackStream, onState: state => parentPort.postMessage({ type: 'state', state }),
     onAuthExpired: identity => parentPort.postMessage({ type: 'authExpired', ...identity }),
     onSourceReady: source => parentPort.postMessage({ type: 'sourceReady', ...source }) })
   let commands = Promise.resolve()
   parentPort.on('message', message => {
+    if (message.type === 'playbackStreamResult') {
+      const resolve = pendingStreams.get(message.id)
+      if (resolve) { pendingStreams.delete(message.id); resolve(message) }
+      else if (message.stream) void message.stream.cancel().catch(() => {})
+      return
+    }
     commands = commands.then(async () => {
       try {
-        const result = await engine.dispatch(message.action, message.payload, message.generation)
+        const result = await engine.dispatch(message.action, message.payload, message.generation, true)
+        if (result?.waitForArtwork) {
+          // Transfer completion may outlast unrelated playback, logout or clear commands.
+          result.waitForArtwork().then(ready => {
+            // Publish the lease in the same mutation queue as clear, migration and session changes.
+            commands = commands.then(async () => {
+              let source = null
+              try { if (ready) source = await result.acquireIfCurrent() }
+              catch (error) { console.warn('[playlistCacheWorker] 无法读取已下载的封面', { code: error?.code }) }
+              parentPort.postMessage({ id: message.id, type: 'result', result: source })
+            })
+          })
+          return
+        }
         parentPort.postMessage({ id: message.id, type: 'result', result })
         if (message.action === 'stop') parentPort.close()
       } catch (error) {

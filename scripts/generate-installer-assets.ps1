@@ -1,11 +1,14 @@
 #Requires -Version 7.0
 <#
-Rebuild the committed installer artwork from the public Logo without external tools.
+Rebuild the committed installer artwork and Linux launcher icons from the public Logo.
 Run on Windows with PowerShell 7: pwsh -NoProfile -File scripts/generate-installer-assets.ps1
 Packaging consumes the committed files; macOS and Linux do not run this script.
 #>
-[CmdletBinding()]
-param([switch] $WindowsOnly)
+[CmdletBinding(DefaultParameterSetName = 'All')]
+param(
+  [Parameter(ParameterSetName = 'Windows')] [switch] $WindowsOnly,
+  [Parameter(ParameterSetName = 'Linux')] [switch] $LinuxOnly
+)
 
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -99,19 +102,43 @@ function Save-DmgBackground([int] $scale, [string] $filename) {
   }
 }
 
+# A square icon.png in a directory lets electron-builder generate hicolor sizes.
+function Save-LinuxIcon {
+  $iconRoot = Join-Path $assetRoot 'linux-icons'
+  [System.IO.Directory]::CreateDirectory($iconRoot) | Out-Null
+  $size = 512
+  $bitmap = [System.Drawing.Bitmap]::new($size, $size, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+  $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+  try {
+    $graphics.InterpolationMode = [System.Drawing.Drawing2D.InterpolationMode]::HighQualityBicubic
+    $graphics.PixelOffsetMode = [System.Drawing.Drawing2D.PixelOffsetMode]::HighQuality
+    $scale = $size / [Math]::Max($brandLogo.Width, $brandLogo.Height)
+    $width = $brandLogo.Width * $scale
+    $height = $brandLogo.Height * $scale
+    $bounds = [System.Drawing.RectangleF]::new(($size - $width) / 2, ($size - $height) / 2, $width, $height)
+    $graphics.DrawImage($brandLogo, $bounds)
+    $bitmap.Save((Join-Path $iconRoot 'icon.png'), [System.Drawing.Imaging.ImageFormat]::Png)
+  } finally {
+    $graphics.Dispose()
+    $bitmap.Dispose()
+  }
+}
+
 try {
-  Save-WindowsLogo 'logo-light.bmp' '#F1ECF4'
-  Save-WindowsLogo 'logo-dark.bmp' '#29252E'
-  if (-not $WindowsOnly) {
+  if (-not $LinuxOnly) {
+    Save-WindowsLogo 'logo-light.bmp' '#F1ECF4'
+    Save-WindowsLogo 'logo-dark.bmp' '#29252E'
+    Write-Output 'Generated two 128 x 128 Windows BMPs.'
+  }
+  if (-not $WindowsOnly -and -not $LinuxOnly) {
     Save-DmgBackground 1 'dmg-background.png'
     Save-DmgBackground 2 'dmg-background@2x.png'
+    Write-Output 'Generated 640 x 420 and 1280 x 840 DMG backgrounds.'
+  }
+  if (-not $WindowsOnly) {
+    Save-LinuxIcon
+    Write-Output 'Generated the 512 x 512 Linux launcher icon source.'
   }
 } finally {
   $brandLogo.Dispose()
-}
-
-if ($WindowsOnly) {
-  Write-Output 'Installer artwork generated: two 128 x 128 Windows BMPs.'
-} else {
-  Write-Output 'Installer artwork generated: two 128 x 128 BMPs and 640 x 420 / 1280 x 840 DMG backgrounds.'
 }

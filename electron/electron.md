@@ -22,6 +22,8 @@
 
 ## 核心流程
 
+桌面歌词按已保存的锁定状态创建，灵动岛按已保存的模式创建。锁定或模式切换需要改变可聚焦性时，`setLyricWindowFocusable` 在 Windows 先隐藏可见的辅助窗，再设置焦点属性并保持任务栏跳过该窗。原显隐策略决定是否用 `showInactive()` 恢复显示。播放会话保存沿用已生效的窗口状态。
+
 - `taskbarLyric.html`：Windows 任务栏紧凑歌词，消费与桌面/灵动岛一致的歌曲、毫秒时间及播放状态；支持单双行、翻译音译、原文位置、对齐、字体缩放、逐字填亮、换句过渡、歌曲信息、封面/Logo 及播放控制。隐藏停止绘制，重开重放暂停快照，内容高度独立计算避免原生尺寸反馈增长。
 - `taskbar-lyric:*` 设置查询及启停仅接受主窗口顶层 frame；播放控制、内容尺寸与 ready 仅接受当前歌词窗口顶层。无通用脚本或 HWND 桥接，尺寸只是有界建议；启用只在设置成功后生效，退出阻止迟到写入重建窗口，关闭等待原生资源释放。主窗口通过 `electronAPI.taskbarLyric` 获取能力、显示器与实际嵌入/回退状态；非 Windows 不创建任务栏窗口。
 
@@ -43,6 +45,7 @@
 6. Windows 打包版非阻塞启动每 PID 安装退出管道。安装器明确请求后，向就绪主窗口发送带随机 requestId 的保存准备通知；仅原顶层 frame 的当前回执可被接收。保存成功并发送管道确认后正常退出，重载、崩溃、断开或超时取消请求，清理时关闭管道。
 7. 初始化独立离线缓存服务，读取已提交的 `download.offlineCachePath`，空值使用 `userData/offline-playlists/`；开发 Worker 位于 services，打包 Worker 从 `resources/playlist-cache/playlistCacheWorker.cjs` 加载。设置成功广播后 configure；退出先等待进行中的目录迁移，再停止 Worker，后台缓存故障不阻断窗口与在线播放。
    `bk-cache` 的受租约保护资源支持 Fetch，供独立尾静音分析读取完整文件；`playlistCache.onSourceReady` 仅转发当前账号代次已完成保存的音源标识。分析源按需提供校验后的内容版本与有界音频元数据，不公开本机路径，不改变普通取源开销。
+   离线缓存可复用同一首歌当前 `bk-audio` 的完整播放流。主进程绑定租约、账号、曲目与 URL，Worker 独立确认完整音源授权并校验写入字节。可见封面共用下载任务，成功后由 `bk-cache` 展示。迁移时前台歌曲的可选精确缓存读取和歌词读取可以立即回到在线路径。
 
 8. 歌词库服务固定使用 `userData/lyric-library/`，独立管理曲目的在线原文、编辑副本及选中版本；已提交设置控制读取、自动保存阈值及后台更新。关闭管理保留文件，修改通知带歌曲 hash、revision 和 online/edit/select 原因；退出失效未发布写入并等待队列清理。
 9. 歌曲下载服务在缓存与歌词库就绪后创建，Worker 位于开发 services 或打包 `resources/music-download/`，标签库从 app.asar 生产依赖解析。通过缓存 set-session 同步账号，读取选中歌词和私有缓存租约；退出先等待下载停止，再关闭歌词库与缓存。
@@ -83,9 +86,10 @@
 - 透明度、穿透及运行时隐藏不写回设置。原生显隐发送 `desktopLyricAPI.onRuntimeState({hidden})`，HTML 隐藏时停止绘制调度，恢复后按最新音频锚点显示。指针检测只在锁定且有渐隐/解锁热点时运行，外部检测只在需要时运行；普通/高效模式分别 100/300ms，关闭窗口和退出清理监测器。
 - `doubleLine` 控制副行，`songInfoOnly` 显示标题/歌手并停止持续插值，关闭 `karaokeEnabled` 时整句高亮。高效模式按 34ms 调度且禁用装饰动画；换行动画与模糊分别由 `transitionEnabled`/`transitionBlur` 控制，系统减少动态优先。颜色空值继承主题，字体使用转义后的单个 family，描边 100% 对应 1px；阴影按颜色/深度/方向/透明度/半径绘制，封面模式按需从 24×24 图片取色，迟到结果按版本拒绝、失败回退自定义颜色。
 - 透明窗口禁用原生 resize，右下手柄通过固定 `beginResize/resize/endResize` 桥接由主进程读取屏幕 DIP 坐标调整，方向键通过 `resizeBy` 微调；取消、失焦、锁定和卸载终止手势，不信任渲染进程提供的屏幕坐标。播放控制仅允许当前桌面顶层窗口发送 prev/toggle/next，复用主播放器控制链；按钮读取真实播放/可操作状态，主窗口就绪、重载、崩溃、关闭及安装准备/取消均同步。锁定时工具栏隐藏，托盘解锁或找回失败通过主窗口 Fue 通知反馈。
-- `playlist-cache:*` IPC 仅允许主窗口顶层，通过固定桥接操作绑定账号、读写快照、缓存已播放歌曲、保存歌词、加载封面及管理任务。主进程不接收任意文件路径，媒体地址仅包含不可猜租约；协议在 ready 前注册 standard/secure/stream，支持 GET/HEAD/单段 Range，不绕过 CSP。退出账号保留已授播放租约，后续源必须按当前账号重新申请。
+- `playlist-cache:*` IPC 仅允许主窗口顶层，通过固定桥接绑定账号、读写快照和最近访问、缓存已播放歌曲、分页列举与移除单首缓存、保存歌词及加载封面。媒体地址仅含不透明租约，主进程在 ready 前注册 standard/secure/stream，支持 GET/HEAD/单段 Range。退出账号保留已授播放租约，新的源按当前账号申请。
+- 播放器上报已租音源解码失败时，主进程先核对该租约的协议 GET 已向解码器提供数据且未发生本地 I/O 错误，Worker 再核对账号和实际文件版本并仅移除命中的坏条目。完整性检查或删除过程中，其他可播放文件和活动租约受到保护。
 - `electronAPI.lyricLibrary` 仅暴露 list/read/saveOnline/saveEdit/select 和可解绑 onChanged；`lyric-library:*` 仅接受主窗口顶层。服务校验歌曲 hash、版本存在性、原始响应和大小，剔除凭证，不暴露路径、删除或通用文件能力；用户编辑与手动选中的历史版本不会被自动更新替换。
-- `playlist-cache:choose-directory` 无路径参数，只采用原生选择框返回的父目录并追加 `offline-playlists`；选择前后核对主窗口身份和退出状态，重复选择或迁移返回忙碌。服务依次复制校验全部账号、保存新路径、切换租约并等待旧读流释放后清理；状态广播携带实际目录、迁移阶段和错误/警告。
+- `playlist-cache:choose-directory` 使用原生选择框返回的父目录并追加 `offline-playlists`。选择前后核对主窗口身份和退出状态。服务先核对各账号原始索引，再复制并校验、保存新路径、切换租约和等待旧读流释放。源索引不可读、版本未知或已被外部更改会中止迁移。状态广播提供实际目录、迁移进度和错误信息，`usageIncomplete` 表示当前仅计入能读取的文件。
 - electronAPI.writeClipboardText(text) 仅桥接 clipboard:write-text；主进程复用主窗口顶层发送方检查，只接受最多 1 MiB UTF-8 字符串并写纯文本，不提供读取、任意格式或通用 IPC 能力，不记录复制内容。
 - `updates:*` IPC 仅接受主窗口 webContents 及其顶层 frame；检查、下载、取消和定位均由主进程服务负责，下载参数只接受服务提供的资产 ID，渲染侧不能注入下载 URL 或本机路径。状态只向主窗口广播展示字段。
 - `electronAPI.updates.onPrepareForInstall()` 订阅准备/取消通知并返回解绑函数；`completePrepareForInstall(requestId, result)` 只反馈当前准备结果，不直接授权安装或退出。保存中屏蔽托盘播放操作，过期回执无效。

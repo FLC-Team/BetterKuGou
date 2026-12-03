@@ -1,5 +1,5 @@
 /** 独立灵动岛窗口；播放器快照与持久化仍由主入口管理，不创建第二个播放时钟。 */
-function createIslandLyricService({ BrowserWindow, screen, preload, page, logger, platform, isQuitting, onReady, onFailure, onCloseRequest, onPosition }) {
+function createIslandLyricService({ BrowserWindow, screen, preload, page, logger, platform, setLyricWindowFocusable, isQuitting, onReady, onFailure, onCloseRequest, onPosition }) {
   let current = null
   let preferences = {}
   let hasTrack = false
@@ -45,7 +45,7 @@ function createIslandLyricService({ BrowserWindow, screen, preload, page, logger
   }
 
   /** 隐藏策略只改变辅助窗口可见性，暂停、全屏避让均不改播放或启用偏好。 */
-  function updateVisibility() {
+  function updateVisibility(temporarilyHidden = false) {
     const state = current
     if (!state?.loaded || state.initializing || state.window.isDestroyed()) return
     const display = screen.getDisplayMatching?.(state.window.getBounds()) || selectedDisplay()
@@ -54,7 +54,7 @@ function createIslandLyricService({ BrowserWindow, screen, preload, page, logger
     const hiddenByLyrics = preferences.hideOnLyricView && overlaps(displayBounds, lyricViewDisplay)
     const visible = !hiddenByFullscreen && !hiddenByLyrics &&
       (state.previewing || !preferences.autoHide || (hasTrack && playing))
-    if (state.visible === visible) return
+    if (state.visible === visible && !(temporarilyHidden && visible)) return
     state.visible = visible
     if (visible) state.window.showInactive()
     else { state.window.hide(); state.dragging = null; setInteractive(false) }
@@ -63,15 +63,20 @@ function createIslandLyricService({ BrowserWindow, screen, preload, page, logger
 
   function configure(value = {}) {
     const geometryChanged = ['mode', 'displayId', 'position', 'scale'].some(key => JSON.stringify(preferences[key]) !== JSON.stringify(value[key]))
-    const leavingFloating = preferences.mode === 'floating' && value.mode !== 'floating'
+    const floating = value.mode === 'floating'
+    const focusabilityChanged = (preferences.mode === 'floating') !== floating
+    const opacityChanged = (preferences.opacity ?? 1) !== (value.opacity ?? 1)
     preferences = { ...value }
+    let temporarilyHidden = false
     if (current && !current.window.isDestroyed()) {
       if (geometryChanged) { current.dragging = null; current.window.setBounds(bounds()) }
-      if (platform !== 'linux') current.window.setOpacity?.(preferences.opacity ?? 1)
-      if (leavingFloating) current.window.blur?.()
-      if (platform !== 'linux') current.window.setFocusable?.(preferences.mode === 'floating')
+      if (platform !== 'linux' && opacityChanged) current.window.setOpacity?.(preferences.opacity ?? 1)
+      if (focusabilityChanged) {
+        if (platform !== 'linux') temporarilyHidden = setLyricWindowFocusable(current.window, floating)
+        if (platform !== 'win32' && !floating && current.window.isFocused()) current.window.blur()
+      }
     }
-    updateVisibility()
+    updateVisibility(temporarilyHidden)
   }
 
   function preview() {
