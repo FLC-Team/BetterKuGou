@@ -2602,6 +2602,9 @@ ipcMain.on('island-lyric:drag', event => { if (islandLyricService?.isSender(even
 ipcMain.handle('island-lyric:end-drag', event => islandLyricService?.isSender(event) ? islandLyricService.endDrag() : { success: false })
 ipcMain.handle('island-lyric:close', event => islandLyricService?.isSender(event)
   ? saveIslandEnabled(false) : { success: false, error: '无效的窗口请求。' })
+ipcMain.on('island-lyric:open-main', event => {
+  if (islandLyricService?.canOpenMainWindow(event)) restoreMainWindowOnActivate()
+})
 ipcMain.handle('island-lyric:control', (event, action) => {
   if (!islandLyricService?.isSender(event) || !desktopPlaybackSnapshot().available || !['prev', 'toggle', 'next'].includes(action)) {
     return { success: false, error: '播放器尚未就绪，请先播放歌曲。' }

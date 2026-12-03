@@ -22,6 +22,8 @@
     .theme-minimal { --desktop-accent: #fff; --desktop-panel: rgba(24, 27, 34, 0.66); }
     .lyric-container:hover:not(.locked), .lyric-container:focus-within:not(.locked) { background: var(--desktop-panel); border-color: rgba(255,255,255,0.16); }
     .song-info { flex: 0 0 auto; max-width: 100%; height: 18px; line-height: 18px; font-size: 12px; color: rgba(255,255,255,0.75); white-space: nowrap; overflow: hidden; text-overflow: ellipsis; text-shadow: 0 1px 4px #000; transition: opacity 180ms ease, font-size 240ms ease; }
+    .lyric-stage { position: relative; flex: 0 0 auto; width: 100%; display: flex; flex-direction: column; gap: 5px; }
+    .lyric-stage.lyric-motion { overflow: hidden; }
     .lyric-viewport { display: flex; flex: 0 0 auto; width: 100%; overflow: hidden; padding: 3px 0; }
     .current-lyric, .next-lyric { flex: 0 0 auto; width: max-content; margin: 0 auto; white-space: pre; line-height: 1.35; text-align: left; transform: translateX(0); }
     .current-lyric, .next-lyric { transition: font-size 240ms ease; }
@@ -97,12 +99,15 @@
       </div>
     </div>
     <div class="song-info" id="songInfo">暂无播放</div>
-    <div class="lyric-viewport" id="currentViewport"><div class="current-lyric" id="currentLyric">请播放音乐以显示歌词</div></div>
-    <div class="lyric-viewport" id="nextViewport"><div class="next-lyric" id="nextLyric"></div></div>
+    <div class="lyric-stage" id="lyricStage">
+      <div class="lyric-viewport" id="currentViewport"><div class="current-lyric" id="currentLyric">请播放音乐以显示歌词</div></div>
+      <div class="lyric-viewport" id="nextViewport"><div class="next-lyric" id="nextLyric"></div></div>
+    </div>
     <button type="button" class="resize-handle" id="resizeHandle" title="拖动调整窗口大小；方向键微调" aria-label="调整歌词窗口大小，使用方向键微调"><svg viewBox="0 0 16 16" aria-hidden="true"><path d="M4 13l9-9M9 13l4-4"/></svg></button>
   </div>
   <button type="button" class="unlock-btn" id="unlockBtn" style="position:fixed!important;top:8px!important;right:8px!important;left:auto!important;width:44px!important;height:36px!important;margin:0!important;transform:none!important;translate:none!important;scale:none!important;rotate:none!important" hidden title="解锁桌面歌词" aria-label="解锁桌面歌词">解锁</button>
 
+  <script src="lyricLineMotion.js"></script>
   <script>
     const lyricAPI = window.desktopLyricAPI
     const subscriptions = []
@@ -112,6 +117,8 @@
     const nextLyric = document.getElementById('nextLyric')
     const currentViewport = document.getElementById('currentViewport')
     const nextViewport = document.getElementById('nextViewport')
+    const lyricStage = document.getElementById('lyricStage')
+    const lineMotion = window.createLyricLineMotion(lyricStage, currentViewport, nextViewport)
     const sizeBtn = document.getElementById('sizeBtn')
     const themeBtn = document.getElementById('themeBtn')
     const closeBtn = document.getElementById('closeBtn')
@@ -171,8 +178,8 @@
 
     function hasDecorativeMotion() { return !runtimeHidden && !displayOptions.efficientMode && !motionPreference?.matches }
 
-    /** The viewport owns the shadow, so its temporary blur must retain that filter throughout promotion. */
-    function promotionFilter(radius) {
+    /** Keep the configured shadow when the line transition adds blur to the viewport. */
+    function transitionFilter(radius) {
       return `${lyricShadowFilter === 'none' ? '' : lyricShadowFilter + ' '}blur(${radius}px)`
     }
 
@@ -180,7 +187,7 @@
     function animateReplacement(element) {
       feedbackAnimations.get(element)?.cancel()
       feedbackAnimations.delete(element)
-      const lyricMotion = element === currentLyric || element === nextLyric
+      const lyricMotion = element === nextLyric
       if (!element.textContent || !hasDecorativeMotion() || !element.animate || (lyricMotion && !displayOptions.transitionEnabled)) return
       const blur = lyricMotion && displayOptions.transitionBlur
       const animation = element.animate([{ opacity: 0, translate: '0 5px', ...(blur ? { filter: 'blur(4px)' } : {}) },
@@ -204,6 +211,7 @@
     function stopFeedbackMotion() {
       feedbackAnimations.forEach(animation => animation.cancel())
       feedbackAnimations.clear()
+      lineMotion.stop()
     }
 
     /** Interpolate only a short distance from an authoritative audio sample, never the playback state itself. */
@@ -246,24 +254,11 @@
     }
 
     function stopLyricMotion() {
-      ;[currentLyric, nextLyric, currentViewport, nextViewport].forEach(element => {
+      lineMotion.stop()
+      ;[currentLyric, nextLyric].forEach(element => {
         feedbackAnimations.get(element)?.cancel()
         feedbackAnimations.delete(element)
       })
-    }
-
-    /** The preview rises into the current row; horizontal playback transforms stay on the inner text. */
-    function animateLinePromotion(preview) {
-      if (!hasDecorativeMotion() || !displayOptions.transitionEnabled || !currentViewport.animate) return
-      const current = currentViewport.getBoundingClientRect()
-      const distance = preview.top + preview.height / 2 - current.top - current.height / 2
-      const scale = Math.max(0.5, Math.min(1, preview.height / Math.max(1, current.height)))
-      const animation = currentViewport.animate([
-        { translate: `0 ${distance}px`, scale, opacity: 0.86, ...(displayOptions.transitionBlur ? { filter: promotionFilter(3) } : {}) },
-        { translate: '0 0', scale: 1, opacity: 1, ...(displayOptions.transitionBlur ? { filter: promotionFilter(0) } : {}) }
-      ], { duration: 280, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' })
-      feedbackAnimations.set(currentViewport, animation)
-      animation.onfinish = () => { if (feedbackAnimations.get(currentViewport) === animation) feedbackAnimations.delete(currentViewport) }
     }
 
     function invalidateLayout() {
@@ -344,6 +339,7 @@
         updateRAFId = null
         clearTimeout(renderTimer)
         renderTimer = null
+        timeDiscontinuity = true
         stopFeedbackMotion()
       } else { lastRenderAt = -Infinity; scheduleRender() }
     }
@@ -431,7 +427,7 @@
       }
       if (displayOptions.fontFamily) container.style.setProperty('--desktop-font', `"${displayOptions.fontFamily.replace(/[\\"\n\r\f]/g, character => /[\n\r\f]/.test(character) ? ' ' : '\\' + character)}"`)
       else container.style.removeProperty('--desktop-font')
-      currentViewport.hidden = displayOptions.songInfoOnly
+      lyricStage.hidden = currentViewport.hidden = displayOptions.songInfoOnly
       nextViewport.hidden = displayOptions.songInfoOnly || !displayOptions.doubleLine
       if (previousKaraoke !== displayOptions.karaokeEnabled || previousInfoOnly !== displayOptions.songInfoOnly) currentLyricIndex = -2
       if (JSON.stringify(displayOptions) !== previousOptions) {
@@ -676,6 +672,10 @@
         ? -difference / nextRate : 0
       const repeatedSample = !meta.discontinuity && advancing && clockAdvancing && time === timeAnchor && nextRate === playbackRate
       if (meta.discontinuity || (!repeatedSample && (difference < -100 || difference > 500))) resetVisualClock(time)
+      else if (clockAdvancing && !advancing) {
+        timeDiscontinuity = true
+        stopLyricMotion()
+      }
       timeAnchor = currentTime = time
       if (!repeatedSample) timeAnchorAt = now - correction
       clockAdvancing = advancing
@@ -772,15 +772,17 @@
       const index = low - 1
       const line = currentLyrics[index]
       const lineChanged = index !== currentLyricIndex
-      const sequential = lineChanged && !timeDiscontinuity && isPlaying && index === currentLyricIndex + 1
-      const preview = sequential && ['next', 'intro'].includes(nextLyric.dataset.kind) && nextLyric.textContent === line?.text &&
-        displayOptions.doubleLine && displayOptions.transitionEnabled && hasDecorativeMotion() && nextViewport.getBoundingClientRect ? nextViewport.getBoundingClientRect() : null
+      const sequential = lineChanged && !timeDiscontinuity && clockAdvancing && index === currentLyricIndex + 1
+      const transition = sequential && displayOptions.transitionEnabled && hasDecorativeMotion() ? lineMotion.prepare({
+        showSecondary: displayOptions.doubleLine,
+        promote: nextLyric.dataset.identity === `line:${index}`,
+        alignment: { left: 0, center: .5, right: 1 }[displayOptions.alignment],
+        blur: displayOptions.transitionBlur ? transitionFilter : null
+      }) : null
       if (lineChanged) {
-        stopLyricMotion()
+        if (!transition) stopLyricMotion()
         currentLyricIndex = index
         renderLine(line)
-        if (preview) animateLinePromotion(preview)
-        else if (sequential) animateReplacement(currentLyric)
       }
       updateKaraokeProgress()
       const translation = showTranslation && !displayOptions.hideTranslation && line?.translation.trim() ? line.translation : ''
@@ -791,12 +793,13 @@
       const identity = annotation ? `translation:${index}:${annotation}` : `line:${index + 1}`
       if (nextLyric.textContent !== secondary || nextLyric.dataset.kind !== kind || nextLyric.dataset.identity !== identity) {
         nextLyric.textContent = secondary
-        if (!timeDiscontinuity) animateReplacement(nextLyric)
+        if (!lineChanged && !timeDiscontinuity) animateReplacement(nextLyric)
         nextLyric.dataset.kind = kind
         nextLyric.dataset.identity = identity
         layoutDirty = true
       }
       updateLongLines(lineProgress(line, index))
+      transition?.()
       timeDiscontinuity = false
     }
 

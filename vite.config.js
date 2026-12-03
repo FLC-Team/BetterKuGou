@@ -5,7 +5,7 @@ import { copyFile, mkdir } from 'node:fs/promises'
 import path from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-/** 将主进程直接加载的 HTML 放到构建入口旁，保持开发和构建路径一致。 */
+/** 将主进程直接加载的页面与资源放到构建入口旁。 */
 function copyElectronPages() {
   const sourceRoot = fileURLToPath(new URL('.', import.meta.url))
   let outputDirectory
@@ -16,7 +16,7 @@ function copyElectronPages() {
     },
     async closeBundle() {
       await mkdir(outputDirectory, { recursive: true })
-      await Promise.all(['loading.html', 'desktopLyric.html', 'islandLyric.html', 'taskbarLyric.html'].map(file =>
+      await Promise.all(['loading.html', 'desktopLyric.html', 'islandLyric.html', 'taskbarLyric.html', 'lyricLineMotion.js'].map(file =>
         copyFile(path.join(sourceRoot, 'electron', file), path.join(outputDirectory, file))
       ))
     }

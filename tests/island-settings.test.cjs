@@ -67,14 +67,14 @@ function loadView(store, islandLyric) {
 }
 
 const islandDefaults = {
-  enabled: false, showLogo: true, mode: 'mainland', displayId: 'primary', position: null,
+  enabled: false, showLogo: true, doubleClickToOpen: true, mode: 'mainland', displayId: 'primary', position: null,
   alwaysTwoLines: false, hideTranslation: false, songInfoOnly: false, boldText: false,
-  fontFamily: '', fontSize: 22, karaokeEnabled: true, autoHide: true,
+  fontFamily: '', fontSize: 22, karaokeEnabled: true, autoHide: true, idleHideSeconds: 20,
   hideOnFullscreen: false, hideOnLyricView: true, opacity: 1, backgroundOpacity: 1,
   colors: { text: '#ffffff', inactive: '#656565', background: '#000000' },
   scale: 1, leftContent: 'logo', rightContent: 'cover'
 }
-const boolKeys = ['enabled', 'showLogo', 'alwaysTwoLines', 'hideTranslation', 'songInfoOnly', 'boldText', 'karaokeEnabled', 'autoHide', 'hideOnFullscreen', 'hideOnLyricView']
+const boolKeys = ['enabled', 'showLogo', 'doubleClickToOpen', 'alwaysTwoLines', 'hideTranslation', 'songInfoOnly', 'boldText', 'karaokeEnabled', 'autoHide', 'hideOnFullscreen', 'hideOnLyricView']
 const passthrough = { inheritAttrs: false, setup(_props, { slots }) { return () => vue.h(vue.Fragment, null, slots.default?.()) } }
 const AnimatedDetails = { setup(_props, { slots }) { return () => vue.h('details', {}, [vue.h('summary', {}, slots.summary?.()), slots.default?.()]) } }
 const motionVue = { ...vue, Transition: passthrough, Teleport: passthrough }
@@ -206,12 +206,13 @@ test('both schemas clamp finite numbers and positions and validate enums, fonts 
   const main = loadMainSchema()
   for (const normalize of [main.normalize, value => renderer.migrateSettings(value, renderer.baseDefaultSettings)]) {
     const schema = islandLyrics => clone(normalize({ islandLyrics }).islandLyrics)
-    for (const [key, minimum, maximum] of [['fontSize', 14, 40], ['opacity', .2, 1], ['backgroundOpacity', 0, 1], ['scale', .5, 2]]) {
+    for (const [key, minimum, maximum] of [['fontSize', 14, 40], ['idleHideSeconds', 0, 3600], ['opacity', .2, 1], ['backgroundOpacity', 0, 1], ['scale', .5, 2]]) {
       assert.equal(schema({ [key]: -100 })[key], minimum)
       assert.equal(schema({ [key]: 100000 })[key], maximum)
       for (const value of ['22', '', null, true, {}, NaN, Infinity]) assert.equal(schema({ [key]: value })[key], islandDefaults[key])
     }
     assert.equal(schema({ fontSize: 22.6 }).fontSize, 23)
+    assert.equal(schema({ idleHideSeconds: 24.6 }).idleHideSeconds, 25)
     assert.equal(schema({ scale: .75 }).scale, .75)
     assert.deepEqual(schema({ position: { x: -200000, y: 27.6, width: 10 } }).position, { x: -100000, y: 28 })
     for (const position of [null, {}, { x: '5', y: 2 }, { x: 1 }, { x: NaN, y: 1 }]) assert.equal(schema({ position }).position, null)
@@ -269,13 +270,21 @@ test('real controls update parent drafts; failed saves retain edits and retry wi
     await flush()
     ui.byId('island-logo').props.onChange({ target: { checked: false } })
     await vue.nextTick()
+    ui.byId('island-double-click-to-open').props.onChange({ target: { checked: false } })
+    await vue.nextTick()
+    ui.byId('island-idle-hide-seconds').props.onChange({ target: { value: '30' } })
+    await vue.nextTick()
     failWrite = true
     await ui.byId('island-enabled').props.onChange({ target: { checked: true } })
     assert.equal(ui.calls.length, 0)
     assert.equal(view.localSettings.islandLyrics.enabled, true)
     assert.equal(view.localSettings.islandLyrics.showLogo, false)
+    assert.equal(view.localSettings.islandLyrics.doubleClickToOpen, false)
+    assert.equal(view.localSettings.islandLyrics.idleHideSeconds, 30)
     assert.equal(store.settings.islandLyrics.enabled, false)
     assert.equal(store.settings.islandLyrics.showLogo, true)
+    assert.equal(store.settings.islandLyrics.doubleClickToOpen, true)
+    assert.equal(store.settings.islandLyrics.idleHideSeconds, 20)
     assert.match(view.settingsSaveError.value, /修改仍保留/)
     failWrite = false
     await vue.nextTick()
@@ -283,6 +292,8 @@ test('real controls update parent drafts; failed saves retain edits and retry wi
     assert.equal(ui.calls.length, 1)
     assert.equal(snapshot.islandLyrics.enabled, true)
     assert.equal(snapshot.islandLyrics.showLogo, false)
+    assert.equal(snapshot.islandLyrics.doubleClickToOpen, false)
+    assert.equal(snapshot.islandLyrics.idleHideSeconds, 30)
     assert.equal(snapshot.session.currentSong.hash, 'confirmed')
     assert.equal(snapshot.session.playbackState.currentTime, 42)
     assert.equal(view.localSettings.session, undefined)
@@ -343,13 +354,22 @@ test('enabling saves the parent draft before preview, blocks concurrent toggles 
 test('every visible setting edits its intended model field and preserves unrelated preferences', async t => {
   const ui = mountControls(t)
   await flush()
-  const toggles = { showLogo: 'logo', alwaysTwoLines: 'alwaysTwoLines', hideTranslation: 'hideTranslation', songInfoOnly: 'songInfoOnly', boldText: 'boldText', karaokeEnabled: 'karaokeEnabled', autoHide: 'auto-hide', hideOnFullscreen: 'hide-fullscreen', hideOnLyricView: 'hide-lyrics' }
+  const idleDelay = ui.byId('island-idle-hide-seconds')
+  assert.equal(idleDelay.props.value, 20)
+  for (const [value, seconds] of [['24.6', 25], ['5000', 3600], ['-5', 0], ['', 20]]) {
+    idleDelay.props.onChange({ target: { value } })
+    await vue.nextTick()
+    assert.equal(ui.preferences.value.idleHideSeconds, seconds)
+    assert.equal(idleDelay.props.value, seconds)
+  }
+  const toggles = { showLogo: 'logo', doubleClickToOpen: 'double-click-to-open', alwaysTwoLines: 'alwaysTwoLines', hideTranslation: 'hideTranslation', songInfoOnly: 'songInfoOnly', boldText: 'boldText', karaokeEnabled: 'karaokeEnabled', autoHide: 'auto-hide', hideOnFullscreen: 'hide-fullscreen', hideOnLyricView: 'hide-lyrics' }
   for (const [field, id] of Object.entries(toggles)) {
     const next = !islandDefaults[field]
     await ui.byId(`island-${id}`).props.onChange({ target: { checked: next } })
     await vue.nextTick()
     assert.equal(ui.preferences.value[field], next, field)
   }
+  assert.equal(idleDelay.props.disabled, true)
   await ui.select('island-mode', '浮动 · 自由拖动')
   await vue.nextTick()
   ui.byId('island-position-x').props.onChange({ target: { value: '50' } })

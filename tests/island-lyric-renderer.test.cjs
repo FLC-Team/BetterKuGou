@@ -4,11 +4,14 @@ const fs = require('node:fs')
 const path = require('node:path')
 const vm = require('node:vm')
 
-const html = fs.readFileSync(path.join(__dirname, '../electron/islandLyric.html'), 'utf8')
+const rendererDirectory = path.join(__dirname, '../electron')
+const html = fs.readFileSync(path.join(rendererDirectory, 'islandLyric.html'), 'utf8')
 const source = html.match(/<script>([\s\S]*?)<\/script>/)[1]
+const motionScript = html.match(/<script src="([^"]+)"><\/script>/)[1]
+const motionSource = fs.readFileSync(path.join(rendererDirectory, motionScript), 'utf8')
 
 /** Execute the production renderer with controlled IPC, measured text, image loads and browser events. */
-function rendererFixture({ reducedMotion = false, actions = {} } = {}) {
+function rendererFixture({ reducedMotion = false, actions = {}, lyricBounds = {} } = {}) {
   const animations = []
   const images = []
   class Element {
@@ -35,6 +38,7 @@ function rendererFixture({ reducedMotion = false, actions = {} } = {}) {
     }
     get textContent() { return this.children.length ? this.children.map(child => child.textContent).join('') : this._text }
     set textContent(value) { this._text = String(value); this.children = [] }
+    get firstElementChild() { return this.children[0] ?? null }
     get scrollWidth() { return this.measuredWidth ?? Array.from(this.textContent).length * 20 }
     appendChild(child) {
       this._text = ''
@@ -43,10 +47,24 @@ function rendererFixture({ reducedMotion = false, actions = {} } = {}) {
       return child
     }
     replaceChildren(...children) { this.children = []; this._text = ''; children.forEach(child => this.appendChild(child)) }
-    remove() { if (this.parentElement) this.parentElement.children = this.parentElement.children.filter(child => child !== this) }
+    cloneNode(deep) {
+      const copy = new Element(this.name)
+      Object.assign(copy, { id: this.id, className: this.className, _text: this._text, attributes: new Map(this.attributes) })
+      Object.assign(copy.style, this.style)
+      if (deep) this.children.forEach(child => copy.appendChild(child.cloneNode(true)))
+      return copy
+    }
+    remove() {
+      if (this.parentElement) this.parentElement.children = this.parentElement.children.filter(child => child !== this)
+      this.parentElement = null
+    }
     setAttribute(name, value) { this.attributes.set(name, String(value)) }
     getAttribute(name) { return this.attributes.get(name) ?? null }
-    removeAttribute(name) { this.attributes.delete(name); if (name === 'src') this.src = '' }
+    removeAttribute(name) {
+      this.attributes.delete(name)
+      if (name === 'src') this.src = ''
+      if (name === 'id') this.id = ''
+    }
     addEventListener(name, callback) { this.listeners.set(name, callback) }
     removeEventListener(name, callback) { if (this.listeners.get(name) === callback) this.listeners.delete(name) }
     dispatch(name, event = {}) { return this.listeners.get(name)?.({ preventDefault() {}, target: this, currentTarget: this, ...event }) }
@@ -64,10 +82,24 @@ function rendererFixture({ reducedMotion = false, actions = {} } = {}) {
       const scale = Number(document.body.style.transform?.match(/scale\(([^)]+)\)/)?.[1]) || 1
       const width = Math.min(380 * scale, window.innerWidth)
       const height = parseFloat(root.style[root.classList.contains('expanded') ? '--expanded-height' : '--compact-height']) || (root.classList.contains('expanded') ? 132 : 50)
-      const rect = { left: (window.innerWidth - width) / 2, top: root.classList.contains('floating') ? 8 * scale : 0, width, height: height * scale }
-      return this.id === 'details' ? { left: rect.left + 12 * scale, top: rect.top + 24 * scale, width: rect.width - 24 * scale, height: rect.height - 24 * scale } : rect
+      const islandLeft = (window.innerWidth - width) / 2
+      const islandTop = root.classList.contains('floating') ? 8 * scale : 0
+      const bounds = lyricBounds[this.id] ?? lyricBounds[this.parentElement?.id] ?? (this.id === 'details'
+        ? { left: 12, top: 24, width: width / scale - 24, height: height - 24 }
+        : { left: 0, top: 0, width: width / scale, height })
+      const left = islandLeft + bounds.left * scale
+      const top = islandTop + bounds.top * scale
+      return { left, top, width: bounds.width * scale, height: bounds.height * scale, bottom: top + bounds.height * scale, right: left + bounds.width * scale }
     }
-    animate() { const animation = { cancelled: false, cancel() { this.cancelled = true } }; animations.push(animation); return animation }
+    animate(keyframes, options) {
+      const animation = {
+        element: this, keyframes, options, cancelled: false,
+        cancel() { this.cancelled = true },
+        finish() { this.onfinish?.() }
+      }
+      animations.push(animation)
+      return animation
+    }
   }
   const nodes = new Map()
   for (const match of html.matchAll(/<([a-z-]+)[^>]*\bid="([^"]+)"[^>]*>/g)) {
@@ -89,6 +121,8 @@ function rendererFixture({ reducedMotion = false, actions = {} } = {}) {
   nodes.forEach(node => { if (node.id !== 'island') node.parentElement = nodes.get('island') })
   for (const id of ['previousBtn', 'playBtn', 'nextBtn', 'translationBtn', 'closeBtn']) nodes.get(id).parentElement = nodes.get('details')
   for (const id of ['currentViewport', 'nextViewport', 'leftSlot', 'rightSlot']) nodes.get(id).parentElement = nodes.get('notchToggle')
+  nodes.get('currentViewport').appendChild(nodes.get('currentLyric'))
+  nodes.get('nextViewport').appendChild(nodes.get('nextLyric'))
   const subscriptions = new Map()
   const calls = []
   const notices = []
@@ -100,6 +134,7 @@ function rendererFixture({ reducedMotion = false, actions = {} } = {}) {
     api[name] = (...args) => { calls.push({ name, args }); return actions[name] ? actions[name](...args) : Promise.resolve({ success: true }) }
   }
   api.setInteractive = value => calls.push({ name: 'setInteractive', args: [value] })
+  api.openMainWindow = () => calls.push({ name: 'openMainWindow', args: [] })
   api.drag = () => calls.push({ name: 'drag', args: [] })
   const media = new Element('media')
   media.matches = reducedMotion
@@ -108,6 +143,7 @@ function rendererFixture({ reducedMotion = false, actions = {} } = {}) {
   window.innerHeight = 160
   window.islandLyricAPI = api
   window.matchMedia = () => media
+  window.getComputedStyle = element => element.style
   const frames = new Map()
   const timers = new Map()
   let nextId = 0
@@ -123,6 +159,7 @@ function rendererFixture({ reducedMotion = false, actions = {} } = {}) {
     setTimeout(callback, delay) { const id = ++nextId; timers.set(id, { callback, delay }); return id }, clearTimeout(id) { timers.delete(id) },
     ResizeObserver: class { constructor(callback) { resizeCallback = callback } observe() {} disconnect() { resizeDisconnected = true } }
   })
+  vm.runInContext(motionSource, context, { filename: motionScript })
   vm.runInContext(source, context, { filename: 'islandLyric.html' })
   document.listeners.get('DOMContentLoaded')()
   return {
@@ -291,7 +328,7 @@ test('romanization and translation share the secondary row and obey the island a
   view.emit('onLyricUpdate', [{ time: 0, text: '原句', romanization: '<b>fu shui</b> 😀', translation: 'Translation' }, { time: 10000, text: '下一句' }])
   assert.equal(view.node('nextLyric').textContent, '<b>fu shui</b> 😀 · Translation')
   assert.equal(view.node('nextLyric').children.length, 0)
-  assert.equal(view.node('nextLyric').dataset.kind, 'romanization')
+  assert.equal(view.node('nextLyric').dataset.kind, 'annotation')
   view.emit('onSettingsUpdate', { showTranslation: false })
   assert.equal(view.node('nextLyric').textContent, '<b>fu shui</b> 😀')
   view.emit('onSettingsUpdate', { hideTranslation: true })
@@ -323,6 +360,75 @@ test('long lines follow paused position and remeasure when the island expands', 
   assert.equal(view.node('currentLyric').style.transform, 'translateX(-100px)')
   assert.equal(view.frames.size, 0)
   assert.equal(view.animations.length, 0)
+  view.dispose()
+})
+
+test('the zoomed island slides three lyric rows through the canvas and cancels the exchange on seek', () => {
+  const view = rendererFixture({ lyricBounds: {
+    notchToggle: { left: 0, top: 0, width: 380, height: 76 },
+    currentViewport: { left: 75, top: 13, width: 230, height: 27 },
+    nextViewport: { left: 75, top: 44, width: 230, height: 19 }
+  } })
+  const stage = view.node('notchToggle')
+  const current = view.node('currentLyric')
+  const next = view.node('nextLyric')
+  view.window.innerWidth = 600
+  current.measuredWidth = next.measuredWidth = 1000
+  current.style.fontSize = '22px'
+  next.style.fontSize = '13px'
+  view.emit('onSettingsUpdate', { alwaysTwoLines: true, scale: 1.5 })
+  song(view)
+  view.emit('onLyricUpdate', [krc(), krc(3000, ['下', '一', '句']), krc(6000, ['再', '一', '句']), krc(9000, ['最', '末', '句'])])
+  view.emit('onPlaybackUpdate', { playing: true, available: true })
+  view.emit('onTimeUpdate', 2800, { advancing: true })
+  view.flush()
+  const outgoingScroll = current.style.transform
+  assert.notEqual(outgoingScroll, 'translateX(0px)')
+  assert.equal(next.style.transform, 'translateX(0px)')
+  assert.equal(next.textContent, '下一句')
+
+  const initialCount = view.animations.length
+  view.flush(220)
+  assert.equal(current.textContent, '下一句')
+  assert.equal(next.textContent, '再一句')
+  const exchange = view.animations.slice(initialCount)
+  assert.equal(exchange.length, 3)
+  const promotion = exchange.find(animation => animation.element.id === 'currentViewport')
+  const entrance = exchange.find(animation => animation.element.id === 'nextViewport')
+  const exit = exchange.find(animation => animation.element.classList.contains('lyric-retiring'))
+  assert.equal(promotion.keyframes[0].translate, '0px 27px')
+  assert.equal(promotion.keyframes[0].scale, 13 / 22)
+  assert.equal(promotion.keyframes[0].opacity, '1')
+  assert.equal(promotion.keyframes[1].translate, '0 0')
+  assert.equal(entrance.keyframes[0].translate, '0 34px')
+  assert.equal(entrance.keyframes[1].translate, '0 0')
+  assert.equal(exit.keyframes[0].translate, '0 0')
+  assert.equal(exit.keyframes[1].translate, '0 -42px')
+  assert.equal(exit.element.textContent, '甲乙丙')
+  assert.equal(exit.element.firstElementChild.style.transform, outgoingScroll)
+  assert.equal(exit.element.id, '')
+  assert.equal(exit.element.firstElementChild.id, '')
+  assert.equal(exit.element.getAttribute('aria-hidden'), 'true')
+  assert.equal(exit.element.parentElement, stage)
+  assert.equal(stage.classList.contains('lyric-motion'), true)
+  exchange.forEach(animation => animation.finish())
+  assert.equal(stage.classList.contains('lyric-motion'), false)
+  assert.equal(exit.element.parentElement, null)
+
+  view.emit('onTimeUpdate', 5800, { advancing: true })
+  view.flush()
+  const firstExchangeCount = view.animations.length
+  view.flush(220)
+  const interrupted = view.animations.slice(firstExchangeCount)
+  assert.equal(interrupted.length, 3)
+  const interruptedExit = interrupted.find(animation => animation.element.classList.contains('lyric-retiring'))
+  view.emit('onTimeUpdate', 9000, { advancing: true, discontinuity: true })
+  view.flush()
+  assert.equal(current.textContent, '最末句')
+  assert.equal(interruptedExit.element.parentElement, null)
+  assert.ok(interrupted.every(animation => animation.cancelled))
+  assert.equal(view.animations.length, firstExchangeCount + interrupted.length)
+  assert.equal(stage.classList.contains('lyric-motion'), false)
   view.dispose()
 })
 
@@ -564,8 +670,9 @@ test('late action results cannot change an unloaded window', async () => {
   assert.equal(view.frames.size, 0)
 })
 
-test('mainland keeps its inverse-corner hitbox while fading and never captures mouse input or opens controls', () => {
+test('mainland with double-click disabled keeps its inverse-corner hitbox, fade and passthrough', () => {
   const view = rendererFixture()
+  view.emit('onSettingsUpdate', { doubleClickToOpen: false })
   const island = view.node('island')
   view.emit('onPointerUpdate', { clientX: 91, clientY: 6 })
   assert.equal(island.classList.contains('avoiding'), false)
@@ -595,6 +702,51 @@ test('mainland keeps its inverse-corner hitbox while fading and never captures m
   view.emit('onSettingsUpdate', { mode: 'mainland' })
   assert.equal(island.classList.contains('expanded'), false)
   assert.deepEqual(view.calls.at(-1), { name: 'setInteractive', args: [false] })
+  view.dispose()
+})
+
+test('double-click opens the main window from both notch modes but not after a drag or opt-out', async () => {
+  const view = rendererFixture()
+  const island = view.node('island')
+  const notch = view.node('notchToggle')
+  const opened = () => view.calls.filter(call => call.name === 'openMainWindow').length
+  const click = detail => notch.dispatch('click', { button: 0, detail })
+  const doubleClick = () => notch.dispatch('dblclick', { button: 0, detail: 2 })
+  view.emit('onPointerUpdate', { clientX: 91, clientY: 6 })
+  assert.equal(view.calls.some(call => call.name === 'setInteractive' && call.args[0]), false)
+  view.emit('onPointerUpdate', { clientX: 200, clientY: 25 })
+  assert.equal(island.classList.contains('avoiding'), false)
+  assert.deepEqual(view.calls.at(-1), { name: 'setInteractive', args: [true] })
+  click(1)
+  assert.equal(opened(), 0)
+  click(2)
+  doubleClick()
+  assert.equal(opened(), 1)
+  assert.equal(island.classList.contains('expanded'), false)
+
+  view.emit('onSettingsUpdate', { mode: 'floating' })
+  click(1)
+  assert.equal(island.classList.contains('expanded'), true)
+  click(2)
+  doubleClick()
+  assert.equal(opened(), 2)
+  assert.equal(island.classList.contains('expanded'), false)
+  island.dispatch('pointerdown', { target: notch, button: 0, pointerId: 1, clientX: 200, clientY: 25 })
+  assert.equal(notch.hasPointerCapture(1), true)
+  await island.dispatch('pointermove', { pointerId: 1, clientX: 209, clientY: 25 })
+  await island.dispatch('pointerup', { pointerId: 1 })
+  assert.equal(notch.hasPointerCapture(1), false)
+  click(1)
+  island.dispatch('pointerdown', { target: notch, button: 0, pointerId: 2, clientX: 200, clientY: 25 })
+  island.dispatch('pointerup', { pointerId: 2 })
+  click(2)
+  doubleClick()
+  assert.equal(opened(), 2)
+  view.emit('onSettingsUpdate', { doubleClickToOpen: false })
+  click(1)
+  click(2)
+  doubleClick()
+  assert.equal(opened(), 2)
   view.dispose()
 })
 
@@ -703,7 +855,7 @@ test('unchanged preference broadcasts do not replay the current line transition'
 
 test('renderer opacity only applies when the main process selects the Linux fallback', () => {
   const view = rendererFixture()
-  view.emit('onSettingsUpdate', { opacity: .4, opacityInRenderer: true })
+  view.emit('onSettingsUpdate', { opacity: .4, opacityInRenderer: true, doubleClickToOpen: false })
   assert.equal(view.document.body.style.opacity, '0.4')
   view.emit('onPointerUpdate', { clientX: 200, clientY: 25 })
   assert.equal(view.node('island').classList.contains('avoiding'), true)

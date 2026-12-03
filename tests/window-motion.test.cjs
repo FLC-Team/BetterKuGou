@@ -35,6 +35,10 @@ function windowFixture(name, reduced = false) {
     setTimeout(callback) { timers.set(++nextTimer, callback); return nextTimer }, clearTimeout(id) { timers.delete(id) },
     requestAnimationFrame() { return 1 }, cancelAnimationFrame() {}, performance: { now: () => 0 } })
   const source = fs.readFileSync(path.join(__dirname, '../electron', name), 'utf8').match(/<script>([\s\S]*?)<\/script>/)[1]
+  if (name === 'desktopLyric.html') {
+    const lineMotion = fs.readFileSync(path.join(__dirname, '../electron/lyricLineMotion.js'), 'utf8')
+    vm.runInContext(lineMotion, sandbox, { filename: 'lyricLineMotion.js' })
+  }
   vm.runInContext(source, sandbox)
   callbacks.get('DOMContentLoaded')?.()
   return { element, callbacks, notices, animations, timers, media, motionListeners, windowListeners, subscriptions, get unsubscribed() { return unsubscribed } }

@@ -343,6 +343,7 @@ contextBridge.exposeInMainWorld('taskbarLyricAPI', {
 
 contextBridge.exposeInMainWorld('islandLyricAPI', {
   reportNotice: payload => ipcRenderer.send('app:report-notice', payload),
+  openMainWindow: () => ipcRenderer.send('island-lyric:open-main'),
   beginDrag: () => ipcRenderer.invoke('island-lyric:begin-drag'),
   drag: () => ipcRenderer.send('island-lyric:drag'),
   endDrag: () => ipcRenderer.invoke('island-lyric:end-drag'),

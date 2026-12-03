@@ -365,7 +365,9 @@ test('actual backend resource copy retains runtime files and excludes local sett
   const source = path.join(directory, 'source')
   const output = path.join(directory, 'output')
   const runtime = ['app.js', 'index.js', 'main.js', 'server.js', 'package.json', 'LICENSE', 'module/audio.js',
-    'util/config.json', 'util/util.js', 'public/index.html', 'node_modules/express/index.js']
+    'util/config.json', 'util/util.js', 'util/device.js', 'public/index.html', 'public/verifySlide.html',
+    'public/fingerprint.js', 'public/verify-pkg/verifycode.js', 'public/verify-pkg/verifycode_bg.wasm',
+    'node_modules/express/index.js']
   const local = ['.env', '.env.local', '.npmrc', 'token.pem', 'notes.txt', 'module/.env', 'util/local.json',
     'public/secret.p12', 'node_modules/express/.env.local', 'node_modules/express/private.key']
   for (const name of [...runtime, ...local]) {

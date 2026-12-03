@@ -3,7 +3,7 @@
 <head>
   <meta charset="UTF-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0">
-  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src file: https: http: data: blob: bk-cache:; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src file: https: http: data: blob: bk-cache:; style-src 'unsafe-inline'; script-src 'self' 'unsafe-inline'">
   <title>灵动岛歌词</title>
   <style>
     * { box-sizing: border-box; }
@@ -18,9 +18,12 @@
     .notch-shape { position: absolute; inset: 0 0 auto; width: 100%; height: var(--compact-height); fill: #000; pointer-events: none; }
     .floating .notch-shape { display: none; }
     .notch-toggle { position: absolute; z-index: 1; top: 0; left: 0; width: 100%; height: var(--compact-height); display: grid; grid-template-columns: 30px minmax(0, 1fr) 30px; grid-template-rows: var(--lyric-line-height); align-items: center; align-content: center; column-gap: 14px; padding: 0 36px; border: 0; outline: none; color: var(--lyric-text); background: transparent; }
+    .double-click-to-open:not(.floating) .notch-toggle { cursor: pointer; }
     .floating .notch-toggle { padding-left: 18px; padding-right: 18px; cursor: grab; }
     .dragging .notch-toggle { cursor: grabbing; }
     .two-lines .notch-toggle { grid-template-rows: var(--lyric-line-height) var(--secondary-line-height); row-gap: 4px; }
+    .notch-toggle.lyric-motion { clip-path: inset(0); }
+    .expanded:not(.two-lines) .notch-toggle.lyric-motion { clip-path: inset(0 0 calc(-6px - var(--secondary-line-height))); }
     .notch-toggle:focus-visible .lyric-viewport { outline: 1px solid #ffffffb3; outline-offset: 3px; border-radius: 2px; }
     .side-slot { grid-row: 1; width: 30px; height: 30px; pointer-events: none; }
     .two-lines .side-slot { grid-row: 1 / span 2; }
@@ -40,9 +43,10 @@
     .floating .detail { background: transparent; }
     .expanded .detail { opacity: 1; visibility: visible; pointer-events: auto; }
     .next-viewport { display: none; min-width: 0; height: var(--secondary-line-height); overflow: hidden; mask-image: linear-gradient(90deg, #000 95%, transparent); pointer-events: none; }
+    .lyric-viewport, .next-viewport { transform-origin: left center; }
     .two-lines .next-viewport { display: block; grid-row: 2; }
     .expanded:not(.two-lines) .next-viewport { display: block; position: absolute; left: 36px; right: 36px; top: calc(var(--compact-height) + 6px); }
-    .next-lyric { width: max-content; white-space: pre; line-height: var(--secondary-line-height); color: var(--lyric-inactive); font-size: var(--secondary-font-size); }
+    .next-lyric { display: block; width: max-content; white-space: pre; line-height: var(--secondary-line-height); color: var(--lyric-inactive); font-size: var(--secondary-font-size); }
     .progress { position: absolute; left: 24px; right: 24px; top: calc(var(--compact-height) + 8px); height: 2px; background: #ffffff18; overflow: hidden; border-radius: 2px; }
     .two-lines .progress { display: none; }
     .progress-fill { width: 100%; height: 100%; background: #999; transform: scaleX(0); transform-origin: left; }
@@ -91,6 +95,7 @@
       </div>
     </div>
   </section>
+  <script src="lyricLineMotion.js"></script>
   <script>
     const api = window.islandLyricAPI
     const island = document.getElementById('island')
@@ -106,6 +111,7 @@
     const currentLyric = document.getElementById('currentLyric')
     const nextViewport = document.getElementById('nextViewport')
     const nextLyric = document.getElementById('nextLyric')
+    const lineMotion = window.createLyricLineMotion(notchToggle, currentViewport, nextViewport)
     const progressFill = document.getElementById('progressFill')
     const previousBtn = document.getElementById('previousBtn')
     const playBtn = document.getElementById('playBtn')
@@ -132,6 +138,7 @@
     let showLogo = true
     let logoSource = null
     let mode = 'mainland'
+    let doubleClickToOpen = true
     let alwaysTwoLines = false
     let hideTranslation = false
     let songInfoOnly = false
@@ -145,6 +152,7 @@
     const colors = { text: '#ffffff', inactive: '#656565', background: '#000000' }
     let settingsRevision = 0
     let lineIndex = -2
+    let lineDiscontinuity = true
     let entries = []
     let expanded = false
     let hovered = false
@@ -162,6 +170,7 @@
     let nextOverflow = 0
     let dragGesture = null
     let suppressClick = false
+    let doubleClickReady = false
 
     function listen(target, event, handler) {
       target.addEventListener(event, handler)
@@ -184,6 +193,7 @@
     function stopMotion() {
       animations.forEach(animation => animation.cancel())
       animations.clear()
+      lineMotion.stop()
       invalidateLayout()
     }
 
@@ -193,20 +203,13 @@
       return duration > 0 ? Math.min(value, duration) : value
     }
 
-    function setText(element, text) {
-      if (element.textContent === text) return
-      element.textContent = text
-      animateReplacement(element)
-      layoutDirty = true
-    }
-
     function setInteractive(value) {
       if (interactive === value || disposed) return
       interactive = value
       api.setInteractive(value)
     }
 
-    /** Keep a fixed visual hitbox while mainland mode fades, avoiding opacity/mouse feedback loops. */
+    /** Keep the visual hitbox fixed when mainland mode is set to fade and pass clicks through. */
     function updateHitTest() {
       if (!pointer) { setInteractive(mode === 'floating' && Boolean(dragGesture)); return }
       const rect = island.getBoundingClientRect()
@@ -228,8 +231,9 @@
         const nearY = Math.max(radius, Math.min(height - radius, y))
         inside = px >= 0 && px <= width && y >= 0 && y <= height && (px - nearX) ** 2 + (y - nearY) ** 2 <= radius ** 2
       }
-      island.classList.toggle('avoiding', mode === 'mainland' && inside)
-      setInteractive(mode === 'floating' && (inside || Boolean(dragGesture)))
+      const floating = mode === 'floating'
+      island.classList.toggle('avoiding', !floating && !doubleClickToOpen && inside)
+      setInteractive(((floating || doubleClickToOpen) && inside) || (floating && Boolean(dragGesture)))
       if (hovered === inside) return
       hovered = inside
       island.classList.toggle('hovered', inside)
@@ -253,6 +257,7 @@
     function setExpanded(value) {
       if (value && mode !== 'floating') return
       if (disposed || expanded === value) return
+      lineMotion.stop()
       expanded = value
       island.classList.toggle('expanded', value)
       if (!value && details.contains(document.activeElement)) notchToggle.focus()
@@ -277,7 +282,7 @@
     }
 
     function onMouseLeave(event) {
-      // Forwarded mousemoves determine mainland visibility, even while the surface itself is transparent.
+      // Forwarded mousemoves determine the mainland hitbox even during passthrough.
       if (mode === 'mainland' && event?.currentTarget === island) return
       if (mode === 'mainland' && Number.isFinite(event?.clientX) && Number.isFinite(event?.clientY)) {
         onPointerMove(event)
@@ -308,10 +313,24 @@
 
     function toggleControls(event) {
       if (mode !== 'floating') return
-      if (suppressClick && event?.detail !== 0) { suppressClick = false; return }
+      if (suppressClick && event && event.detail !== 0) return
       clearTimeout(closeTimer)
       closeTimer = null
       setExpanded(!expanded)
+    }
+
+    function onNotchClick(event) {
+      if (event.detail === 1) doubleClickReady = !suppressClick
+      if (doubleClickToOpen && event.detail > 1) return
+      toggleControls(event)
+    }
+
+    /** Use Chromium's click count so OS timing applies and a preceding drag can't open the app. */
+    function openMainOnDoubleClick(event) {
+      if (!doubleClickToOpen || !doubleClickReady || suppressClick || event.button !== 0) return
+      doubleClickReady = false
+      setExpanded(false)
+      api.openMainWindow()
     }
 
     /** A click remains a click until the pointer moves six pixels; native dragging reads screen coordinates itself. */
@@ -320,8 +339,11 @@
           !Number.isFinite(event.clientX) || !Number.isFinite(event.clientY)) return
       suppressClick = false
       pointer = { x: event.clientX, y: event.clientY }
-      dragGesture = { pointerId: event.pointerId, x: event.clientX, y: event.clientY, starting: false, dragging: false, ended: false, finishing: false }
-      island.setPointerCapture(event.pointerId)
+      // Keep click and dblclick targeted at the notch when a press never turns into a drag.
+      const captureTarget = event.target?.setPointerCapture ? event.target : island
+      dragGesture = { pointerId: event.pointerId, captureTarget, x: event.clientX, y: event.clientY,
+        starting: false, dragging: false, ended: false, finishing: false }
+      captureTarget.setPointerCapture(event.pointerId)
       setInteractive(true)
     }
 
@@ -333,6 +355,7 @@
       if (gesture.starting || Math.hypot(event.clientX - gesture.x, event.clientY - gesture.y) <= 6) return
       gesture.starting = true
       suppressClick = true
+      doubleClickReady = false
       island.classList.add('dragging')
       try {
         const result = await api.beginDrag()
@@ -344,7 +367,7 @@
       } catch (error) {
         gesture.starting = false
         gesture.ended = true
-        if (island.hasPointerCapture(gesture.pointerId)) island.releasePointerCapture(gesture.pointerId)
+        if (gesture.captureTarget.hasPointerCapture(gesture.pointerId)) gesture.captureTarget.releasePointerCapture(gesture.pointerId)
         if (dragGesture === gesture) dragGesture = null
         island.classList.remove('dragging')
         if (!disposed) { console.warn('island-lyric', '移动悬浮歌词失败', error); showError(error.message); updateHitTest() }
@@ -370,7 +393,7 @@
       const gesture = dragGesture
       if (!gesture || gesture.ended || (event?.pointerId !== undefined && event.pointerId !== gesture.pointerId)) return
       gesture.ended = true
-      if (island.hasPointerCapture(gesture.pointerId)) island.releasePointerCapture(gesture.pointerId)
+      if (gesture.captureTarget.hasPointerCapture(gesture.pointerId)) gesture.captureTarget.releasePointerCapture(gesture.pointerId)
       if (gesture.dragging) return finishDrag(gesture)
       if (!gesture.starting) {
         dragGesture = null
@@ -423,10 +446,18 @@
       })
     }
 
+    function updateNotchTitle() {
+      const label = song ? `${song.title || '未知歌曲'} · ${song.artist || '未知歌手'}` : ''
+      const hint = doubleClickToOpen ? '双击打开 BetterKuGou' : mode === 'floating' ? '点击展开播放控制' : ''
+      notchToggle.title = [label, hint].filter(Boolean).join('\n')
+    }
+
     /** Clear lyric identity before accepting a new track, including same-title/different-hash tracks. */
     function updateSong(value) {
       const next = value && typeof value === 'object' ? value : null
       if (songKey(song) !== songKey(next) || !next) {
+        lineMotion.stop()
+        lineDiscontinuity = true
         lyrics = []
         time = 0
         anchor = 0
@@ -441,13 +472,15 @@
       }
       song = next
       if (!lyrics.length || songInfoOnly) lineIndex = -2
-      notchToggle.title = song ? `${song.title || '未知歌曲'} · ${song.artist || '未知歌手'}` : '点击展开播放控制'
+      updateNotchTitle()
       updateArtwork(song?.cover)
       refreshControls()
-      render()
+      render(true)
     }
 
     function updateLyrics(value) {
+      lineMotion.stop()
+      lineDiscontinuity = true
       lyrics = Array.isArray(value) ? value.filter(line => line && Number.isFinite(line.time) && line.time >= 0).map(line => ({
         ...line, text: typeof line.text === 'string' ? line.text : '',
         translation: typeof line.translation === 'string' ? line.translation : '',
@@ -457,7 +490,7 @@
       lineIndex = -2
       entries = []
       refreshControls()
-      render()
+      render(true)
     }
 
     function updateTime(value, meta = {}) {
@@ -469,8 +502,8 @@
       const difference = value - visualTime(now)
       const correction = !meta.discontinuity && nextAdvancing && advancing && value > anchor && difference < 0 && difference >= -50 ? -difference / nextRate : 0
       if (meta.discontinuity || !nextAdvancing || difference < -100 || difference > 500) {
-        animations.forEach(animation => animation.cancel())
-        animations.clear()
+        stopMotion()
+        lineDiscontinuity = true
       }
       anchor = value
       if (!repeated) anchorAt = now - correction
@@ -488,8 +521,8 @@
         anchor = Number.isFinite(value.time) && value.time >= 0 ? value.time : visualTime()
         anchorAt = performance.now()
         advancing = false
-        animations.forEach(animation => animation.cancel())
-        animations.clear()
+        stopMotion()
+        lineDiscontinuity = true
       }
       refreshControls()
       scheduleRender()
@@ -498,11 +531,18 @@
     function updateSettings(value = {}) {
       settingsRevision++
       const previousRendering = `${songInfoOnly}:${karaokeEnabled}:${alwaysTwoLines}`
+      const previousGeometry = [mode, scale, fontSize, currentLyric.style.fontFamily, ...slots.map(slot => slot.element.hidden)]
       const nextMode = ['mainland', 'floating'].includes(value.mode) ? value.mode : mode
       if (nextMode !== mode) {
         endDrag()
         mode = nextMode
+        suppressClick = false
+        doubleClickReady = false
         if (mode === 'mainland') setExpanded(false)
+      }
+      if (typeof value.doubleClickToOpen === 'boolean' && value.doubleClickToOpen !== doubleClickToOpen) {
+        doubleClickToOpen = value.doubleClickToOpen
+        doubleClickReady = false
       }
       if (typeof value.showTranslation === 'boolean') showTranslation = value.showTranslation
       if (typeof value.showLogo === 'boolean') showLogo = value.showLogo
@@ -547,6 +587,7 @@
       }
       refreshSlots()
       island.classList.toggle('floating', mode === 'floating')
+      island.classList.toggle('double-click-to-open', doubleClickToOpen)
       island.classList.toggle('two-lines', alwaysTwoLines)
       island.classList.remove('avoiding')
       notchToggle.tabIndex = mode === 'floating' ? 0 : -1
@@ -559,6 +600,7 @@
       }
       notchToggle.setAttribute('aria-label', mode === 'floating' ? (expanded ? '收起灵动岛播放控制' : '展开灵动岛播放控制') : '灵动岛歌词')
       notchToggle.setAttribute('aria-expanded', String(expanded))
+      updateNotchTitle()
       const lineHeight = Math.ceil(fontSize * 1.2)
       const secondarySize = Math.max(12, Math.min(18, Math.round(fontSize * .6)))
       const secondaryHeight = Math.ceil(secondarySize * 1.4)
@@ -574,8 +616,10 @@
       notchPath.setAttribute('d', `M0 0H380A12 12 0 0 0 368 12V${compactHeight - 38}A38 38 0 0 1 330 ${compactHeight}H50A38 38 0 0 1 12 ${compactHeight - 38}V12A12 12 0 0 0 0 0Z`)
       updateStage()
       if (previousRendering !== `${songInfoOnly}:${karaokeEnabled}:${alwaysTwoLines}`) lineIndex = -2
+      if (lineIndex === -2 || [mode, scale, fontSize, currentLyric.style.fontFamily, ...slots.map(slot => slot.element.hidden)]
+        .some((setting, index) => setting !== previousGeometry[index])) lineMotion.stop()
       refreshControls()
-      render()
+      render(true)
     }
 
     /** Each side independently chooses Logo, artwork or nothing; hidden slots leave no empty grid track. */
@@ -633,7 +677,6 @@
         currentLyric.textContent = line ? line.text || '♪' : lyrics.length ? '♪ 前奏' : song ? song.title || '暂无歌词' : '等待播放音乐'
       }
       currentViewport.title = currentLyric.textContent
-      animateReplacement(currentLyric)
       layoutDirty = true
     }
 
@@ -648,7 +691,7 @@
     }
 
     /** Absolute player time drives glyph fill, horizontal overflow and progress; paused windows never advance. */
-    function render() {
+    function render(animateReplacementText = false) {
       time = visualTime()
       let low = 0
       let high = lyrics.length
@@ -659,7 +702,19 @@
       }
       const index = low - 1
       const line = lyrics[index]
-      if (index !== lineIndex) { lineIndex = index; renderLine(line) }
+      const changed = index !== lineIndex
+      const sequential = changed && !lineDiscontinuity && advancing && !songInfoOnly && index === lineIndex + 1
+      const transition = sequential && !motionPreference?.matches ? lineMotion.prepare({
+        showSecondary: alwaysTwoLines || expanded,
+        promote: nextLyric.dataset.kind === 'next',
+        zoom: scale
+      }) : null
+      if (changed) {
+        if (!transition) lineMotion.stop()
+        lineIndex = index
+        renderLine(line)
+        if (!transition && animateReplacementText) animateReplacement(currentLyric)
+      }
       entries.forEach(entry => {
         const progress = time < entry.start ? 0 : entry.duration > 0 ? Math.min(1, (time - entry.start) / entry.duration) : 1
         if (entry.progress === progress) return
@@ -672,8 +727,14 @@
       const annotation = [romanization, translation].filter(Boolean).join(' · ')
       const nextLine = lyrics[index + 1]
       const secondary = songInfoOnly ? song?.artist || '' : annotation || nextLine?.text || (song && !lyrics.length ? '暂无歌词 · 享受此刻的音乐' : '')
-      setText(nextLyric, secondary)
-      nextLyric.dataset.kind = songInfoOnly ? 'artist' : romanization ? 'romanization' : translation ? 'translation' : nextLine ? 'next' : 'empty'
+      const kind = songInfoOnly ? 'artist' : annotation ? 'annotation' : nextLine ? 'next' : 'empty'
+      if (nextLyric.textContent !== secondary || nextLyric.dataset.kind !== kind) {
+        if (!changed) lineMotion.stop()
+        nextLyric.textContent = secondary
+        nextLyric.dataset.kind = kind
+        if (!transition && animateReplacementText) animateReplacement(nextLyric)
+        layoutDirty = true
+      }
       if (layoutDirty) {
         lineOverflow = Math.max(0, currentLyric.scrollWidth - currentViewport.clientWidth)
         nextOverflow = Math.max(0, nextLyric.scrollWidth - nextViewport.clientWidth)
@@ -682,8 +743,10 @@
       const progress = songInfoOnly ? duration > 0 ? time / duration : 0 : lineProgress(line, index)
       const position = Math.max(0, Math.min(1, (progress - .12) / .76))
       currentLyric.style.transform = `translateX(${-Math.round(lineOverflow * position)}px)`
-      nextLyric.style.transform = `translateX(${-Math.round(nextOverflow * position)}px)`
+      nextLyric.style.transform = `translateX(${-Math.round(nextOverflow * (kind === 'next' ? 0 : position))}px)`
       progressFill.style.transform = `scaleX(${duration > 0 ? Math.min(1, Math.max(0, time / duration)) : 0})`
+      transition?.()
+      lineDiscontinuity = false
       updateHitTest()
     }
 
@@ -746,8 +809,7 @@
       clearTimeout(closeTimer)
       if (frame !== null) cancelAnimationFrame(frame)
       frame = null
-      animations.forEach(animation => animation.cancel())
-      animations.clear()
+      stopMotion()
       resizeObserver?.disconnect()
       motionPreference?.removeEventListener?.('change', stopMotion)
     }
@@ -758,7 +820,8 @@
       listen(island, 'focusin', () => { clearTimeout(closeTimer); closeTimer = null })
       listen(island, 'focusout', scheduleCollapse)
       listen(island, 'keydown', onKeydown)
-      listen(notchToggle, 'click', toggleControls)
+      listen(notchToggle, 'click', onNotchClick)
+      listen(notchToggle, 'dblclick', openMainOnDoubleClick)
       listen(notchToggle, 'contextmenu', event => { if (mode === 'floating') { event.preventDefault(); expand() } })
       listen(island, 'pointerdown', beginPointerDrag)
       listen(island, 'pointermove', movePointerDrag)

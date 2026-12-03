@@ -6,6 +6,7 @@ const vm = require('node:vm')
 
 const html = fs.readFileSync(path.join(__dirname, '../electron/desktopLyric.html'), 'utf8')
 const source = html.match(/<script>([\s\S]*?)<\/script>/)[1]
+const lineMotion = fs.readFileSync(path.join(__dirname, '../electron/lyricLineMotion.js'), 'utf8')
 
 /** Execute the real isolated renderer with a deterministic clock and controlled cover loads. */
 function fixture({ reduced = false, unlock = async () => ({ success: true }) } = {}) {
@@ -27,10 +28,26 @@ function fixture({ reduced = false, unlock = async () => ({ success: true }) } =
     get textContent() { return this.children.length ? this.children.map(child => child.textContent).join('') : this.text }
     set textContent(value) { this.text = String(value); this.children = [] }
     get scrollWidth() { return this.measuredWidth ?? this.textContent.length * 20 }
-    getBoundingClientRect() { return this.id === 'nextViewport' ? { top: 80, height: 24 } : { top: 40, height: 36 } }
-    appendChild(element) { this.children.push(...(element.fragment ? element.children : [element])); return element }
+    get firstElementChild() { return this.children[0] }
+    getBoundingClientRect() {
+      const top = this.id === 'nextViewport' ? 80 : 40
+      const height = this.id === 'nextViewport' ? 24 : this.id === 'lyricStage' ? 64 : 36
+      return { left: 20, width: 400, top, height, bottom: top + height }
+    }
+    appendChild(element) {
+      element.parentElement = this
+      this.children.push(...(element.fragment ? element.children : [element]))
+      return element
+    }
     replaceChildren() { this.text = ''; this.children = [] }
+    cloneNode(deep) {
+      const copy = Object.assign(new Element(), { className: this.className, text: this.text })
+      if (deep) this.children.forEach(child => copy.appendChild(child.cloneNode(true)))
+      return copy
+    }
+    remove() { this.parentElement.children = this.parentElement.children.filter(child => child !== this) }
     setAttribute(name, value) { this.attributes[name] = String(value) }
+    removeAttribute(name) { delete this.attributes[name] }
     addEventListener(name, callback) { this.events.set(name, callback) }
     removeEventListener(name) { this.events.delete(name) }
     animate(keyframes, options) {
@@ -44,6 +61,8 @@ function fixture({ reduced = false, unlock = async () => ({ success: true }) } =
     element.className = match[0].match(/class="([^"]*)"/)?.[1] || ''
     element.hidden = /\bhidden\b/.test(match[0]); nodes.set(element.id, element)
   }
+  nodes.get('currentViewport').appendChild(nodes.get('currentLyric'))
+  nodes.get('nextViewport').appendChild(nodes.get('nextLyric'))
   const document = new Element()
   document.body = new Element(); document.documentElement = new Element(); document.head = new Element()
   document.getElementById = id => nodes.get(id)
@@ -73,6 +92,7 @@ function fixture({ reduced = false, unlock = async () => ({ success: true }) } =
     requestAnimationFrame(callback) { const id = ++nextId; frames.set(id, callback); return id }, cancelAnimationFrame: id => frames.delete(id),
     setTimeout(callback, delay) { const id = ++nextId; timers.set(id, { callback, due: now + delay }); return id }, clearTimeout: id => timers.delete(id)
   })
+  vm.runInContext(lineMotion, context, { filename: 'lyricLineMotion.js' })
   vm.runInContext(source, context, { filename: 'desktopLyric.html' })
   document.events.get('DOMContentLoaded')()
   return {

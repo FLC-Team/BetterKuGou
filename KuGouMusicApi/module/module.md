@@ -2,14 +2,15 @@
 
 ## 职责
 
-每个直接 JavaScript 文件实现一个酷狗接口适配。服务按文件名将下划线转换为路由分段，模块接收已合并参数与上游请求函数，返回 HTTP 状态、响应体、Cookie 和可选响应头。当前目录没有子目录。
+公开 JavaScript 文件各自实现一个酷狗接口适配。服务按文件名将下划线转换为路由分段，以下划线开头的辅助模块供内部调用。模块接收已合并参数与上游请求函数，返回 HTTP 状态、响应体、Cookie 和可选响应头。
 
 ## 重要文件与约定
 
 - `login*.js`、`captcha_sent.js`：登录、验证码与登录状态协议，沿用现有加解密工具。
-- `user_detail.js`：当前账号资料读取；`user_update.js`：昵称、签名、性别、生日的显式修改，按上游独立用户服务进行 RSA 认证，不接受任意资料字段。保留 MIT 来源与根许可。
+- `user_detail.js`：读取当前账号资料。`user_update.js`：校验登录和昵称、签名、性别、生日，按上游独立用户服务进行 RSA 认证。`user_update_avatar.js`：登录后上传图片，使用已上传的头像文件名调用资料写入逻辑。
 - `user_playlist.js`、`playlist_track_all*.js`：账号目录和公开/自有曲目读取，保留不同资源 ID 的语义。
 - `playlist_add.js`、`playlist_del.js`、`playlist_tracks_add.js`、`playlist_tracks_del.js`：歌单和所选条目的写操作，结构化参数校验先于上游调用。
+- `playlist_pic_upload.js`：校验图片大小和格式并上传封面。HTTP 调用从请求体读取图片字节。
 - 其他音乐、歌词、歌手、专辑、排行、评论和云盘模块按现有接口文件各自提供请求适配，不在此层建立新的账号或缓存状态。
 
 ## 关键保障与验证

@@ -31,6 +31,7 @@ function islandFixture(t, platform = 'linux') {
   const windows = []
   const timers = new Map()
   let timerId = 0
+  let clock = 0
   let loadFailure = false
   let loadPending = false
   let writeFailure = false
@@ -85,6 +86,8 @@ function islandFixture(t, platform = 'linux') {
     showInactive() { this.hidden = false; this.shows++; this.emit('show') }
     hide() { this.hidden = true; this.emit('hide') }
     isVisible() { return !this.hidden }
+    isMinimized() { return this.minimized === true }
+    restore() { this.minimized = false; this.emit('restore') }
     isFocused() { return this.focused }
     focus() { this.focuses++; this.focused = true }
     blur() { if (this.isVisible()) this.visibleBlurs++; this.focused = false }
@@ -137,14 +140,14 @@ function islandFixture(t, platform = 'linux') {
     }
   }
   const timerAPI = {
-    setTimeout(callback, delay) { timers.set(++timerId, { callback, delay }); return timerId },
+    setTimeout(callback, delay) { timers.set(++timerId, { callback, delay, due: clock + delay }); return timerId },
     clearTimeout(id) { timers.delete(id) },
     setInterval(callback, delay) { timers.set(++timerId, { callback, delay }); return timerId },
     clearInterval(id) { timers.delete(id) }
   }
   const context = vm.createContext({
     __dirname: path.resolve(__dirname, '../electron'), process: { platform, env: {}, resourcesPath: '/resources', memoryUsage: process.memoryUsage },
-    console: logger, global: {}, Buffer, ...timerAPI
+    console: logger, global: {}, Buffer, performance: { now: () => clock }, ...timerAPI
   })
   const serviceCache = new Map()
   function loadService(filename) {
@@ -187,6 +190,12 @@ function islandFixture(t, platform = 'linux') {
     get completedQuitCalls() { return completedQuitCalls },
     get backendStops() { return backendStops },
     get fullscreenActive() { return fullscreenActive },
+    advance(ms) {
+      clock += ms
+      for (const [id, timer] of timers) {
+        if (timer.due <= clock) { timers.delete(id); timer.callback() }
+      }
+    },
     fullscreen(value) { fullscreenCallback?.(value) },
     publish(channel, ...args) { ipc.emit(`player:${channel}`, event(main), ...args) },
     last(win, channel) { return win.messages.filter(([name]) => name === `island-lyric:${channel}`).at(-1)?.slice(1) },
@@ -260,7 +269,7 @@ test('same-title tracks reject stale lyrics and time, preserve metadata updates,
   assert.equal(fixture.last(reopened, 'time-update')[0], 0)
 })
 
-test('only the intended top frame can show, control, translate, close or change pointer interception', async t => {
+test('only the intended top frame can show, open the app, control, translate, close or change pointer interception', async t => {
   const fixture = islandFixture(t)
   const childMain = { sender: fixture.main.webContents, senderFrame: {} }
   assert.equal((await fixture.handlers.get('island-lyric:show')(childMain)).success, false)
@@ -272,6 +281,27 @@ test('only the intended top frame can show, control, translate, close or change 
     assert.equal((await fixture.invoke(`island-lyric:${channel}`, fixture.main, value)).success, false)
   }
   assert.equal((await fixture.invoke('island-lyric:control', win, 'next')).success, false, 'empty playback is unavailable')
+  const openMain = event => fixture.ipc.emit('island-lyric:open-main', event)
+  fixture.main.hide()
+  fixture.main.minimized = true
+  const focuses = fixture.main.focuses
+  openMain(childIsland)
+  openMain(fixture.event(fixture.main))
+  assert.equal(fixture.main.hidden, true)
+  fixture.update({ islandLyrics: { doubleClickToOpen: false } })
+  openMain(fixture.event(win))
+  assert.equal(fixture.main.hidden, true)
+  fixture.update({ islandLyrics: { doubleClickToOpen: true } })
+  openMain(fixture.event(win))
+  assert.equal(fixture.main.hidden, false)
+  assert.equal(fixture.main.isMinimized(), false)
+  assert.equal(fixture.main.focuses, focuses + 1)
+  fixture.advance(3000)
+  fixture.update({ islandLyrics: { autoHide: true, idleHideSeconds: 0 } })
+  assert.equal(win.hidden, true)
+  fixture.main.hide()
+  openMain(fixture.event(win))
+  assert.equal(fixture.main.hidden, true)
   fixture.publish('track-update', { trackId: 'song', title: 'Song' })
   fixture.publish('playback-state', 'playing')
   assert.equal((await fixture.invoke('island-lyric:control', win, 'delete')).success, false)
@@ -599,7 +629,8 @@ test('island preload exposes fixed validated operations and independently dispos
   ])
   api.setInteractive(true)
   api.setInteractive(false)
-  assert.deepEqual(sent, [['island-lyric:set-interactive', true], ['island-lyric:set-interactive', false]])
+  api.openMainWindow('arbitrary-channel')
+  assert.deepEqual(sent, [['island-lyric:set-interactive', true], ['island-lyric:set-interactive', false], ['island-lyric:open-main']])
   for (const [method, channel, payload] of [
     ['onSongUpdate', 'song-update', { trackId: 'song', title: 'Song' }],
     ['onLyricUpdate', 'lyric-update', [{ time: 0, text: 'Lyric' }]],
@@ -689,18 +720,22 @@ test('top docking uses display bounds, selected screens and scaled native opacit
   assert.ok(win.bounds.x >= 0)
 })
 
-test('auto-hide preserves enablement, manual preview expires, playback restores visibility and unavailable playback hides', async t => {
+test('auto-hide waits for continuous idle time, previews after expiration, and resumes promptly on playback', async t => {
   const fixture = islandFixture(t)
   fixture.update({ islandLyrics: { autoHide: true, enabled: true } })
   await settle()
   const win = fixture.latest()
   win.emit('ready-to-show')
-  assert.equal(win.shows, 0, 'startup does not flash a paused island')
+  assert.equal(win.hidden, false)
+  fixture.advance(19999)
+  assert.equal(win.hidden, false)
+  fixture.publish('playback-state', 'paused')
+  fixture.update({ islandLyrics: { showLogo: false } })
+  fixture.advance(1)
+  assert.equal(win.hidden, true, 'duplicate snapshots and unrelated settings do not move the deadline')
   assert.equal((await fixture.invoke('island-lyric:show')).success, true)
   assert.equal(win.hidden, false)
-  const preview = [...fixture.timers.values()].find(timer => timer.delay === 3000)
-  assert.ok(preview)
-  preview.callback()
+  fixture.advance(3000)
   assert.equal(win.hidden, true)
   assert.deepEqual(plain(fixture.last(win, 'pointer-update')[0]), { clientX: -1, clientY: -1, resetInteractive: true })
   assert.equal(fixture.settings.islandLyrics.enabled, true)
@@ -710,13 +745,48 @@ test('auto-hide preserves enablement, manual preview expires, playback restores 
   assert.equal(win.hidden, false)
   assert.deepEqual(plain(fixture.last(win, 'pointer-update')[0]), { clientX: 100, clientY: 20, resetInteractive: true })
   fixture.publish('playback-state', 'paused')
-  assert.equal(win.hidden, true)
+  fixture.advance(4000)
+  fixture.update({ islandLyrics: { idleHideSeconds: 5 } })
+  fixture.advance(999)
+  assert.equal(win.hidden, false)
+  fixture.advance(1)
+  assert.equal(win.hidden, true, 'changing the delay uses time already spent idle')
   fixture.update({ islandLyrics: { autoHide: false } })
   assert.equal(win.hidden, false)
-  fixture.update({ islandLyrics: { autoHide: true } })
+  fixture.update({ islandLyrics: { autoHide: true, idleHideSeconds: 2 } })
+  fixture.advance(1500)
   fixture.publish('playback-state', 'playing')
+  fixture.advance(2000)
+  assert.equal(win.hidden, false, 'resumed playback cancels the pending hide')
   fixture.main.webContents.emit('render-process-gone', {}, { reason: 'crashed' })
+  assert.equal(win.hidden, false)
+  fixture.advance(2000)
   assert.equal(win.hidden, true)
+  fixture.update({ islandLyrics: { idleHideSeconds: 20 } })
+  assert.ok([...fixture.timers.values()].some(timer => timer.delay === 18000))
+  await fixture.invoke('island-lyric:close', win)
+  assert.equal([...fixture.timers.values()].some(timer => timer.delay === 18000), false)
+})
+
+test('idle expiration lets an in-progress drag save before hiding the island', async t => {
+  const fixture = islandFixture(t)
+  fixture.update({ islandLyrics: { autoHide: true, idleHideSeconds: 1, mode: 'floating', enabled: true } })
+  await settle()
+  const win = fixture.latest()
+  win.emit('ready-to-show')
+  assert.equal(fixture.invoke('island-lyric:begin-drag', win).success, true)
+  fixture.screen.getCursorScreenPoint = () => ({ x: 360, y: 52 })
+  fixture.advance(1000)
+  assert.equal(win.hidden, false)
+  const release = fixture.holdNextWrite()
+  const moving = fixture.invoke('island-lyric:end-drag', win)
+  await settle()
+  assert.equal(win.hidden, false)
+  release()
+  assert.equal((await moving).success, true)
+  assert.equal(win.hidden, true)
+  assert.deepEqual(plain(fixture.settings.islandLyrics.position), { x: 420, y: 120 })
+  assert.equal(fixture.invoke('island-lyric:begin-drag', win).success, false)
 })
 
 test('external fullscreen is gated, converted to DIP, restricted to the island screen, and cleaned up on disable', async t => {

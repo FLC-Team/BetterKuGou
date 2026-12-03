@@ -6,12 +6,12 @@ const { appid, clientver, liteAppid, liteClientver } = require('../util/config.j
 
 const invalid = (status, message) => Promise.reject({ status, headers: {}, cookie: [], body: { status: 0, error_code: status, error: message } });
 
-/** Preserve upstream RSA authentication and direct user-service protocol; never forward arbitrary account fields. */
-module.exports = (params, useAxios) => {
+/** Validate profile edits. Only the avatar module passes a trusted upload filename as the third argument. */
+module.exports = (params, useAxios, photo) => {
   const token = params?.token || params?.cookie?.token;
   const userid = Number(params?.userid || params?.cookie?.userid);
   if (typeof token !== 'string' || !token || !Number.isSafeInteger(userid) || userid <= 0) return invalid(401, '请先登录酷狗账号');
-  const data = {};
+  const data = photo === undefined ? {} : { photo };
   for (const field of ['nickname', 'signature', 'sex', 'birthday']) {
     if (!Object.prototype.hasOwnProperty.call(params, field)) continue;
     const value = params[field];

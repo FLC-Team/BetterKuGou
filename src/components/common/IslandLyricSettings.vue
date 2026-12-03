@@ -11,8 +11,12 @@
         <label class="island-switch"><input id="island-enabled" type="checkbox" :checked="preferences.enabled" @change="setEnabled($event.target.checked)"><span></span></label>
       </div>
       <div class="island-row">
-        <div><label for="island-mode">灵动大陆模式</label><p>大陆模式贴在屏幕上沿，并在鼠标靠近时避让；浮动模式可拖动，拖到顶部会吸附。</p></div>
+        <div><label for="island-mode">灵动大陆模式</label><p>大陆模式贴在屏幕上沿；浮动模式可拖动，拖到顶部会吸附。</p></div>
         <AnimatedSelect id="island-mode" class="island-select" :model-value="preferences.mode" :options="modeOptions" label="灵动大陆模式" :disabled="!available || busy" @update:model-value="setPreference('mode', $event)" />
+      </div>
+      <div class="island-row">
+        <div><label for="island-double-click-to-open">双击灵动岛打开主窗口</label><p id="island-double-click-hint">关闭后，贴顶模式会避让鼠标并允许点击穿透。</p></div>
+        <label class="island-switch"><input id="island-double-click-to-open" type="checkbox" aria-describedby="island-double-click-hint" :checked="preferences.doubleClickToOpen" @change="setPreference('doubleClickToOpen', $event.target.checked)"><span></span></label>
       </div>
       <div class="island-row">
         <div><label for="island-display">显示器</label><p>跟随主显示器或固定到指定屏幕；拔出所选屏幕时回到主屏幕。</p></div>
@@ -86,8 +90,13 @@
       <AnimatedDetails class="settings-disclosure">
         <template #summary><span>自动隐藏</span></template>
         <div class="island-row">
-          <div><label for="island-auto-hide">暂停时自动隐藏</label><p>开启后暂停或没有音乐时隐藏；点击“重新显示 / 找回”可预览 3 秒。</p></div>
+          <div><label for="island-auto-hide">未播放时自动隐藏</label><p>暂停或没有歌曲播放时开始计时，播放后自动恢复显示。</p></div>
           <label class="island-switch"><input id="island-auto-hide" type="checkbox" :checked="preferences.autoHide" @change="setPreference('autoHide', $event.target.checked)"><span></span></label>
+        </div>
+        <div class="island-row">
+          <div><label for="island-idle-hide-seconds">自动隐藏延时（秒）</label><p id="island-idle-hide-hint">默认 20 秒，可设为 0–3600 秒。0 表示立即隐藏。</p></div>
+          <input id="island-idle-hide-seconds" class="idle-hide-seconds" type="number" min="0" max="3600" step="1" inputmode="numeric"
+            aria-describedby="island-idle-hide-hint" :value="preferences.idleHideSeconds" :disabled="!preferences.autoHide" @change="setIdleHideSeconds($event.target)">
         </div>
         <div class="island-row">
           <div><label for="island-hide-fullscreen">其他应用全屏时隐藏</label><p>{{ !available ? '此选项仅在 Windows 桌面客户端可用。' : !capabilitiesLoaded ? '正在检查系统支持…' : capabilities.fullscreenDetection ? '同一屏幕的其他应用进入全屏时暂时隐藏，离开全屏后恢复。' : '当前系统不支持外部应用全屏检测；此选项仅在 Windows 可用。' }}</p></div>
@@ -174,6 +183,13 @@ function setNumber(key, value, minimum, maximum, integer = false) {
   if (!Number.isFinite(number)) return
   const bounded = Math.max(minimum, Math.min(maximum, number))
   setPreference(key, integer ? Math.round(bounded) : bounded)
+}
+/** 将秒数限制为有效整数，并刷新输入框，覆盖清空或超出范围的值。 */
+function setIdleHideSeconds(input) {
+  const value = input.value === '' ? 20 : Number(input.value)
+  const seconds = Number.isFinite(value) ? Math.round(Math.max(0, Math.min(3600, value))) : preferences.value.idleHideSeconds
+  input.value = seconds
+  setPreference('idleHideSeconds', seconds)
 }
 function setFontFamily(value) { setPreference('fontFamily', value.replace(/[\x00-\x1f\x7f-\x9f]/g, '').slice(0, 100)) }
 function setColor(key, value) {
@@ -273,6 +289,8 @@ p { color: var(--color-text-secondary); line-height: 1.7; margin: 6px 0 0; }
 .island-option-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 28px; }
 .island-option-grid .island-row { gap: 16px; }
 input[type="text"], input[type="number"] { min-width: 0; max-width: 250px; padding: 9px; border: 1px solid var(--color-border); border-radius: 7px; background: var(--color-background-light); color: var(--color-text); }
+.idle-hide-seconds { width: 80px; font-variant-numeric: tabular-nums; transition: opacity .18s ease; }
+.idle-hide-seconds:disabled { opacity: .5; }
 .island-select { width: 190px; }
 .island-button { flex: 0 0 auto; padding: 9px 13px; border: 1px solid var(--color-border); border-radius: 7px; color: var(--color-text); background: transparent; cursor: pointer; white-space: nowrap; }
 .island-button:hover:not(:disabled) { color: var(--color-primary); border-color: var(--color-primary); }
@@ -306,5 +324,5 @@ input[type="text"], input[type="number"] { min-width: 0; max-width: 250px; paddi
   .font-controls, .position-controls, .side-controls { flex-wrap: wrap; }
   .color-controls { grid-template-columns: 1fr; }
 }
-@media (prefers-reduced-motion: reduce) { .island-switch span, .island-switch span::after { transition: none; } }
+@media (prefers-reduced-motion: reduce) { .idle-hide-seconds, .island-switch span, .island-switch span::after { transition: none; } }
 </style>

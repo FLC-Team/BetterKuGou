@@ -5,19 +5,16 @@ const { setTimeout: delay } = require('node:timers/promises');
 const path = require('node:path');
 const express = require('express');
 const decode = require('safe-decode-uri-component');
-const { cookieToJson } = require('./util/util');
-const { createRequest } = require('./util/request');
 const dotenv = require('dotenv');
-const cache = require('./util/apicache').middleware;
 
-const SENSITIVE_QUERY_KEYS = new Set(['token', 'vip_token', 'cookie', 'password', 'pwd', 'key', 'accesskey', 'access_key', 'code', 'captcha', 'mobile', 'username', 'userid', 'nickname', 'signature', 'sex', 'birthday']);
+const SENSITIVE_QUERY_KEYS = new Set(['token', 'vip_token', 'cookie', 'authorization', 'auth', 'password', 'pwd', 'key', 'accesskey', 'access_key', 'code', 'captcha', 'mobile', 'username', 'userid', 'nickname', 'signature', 'sex', 'birthday', 'dfid', 'mid', 'guid', 'uuid', 'dev', 'mac', 'sid', 'edt', 'ssacode', 'verifyid']);
 
 /** 日志仅保留路由及非敏感查询参数，直接解析原始 URL 以免预解码改变参数边界。 */
 function getSafeRequestUrl(originalUrl) {
   try {
     const parsed = new URL(originalUrl, 'http://localhost');
     for (const key of parsed.searchParams.keys()) {
-      if (SENSITIVE_QUERY_KEYS.has(key.toLowerCase())) {
+      if (SENSITIVE_QUERY_KEYS.has(key.toLowerCase()) || /^KUGOU_API_/i.test(key)) {
         parsed.searchParams.set(key, '[REDACTED]');
       }
     }
@@ -32,7 +29,9 @@ function getSafeErrorDetails(error, depth = 0) {
   if (!error || typeof error.stack !== 'string' || depth > 2) return undefined;
   const redact = (value) => typeof value === 'string' ? value
     .replace(/Bearer\s+[\w.~+\/-]+=*/gi, 'Bearer [REDACTED]')
-    .replace(/\b(token|vip_token|cookie|password|pwd|key|accesskey|code|mobile|userid|username|nickname|signature|sex|birthday)(=|%3D)[^&\s]+/gi, '$1$2[REDACTED]') : value;
+    .replace(/\b([\w-]+)(=|%3D)[^&\s]+/gi, (match, key, separator) => (
+      SENSITIVE_QUERY_KEYS.has(key.toLowerCase()) || /^KUGOU_API_/i.test(key) ? `${key}${separator}[REDACTED]` : match
+    )) : value;
   return {
     name: error.name,
     code: error.code,
@@ -59,6 +58,41 @@ function getSafeErrorDetails(error, depth = 0) {
 const envPath = path.join(process.cwd(), '.env');
 if (fs.existsSync(envPath)) {
   dotenv.config({path: envPath, quiet: true});
+}
+
+const { createRequest } = require('./util/request');
+const { getDeviceCookies } = require('./util/device');
+const cache = require('./util/apicache').options({ headerBlacklist: ['set-cookie'] }).middleware;
+
+/** Read explicit credentials while preserving encoded delimiters in cookie values. */
+function parseCookies(source = '') {
+  const cookies = Object.create(null);
+  for (const pair of source.split(';')) {
+    const separator = pair.indexOf('=');
+    if (separator < 1) continue;
+    const key = decode(pair.slice(0, separator).trim());
+    const value = decode(pair.slice(separator + 1).trim());
+    if (key && value) cookies[key] = value;
+  }
+  return cookies;
+}
+
+function readCookieParam(value) {
+  return typeof value === 'string' ? parseCookies(value.includes('=') ? value : decode(value)) : value;
+}
+
+/** Keep an explicit credential and its account together while retaining the device cookies. */
+function mergeCookies(defaults, ...overrides) {
+  const cookie = Object.assign(Object.create(null), defaults);
+  const accountKeys = ['token', 'userid', 'vip_token'];
+  for (const override of overrides) {
+    if (!override || typeof override !== 'object') continue;
+    if (accountKeys.some(key => Object.hasOwn(override, key))) {
+      for (const key of accountKeys) delete cookie[key];
+    }
+    Object.assign(cookie, override);
+  }
+  return cookie;
 }
 
 /**
@@ -94,6 +128,7 @@ async function getModulesDefinitions(modulesPath, specificRoute, doRequire = tru
 async function constructServer(moduleDefs) {
   const app = express();
   const { CORS_ALLOW_ORIGIN } = process.env;
+  const deviceCookies = getDeviceCookies();
   app.set('trust proxy', true);
 
   /**
@@ -104,7 +139,7 @@ async function constructServer(moduleDefs) {
       res.set({
         'Access-Control-Allow-Credentials': true,
         'Access-Control-Allow-Origin': CORS_ALLOW_ORIGIN || req.headers.origin || '*',
-        'Access-Control-Allow-Headers': 'X-Requested-With,Content-Type,Authorization',
+        'Access-Control-Allow-Headers': 'X-Requested-With,Content-Type,Authorization,Cache-Control',
         'Access-Control-Allow-Methods': 'PUT,POST,GET,DELETE,OPTIONS',
         'Content-Type': 'application/json; charset=utf-8',
       });
@@ -112,36 +147,21 @@ async function constructServer(moduleDefs) {
     req.method === 'OPTIONS' ? res.status(204).end() : next();
   });
 
-  // Cookie Parser
-  app.use((req, _, next) => {
-    req.cookies = {};
-    (req.headers.cookie || '').split(/;\s+|(?<!\s)\s+$/g).forEach((pair) => {
-      const crack = pair.indexOf('=');
-      if (crack < 1 || crack === pair.length - 1) {
-        return;
-      }
-      req.cookies[decode(pair.slice(0, crack)).trim()] = decode(pair.slice(crack + 1)).trim();
-    });
-    next();
-  });
-
-  // 将当前平台写入Cookie 以方便查看
   app.use((req, res, next) => {
-    const cookies = (req.headers.cookie || '').split(/;\s+|(?<!\s)\s+$/g);
-    if (!cookies.includes('KUGOU_API_PLATFORM')) {
-      if (req.protocol === 'https') {
-        res.append('Set-Cookie', `KUGOU_API_PLATFORM=${process.env.platform}; PATH=/; SameSite=None; Secure`);
-      } else {
-        res.append('Set-Cookie', `KUGOU_API_PLATFORM=${process.env.platform}; PATH=/`);
-      }
+    req.cookies = parseCookies(req.headers.cookie);
+    const cookieSuffix = req.protocol === 'https' ? '; PATH=/; SameSite=None; Secure' : '; PATH=/';
+    for (const [key, value] of Object.entries(deviceCookies)) {
+      if (Object.hasOwn(req.cookies, key)) continue;
+      req.cookies[key] = value;
+      res.append('Set-Cookie', `${key}=${encodeURIComponent(value)}${cookieSuffix}`);
     }
-
     next();
   });
 
   // Body Parser
-  app.use(express.json());
-  app.use(express.urlencoded({ extended: false }));
+  app.use(express.json({ limit: '16mb', reviver: (key, value) => (key === '__proto__' ? undefined : value) }));
+  app.use(express.urlencoded({ extended: false, limit: '5mb' }));
+  app.use(express.raw({ type: 'application/octet-stream', limit: '100mb' }));
 
   /**
    * Serving static files
@@ -155,16 +175,17 @@ async function constructServer(moduleDefs) {
   app.use('/docs', express.static(path.join(__dirname, 'docs')));
 
   // Cache
-  const publicCache = cache('2 minutes', (_, res) => res.statusCode === 200, {
+  const publicCache = cache('2 minutes', (_, res) => res.statusCode === 200 && !res.locals.skipPublicCache, {
     appendKey: (req) => req.headers.origin || '',
   });
   app.use((req, res, next) => {
     // 缓存键不包含请求体/认证头；只缓存公开 GET，避免混用登录返回和用户数据。
     const hasCredentials = req.headers.authorization
-      || Object.keys(req.query).some((key) => SENSITIVE_QUERY_KEYS.has(key.toLowerCase()))
-      || Object.keys(req.cookies).some((key) => key !== 'KUGOU_API_PLATFORM');
-    const isPrivateRoute = /^\/(login|captcha|register|user|personal|everyday|playhistory|playlist\/(add|del|tracks)|artist\/(follow|unfollow))(\/|$)/i.test(req.path);
-    if (req.method !== 'GET' || Object.keys(req.body || {}).length || hasCredentials || isPrivateRoute) return next();
+      || Object.keys(req.query).some((key) => SENSITIVE_QUERY_KEYS.has(key.toLowerCase()) || /^KUGOU_API_/i.test(key))
+      || Object.entries(req.cookies).some(([key, value]) => value !== deviceCookies[key]);
+    const isPrivateRoute = /^\/(login|captcha|register|user|personal|everyday|playhistory|verify|get\/verify|blacklist|listen\/together|team|mv\/collect|youth\/(playhistory|listen|dynamic|user|vip|day|month|union)|playlist\/(add|del|tracks|pic|share|sort|update)|import\/playlist|artist\/(follow|unfollow)|comment\/(?:[^/]+\/)*(send|del)|(?:song|video)\/barrage\/send)(\/|$)/i.test(req.path);
+    if (req.method !== 'GET' || (req.headers['content-length'] && req.headers['content-length'] !== '0')
+        || req.headers['transfer-encoding'] || hasCredentials || isPrivateRoute) return next();
     return publicCache(req, res, next);
   });
 
@@ -172,16 +193,17 @@ async function constructServer(moduleDefs) {
 
   for (const moduleDef of moduleDefinitions) {
     app.use(moduleDef.route, async (req, res) => {
-      [req.query, req.body].forEach((item) => {
-        if (typeof item.cookie === 'string') {
-          item.cookie = cookieToJson(decode(item.cookie));
-        }
-      });
-
       // 请求体映射到模块顶层，查询参数保留既有优先级，同时兼容直接读取 body 的调用。
-      const query = { cookie: req.cookies, ...req.body, ...req.query, body: req.body };
-
       try {
+        const body = Buffer.isBuffer(req.body) ? { data: req.body } : req.body;
+        const authorization = req.headers.authorization;
+        const cookie = mergeCookies(req.cookies, readCookieParam(body?.cookie), readCookieParam(req.query.cookie),
+          authorization && !/^Bearer\s/i.test(authorization) ? parseCookies(authorization) : undefined);
+        const query = Object.assign(Object.create(null), body, req.query, { cookie, body: req.body });
+        if (moduleDef.identifier === 'playlist_pic_upload' && !Buffer.isBuffer(query.data)) {
+          res.status(400).send({ status: 0, msg: '请通过请求体传入图片二进制数据' });
+          return;
+        }
         const moduleResponse = await moduleDef.module(query, (config) => {
           let ip = req.ip;
           if (ip.substring(0, 7) === '::ffff:') {
@@ -194,6 +216,7 @@ async function constructServer(moduleDefs) {
         if (process.env.DEBUG) console.debug('[OK]', getSafeRequestUrl(req.originalUrl));
 
         const cookies = moduleResponse.cookie;
+        if (cookies?.length || moduleResponse.headers?.['ssa-code']) res.locals.skipPublicCache = true;
         if (!query.noCookie) {
           if (Array.isArray(cookies) && cookies.length > 0) {
             if (req.protocol === 'https') {
@@ -217,7 +240,7 @@ async function constructServer(moduleDefs) {
 
         res.header(moduleResponse.headers).status(moduleResponse.status).send(moduleResponse.body);
       } catch (e) {
-        const moduleResponse = e;
+        const moduleResponse = e || {};
         console.error('[ERR]', getSafeRequestUrl(req.originalUrl), {
           status: moduleResponse.status,
           code: moduleResponse.body?.error_code ?? moduleResponse.body?.code,
@@ -234,7 +257,9 @@ async function constructServer(moduleDefs) {
           return;
         }
 
-        res.header(moduleResponse.headers).status(moduleResponse.status).send(moduleResponse.body);
+        const status = Number.isInteger(moduleResponse.status) && moduleResponse.status >= 400 && moduleResponse.status <= 599
+          ? moduleResponse.status : 502;
+        res.header(moduleResponse.headers).status(status).send(moduleResponse.body);
       }
     });
   }

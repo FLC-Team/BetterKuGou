@@ -25,7 +25,7 @@
 - 桌面透明度/悬停透明度/阴影透明度限制 0–100%，描边 0–200%，阴影深度 0–30px、方向 0–360°、半径 0–40px；字体最多 128 字符且拒绝控制符，颜色仅六位十六进制，空文字色继承主题。对齐限制 left/center/right，阴影来源 cover/custom；未知字段丢弃。bounds 仅保留有限的 x/y/width/height 并取整，位置限定 ±100000、宽 420–8192、高 180–4096，实际显示时由主进程夹紧至屏幕工作区。
 - `islandLyrics` 双端按相同规则补全：enabled=false、showLogo=true、mode=mainland（另可选 floating）、displayId=primary、position=null；浮动位置只保留有限 x/y，夹紧至 ±100000 DIP 并取整。所有布尔项严格校验，未知字段过滤；只有成功保存的启用状态控制窗口，启动恢复已保存状态。
 - 灵动岛 alwaysTwoLines/hideTranslation/songInfoOnly/boldText 默认 false，karaokeEnabled 默认 true；fontFamily 默认空字符串，最多 100 字符且不含控制符，fontSize 默认 22，有限数值夹紧 14–40 并取整。leftContent/rightContent 默认 logo/cover，分别限定 none/logo/cover；预设只从两侧内容推导，showLogo 独立控制标识显隐。
-- 灵动岛 autoHide=true、hideOnFullscreen=false、hideOnLyricView=true；外部全屏检测按主进程能力提示平台限制。opacity 默认 1、范围 0.2–1，backgroundOpacity 默认 1、范围 0–1，scale 默认 1、范围 0.5–2；数字只接受有限数值，colors 只接受六位十六进制，默认 text=#ffffff、inactive=#656565、background=#000000。
+- 灵动岛 doubleClickToOpen=true、autoHide=true、idleHideSeconds=20、hideOnFullscreen=false、hideOnLyricView=true。延时夹紧至 0–3600 秒并取整，0 表示未播放时立即隐藏；外部全屏检测按主进程能力提示平台限制。opacity 默认 1、范围 0.2–1，backgroundOpacity 默认 1、范围 0–1，scale 默认 1、范围 0.5–2；数字只接受有限数值，colors 只接受六位十六进制，默认 text=#ffffff、inactive=#656565、background=#000000。
 - `playback.showTranslation` 默认 true，非法类型回退默认；全屏、桌面和灵动岛沿用此总偏好。桌面与灵动岛的 `hideTranslation` 分别隐藏各自窗口的翻译与已有音译，不修改总偏好。
 - `playback.restartOnPreviousNearEnd` 默认 false，双端只接受布尔 true 开启，旧配置缺失及非法类型回退 false；沿原事务保存、导入导出和恢复。播放器统一上一首入口实时消费此偏好。
 - `playback.smoothTrackSwitch/preloadNextTrack/skipTrailingSilence` 是三个独立且默认开启的播放偏好；双端仅接受布尔值，旧配置缺失或非法类型回退 true，沿现有 Schema 1、串行保存和导入导出流程补全。分别控制短促音频过渡、只提前准备下一首以及完整缓存可分析时跳过已确认的结尾无声；预加载不写入离线缓存。

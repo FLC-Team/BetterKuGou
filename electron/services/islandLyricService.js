@@ -44,6 +44,32 @@ function createIslandLyricService({ BrowserWindow, screen, preload, page, logger
     state.window.webContents.send('island-lyric:pointer-update', { clientX, clientY, resetInteractive: true })
   }
 
+  /** 连续未播放期间沿用同一个起点，普通设置广播和播放器快照不会重开计时。 */
+  function shouldHideForIdle(state) {
+    if (!preferences.autoHide || (hasTrack && playing)) {
+      clearTimeout(state.idleTimer)
+      state.idleTimer = null
+      state.idleSince = null
+      state.idleDeadline = null
+      return false
+    }
+    const now = performance.now()
+    state.idleSince ??= now
+    const deadline = state.idleSince + (preferences.idleHideSeconds ?? 20) * 1000
+    const remaining = deadline - now
+    if (state.idleDeadline !== deadline || (remaining <= 0 && state.idleTimer !== null)) {
+      clearTimeout(state.idleTimer)
+      state.idleDeadline = deadline
+      state.idleTimer = remaining > 0 ? setTimeout(() => {
+        state.idleTimer = null
+        state.idleDeadline = null
+        if (state === current) updateVisibility()
+      }, Math.ceil(remaining)) : null
+      state.idleTimer?.unref?.()
+    }
+    return remaining <= 0
+  }
+
   /** 隐藏策略只改变辅助窗口可见性，暂停、全屏避让均不改播放或启用偏好。 */
   function updateVisibility(temporarilyHidden = false) {
     const state = current
@@ -52,8 +78,9 @@ function createIslandLyricService({ BrowserWindow, screen, preload, page, logger
     const displayBounds = display.bounds || display.workArea
     const hiddenByFullscreen = preferences.hideOnFullscreen && overlaps(displayBounds, externalFullscreen)
     const hiddenByLyrics = preferences.hideOnLyricView && overlaps(displayBounds, lyricViewDisplay)
+    const hiddenForIdle = shouldHideForIdle(state)
     const visible = !hiddenByFullscreen && !hiddenByLyrics &&
-      (state.previewing || !preferences.autoHide || (hasTrack && playing))
+      (!hiddenForIdle || Boolean(state.previewing || state.dragging || state.savingPosition))
     if (state.visible === visible && !(temporarilyHidden && visible)) return
     state.visible = visible
     if (visible) state.window.showInactive()
@@ -109,6 +136,10 @@ function createIslandLyricService({ BrowserWindow, screen, preload, page, logger
       event.sender === win.webContents && event.senderFrame === win.webContents.mainFrame)
   }
 
+  function canOpenMainWindow(event) {
+    return current?.visible && preferences.doubleClickToOpen !== false && isSender(event)
+  }
+
   /** 固定窗口内的透明区域穿透鼠标，胶囊内部恢复交互；重复位置不触发原生调用。 */
   function setInteractive(value) {
     if (!current || current.closing || current.interactive === value || current.window.isDestroyed()) return
@@ -117,7 +148,7 @@ function createIslandLyricService({ BrowserWindow, screen, preload, page, logger
   }
 
   function beginDrag() {
-    if (!current?.loaded || current.savingPosition || preferences.mode !== 'floating' || !screen.getCursorScreenPoint || current.window.isDestroyed()) return { success: false }
+    if (!current?.visible || current.savingPosition || preferences.mode !== 'floating' || !screen.getCursorScreenPoint || current.window.isDestroyed()) return { success: false }
     current.dragging = { point: screen.getCursorScreenPoint(), bounds: current.window.getBounds() }
     return { success: true }
   }
@@ -152,7 +183,10 @@ function createIslandLyricService({ BrowserWindow, screen, preload, page, logger
       logger.error('island-lyrics', '保存灵动岛位置失败', error)
       if (current === state && !state.window.isDestroyed()) { state.window.setBounds(bounds()); syncPointer(state) }
       return { success: false, error: '位置保存失败，请重试。' }
-    } finally { state.savingPosition = false }
+    } finally {
+      state.savingPosition = false
+      if (current === state) updateVisibility()
+    }
   }
 
   function close() {
@@ -197,6 +231,7 @@ function createIslandLyricService({ BrowserWindow, screen, preload, page, logger
     state.release = () => {
       clearInterval(state.pointerTimer)
       clearTimeout(state.previewTimer)
+      clearTimeout(state.idleTimer)
       for (const event of displayEvents) screen.removeListener(event, fit)
     }
     for (const event of displayEvents) screen.on(event, fit)
@@ -248,7 +283,7 @@ function createIslandLyricService({ BrowserWindow, screen, preload, page, logger
     return state.ready
   }
 
-  return { show, close, send, isSender, setInteractive, configure, preview, beginDrag, drag, endDrag, setExternalFullscreen, setLyricView }
+  return { show, close, send, isSender, canOpenMainWindow, setInteractive, configure, preview, beginDrag, drag, endDrag, setExternalFullscreen, setLyricView }
 }
 
 module.exports = { createIslandLyricService }

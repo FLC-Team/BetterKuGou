@@ -36,7 +36,7 @@
 
 - `LyricSettings.vue`：独立“歌词内容”面板中的歌词库开关、自动保存/更新及匹配门槛，和翻译、罗马音、简繁、分词、脏词显示选项；使用 playback v-model 与既有设置保存流程。
 - `DesktopLyricSettings.vue`：设置页桌面歌词的播放动画、自动显隐、字体配色、阴影及窗口锁定分组；通过 desktopLyrics v-model 编辑同一父级草稿，保留窗口位置和未知兼容字段。
-- `IslandLyricSettings.vue`：设置页灵动岛的模式/屏幕/浮动位置、内容、字体颜色、透明度缩放、隐藏规则及左右内容；通过 islandLyrics v-model 编辑父级草稿，窗口预览前等待 beforeAction 保存。
+- `IslandLyricSettings.vue`：设置页灵动岛的模式/屏幕/浮动位置、双击打开主窗口、内容、字体颜色、透明度缩放、隐藏规则及左右内容；通过 islandLyrics v-model 编辑父级草稿，窗口预览前等待 beforeAction 保存。开启自动隐藏时可编辑未播放隐藏秒数。
 - `TaskbarLyricSettings.vue`：Windows 任务栏歌词的嵌入/轮询/显示器、布局对齐、内容、字体动效及边距尺寸；通过 taskbarLyrics v-model 编辑同一父级草稿，启用/预览/恢复前排空保存。复用 AnimatedSelect，能力不足禁用系统操作，保存失败保留草稿及重试，实际回退原因可见；先订阅状态/屏幕再读快照，拒绝迟到覆盖，卸载解绑。
 - `LyricLibrary.vue`：按歌名/歌手搜索已保存曲目，预览与选用歌词版本、保存本地编辑副本；原版本保留，保存失败保留草稿。
 

@@ -16,6 +16,8 @@ function exitIfOwnerIsGone() {
 if (managed) {
   exitIfOwnerIsGone();
   setInterval(exitIfOwnerIsGone, 250).unref();
+} else {
+  require('./util/runtime').applyCliOverrides();
 }
 
 // 仅在本进程完成绑定后通知父进程，避免旧监听者的 HTTP 响应冒充新服务。

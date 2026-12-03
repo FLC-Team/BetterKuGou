@@ -6,6 +6,7 @@ const vm = require('node:vm')
 
 const html = fs.readFileSync(path.join(__dirname, '../electron/desktopLyric.html'), 'utf8')
 const source = html.match(/<script>([\s\S]*?)<\/script>/)[1]
+const lineMotion = fs.readFileSync(path.join(__dirname, '../electron/lyricLineMotion.js'), 'utf8')
 
 /** Run the real window script with measured DOM nodes and controlled IPC/animation frames. */
 function rendererFixture({ reducedMotion = false, actions = {} } = {}) {
@@ -33,16 +34,29 @@ function rendererFixture({ reducedMotion = false, actions = {} } = {}) {
     get textContent() { return this.children.length ? this.children.map(child => child.textContent).join('') : this._text }
     set textContent(value) { this._text = String(value); this.children = [] }
     get scrollWidth() { return this.measuredWidth ?? Array.from(this.textContent).length * 20 }
-    getBoundingClientRect() { return this.id === 'nextViewport' ? { top: 80, height: 24 } : { top: 40, height: 36 } }
+    get firstElementChild() { return this.children[0] }
+    getBoundingClientRect() {
+      const top = this.id === 'nextViewport' ? 80 : 40
+      const height = this.id === 'nextViewport' ? 24 : this.id === 'lyricStage' ? 64 : 36
+      return { left: 20, top, height, width: this.clientWidth, bottom: top + height }
+    }
     appendChild(child) {
       this._text = ''
       if (child.name === 'fragment') this.children.push(...child.children)
-      else this.children.push(child)
+      else { child.parentElement = this; this.children.push(child) }
       return child
     }
     replaceChildren(...children) { this.children = []; this._text = ''; children.forEach(child => this.appendChild(child)) }
+    cloneNode(deep) {
+      const copy = Object.assign(new Element(this.name), { className: this.className, _text: this._text })
+      Object.assign(copy.style, this.style)
+      if (deep) this.children.forEach(child => copy.appendChild(child.cloneNode(true)))
+      return copy
+    }
+    remove() { this.parentElement.children = this.parentElement.children.filter(child => child !== this) }
     setAttribute(name, value) { this.attributes.set(name, String(value)) }
     getAttribute(name) { return this.attributes.get(name) ?? null }
+    removeAttribute(name) { this.attributes.delete(name) }
     addEventListener(name, callback) { this.listeners.set(name, callback) }
     removeEventListener(name, callback) { if (this.listeners.get(name) === callback) this.listeners.delete(name) }
     dispatch(name, event = {}) { return this.listeners.get(name)?.({ preventDefault() {}, ...event }) }
@@ -60,6 +74,8 @@ function rendererFixture({ reducedMotion = false, actions = {} } = {}) {
     element.className = match[0].match(/class="([^"]*)"/)?.[1] || ''
     nodes.set(element.id, element)
   }
+  nodes.get('currentViewport').appendChild(nodes.get('currentLyric'))
+  nodes.get('nextViewport').appendChild(nodes.get('nextLyric'))
   const document = {
     body: new Element('body'), documentElement: new Element('html'), head: new Element('head'), listeners: new Map(),
     getElementById: id => nodes.get(id) || null,
@@ -96,6 +112,7 @@ function rendererFixture({ reducedMotion = false, actions = {} } = {}) {
     setTimeout(callback) { const id = ++nextId; timers.set(id, callback); return id }, clearTimeout(id) { timers.delete(id) },
     ResizeObserver: class { constructor(callback) { resizeCallback = callback } observe() {} disconnect() { resizeDisconnected = true } }
   })
+  vm.runInContext(lineMotion, context, { filename: 'lyricLineMotion.js' })
   vm.runInContext(source, context, { filename: 'desktopLyric.html' })
   document.listeners.get('DOMContentLoaded')()
   return {
@@ -485,7 +502,7 @@ test('state broadcasts and replay cannot advance stale cached audio positions', 
   view.dispose()
 })
 
-test('next preview keeps its beginning and rises into the current row only during consecutive playback', () => {
+test('natural desktop playback eases the current, preview and retiring lines together', () => {
   const view = rendererFixture()
   song(view)
   view.node('currentLyric').measuredWidth = 1000
@@ -502,12 +519,27 @@ test('next preview keeps its beginning and rises into the current row only durin
   assert.equal(view.node('currentLyric').textContent, '下一句')
   const promotion = view.animations.find(animation => animation.element.id === 'currentViewport')
   assert.ok(promotion)
-  assert.equal(promotion.keyframes[0].translate, '0 34px')
+  const [startX, startY] = promotion.keyframes[0].translate.split(' ').map(parseFloat)
+  assert.ok(Math.abs(startX - (-200 / 3)) < .01, 'the long lyric starts at the preview text’s left edge')
+  assert.equal(startY, 34)
   assert.equal(promotion.keyframes[1].translate, '0 0')
+  const arrival = view.animations.find(animation => animation.element.id === 'nextViewport')
+  assert.equal(arrival.keyframes[0].translate, '0 26px')
+  assert.equal(arrival.keyframes[1].translate, '0 0')
+  const [oldRow] = view.node('lyricStage').children
+  assert.equal(oldRow.textContent, '甲乙丙')
+  assert.equal(oldRow.getAttribute('aria-hidden'), 'true')
+  assert.equal(oldRow.firstElementChild.style.transform, 'translateX(-600px)')
+  const departure = view.animations.find(animation => animation.element === oldRow)
+  assert.equal(departure.keyframes[1].translate, '0 -38px')
+  assert.equal(departure.keyframes[1].opacity, 0)
   const count = view.animations.length
   view.emit('onTimeUpdate', 6000, { advancing: true, discontinuity: true })
   view.flush()
   assert.equal(promotion.cancelled, true)
+  assert.equal(view.node('lyricStage').children.length, 0)
+  departure.onfinish()
+  assert.equal(view.node('lyricStage').classList.contains('lyric-motion'), false)
   assert.equal(view.animations.length, count, 'a seek must not pretend the skipped preview became the current line')
   view.dispose()
 })

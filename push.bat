@@ -1,5 +1,5 @@
 git add .
-git commit -m "release: v1.0.3"
+git commit -m "release: v1.0.4"
 git push origin HEAD
-git tag v1.0.3
-git push origin v1.0.3
+git tag v1.0.4
+git push origin v1.0.4

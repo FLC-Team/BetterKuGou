@@ -4,8 +4,9 @@
 
 ## 更新日期：2026-12-03
 
-全屏与桌面歌词默认逐字左右填亮。全屏复用真实音频逐帧采样，可在“歌词窗口”的“全屏歌词”面板调整高亮、模糊强度、控件、排版和背景来源及动效。前奏和间奏条以三段短线与倒计时显示进度，跟随歌词文字对齐，独立于歌词栏位置。流沙通过 ArtworkCover 加载当前歌曲封面并在播放时流动。悬停渐变去除该行模糊，双击或使用键盘跳转句首。桌面用有上限的权威时间插值，下一句保持句首并自然上移。当前时序、缓存和生命周期说明见 src/components/player/player.md 与 electron/electron.md。
+全屏与桌面歌词默认逐字左右填亮。全屏复用真实音频逐帧采样，可在“歌词窗口”的“全屏歌词”面板调整高亮、模糊强度、控件、排版和背景来源及动效。前奏和间奏条以三段短线与倒计时显示进度，跟随歌词文字对齐，独立于歌词栏位置。流沙通过 ArtworkCover 加载当前歌曲封面并在播放时流动。悬停渐变去除该行模糊，双击或使用键盘跳转句首。桌面与灵动岛以播放器时间驱动逐字高亮，共用 lyricLineMotion.js 完成自然换句。预览保持句首并缓动接唱，新预览从下边缘进入，旧行向上退出。当前时序、缓存和生命周期说明见 src/components/player/player.md 与 electron/electron.md。
 桌面歌词设置由 DesktopLyricSettings 编辑原有草稿，双端 normalizeDesktopLyrics 校验后持久化；独立窗口消费显示/动效/字体配色/阴影，主进程策略处理暂停与同屏全屏隐藏、悬停透明、置顶和解锁热点。Windows 外部全屏观察器按需运行，隐藏窗口停止绘制，节能模式降低刷新频率。详见 electron/services/services.md 与 src/stores/stores.md。
+灵动岛设置沿用设置草稿，默认可双击贴顶或浮动歌词区域恢复主窗口。关闭双击后贴顶窗口恢复鼠标避让与穿透。主进程按连续未播放时间控制自动隐藏，默认 20 秒，恢复播放时取消计时。详见 electron/electron.md。
 Windows 任务栏歌词等待 `windowsTaskbar.ps1` 提供首个任务栏快照；`taskbarLyricService.js` 在所选任务栏收起时隐藏歌词并保留已有嵌入，展开后按设置与播放状态恢复。详见 electron/services/services.md。
 
 Windows 后台播放时，桌面歌词和灵动岛只在锁定状态或窗口模式实际切换时调整可聚焦性。保存播放进度沿用当前窗口状态。
@@ -68,7 +69,7 @@ Windows 后台播放时，桌面歌词和灵动岛只在锁定状态或窗口模
 
 - 运行依赖：Vue 3、Axios。
 - 开发/打包：Vite、`vite-plugin-electron`、Electron、electron-builder。
-- 本地 API 依赖独立维护在 `KuGouMusicApi/package.json`，根项目 `postinstall` 自动安装其生产依赖。
+- 内置 KuGouMusicApi 1.6.3 固定到上游提交 `43136d7`。设备 Cookie、路由和兼容约定见 `KuGouMusicApi/KuGouMusicApi.md`。根项目 `postinstall` 安装后端的 npm 生产依赖。
 - electron-builder 将 `KuGouMusicApi/` 复制到 `resources/backend/`，不依赖系统 Node.js。
 
 ## 维护约束

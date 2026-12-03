@@ -346,6 +346,7 @@ function normalizeIslandLyrics(value) {
   return {
     enabled: bool('enabled', false),
     showLogo: bool('showLogo', true),
+    doubleClickToOpen: bool('doubleClickToOpen', true),
     mode: ['mainland', 'floating'].includes(island.mode) ? island.mode : 'mainland',
     displayId: plainText(island.displayId) && island.displayId.trim() ? island.displayId.trim() : 'primary',
     position,
@@ -357,6 +358,7 @@ function normalizeIslandLyrics(value) {
     fontSize: Math.round(number('fontSize', 22, 14, 40)),
     karaokeEnabled: bool('karaokeEnabled', true),
     autoHide: bool('autoHide', true),
+    idleHideSeconds: Math.round(number('idleHideSeconds', 20, 0, 3600)),
     hideOnFullscreen: bool('hideOnFullscreen', false),
     hideOnLyricView: bool('hideOnLyricView', true),
     opacity: number('opacity', 1, .2, 1),

@@ -6,8 +6,8 @@ const path = require('node:path')
 const { constructServer, startService } = require('../KuGouMusicApi/server')
 const apiCache = require('../KuGouMusicApi/util/apicache')
 
-async function createServer(t, handler, route = '/test') {
-  const app = await constructServer([{ route, module: handler }])
+async function createServer(t, handler, route = '/test', identifier) {
+  const app = await constructServer([{ identifier, route, module: handler }])
   const server = http.createServer(app)
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
   t.after(async () => {
@@ -62,6 +62,62 @@ test('public GET requests retain the existing short-lived cache', async t => {
   }))
   assert.equal((await (await fetch(url)).json()).count, 1)
   assert.equal((await (await fetch(url)).json()).count, 1)
+  assert.equal(calls, 1)
+})
+
+test('device cookies coexist with credentials, and only default devices share the anonymous cache', async t => {
+  let calls = 0
+  const url = await createServer(t, async ({ cookie }) => ({ status: 200, body: { count: ++calls, cookie } }))
+  const first = await fetch(url)
+  const defaults = (await first.json()).cookie
+  assert.match(defaults.KUGOU_API_MID, /^\d+$/)
+  assert.match(defaults.KUGOU_API_WEBGL, /^\d+$/)
+  const deviceHeader = first.headers.getSetCookie().map(header => header.split(';')[0]).join('; ')
+  assert.equal((await (await fetch(url, { headers: { Cookie: deviceHeader } })).json()).count, 1)
+
+  const explicit = await fetch(url + '?cookie=token%3Dexplicit%253Bvalue%3Buserid%3D123', {
+    headers: { Cookie: 'dfid=device-placeholder;KUGOU_API_MID=custom-device', Authorization: 'auth=header-placeholder' }
+  })
+  assert.deepEqual((await explicit.json()).cookie, {
+    ...defaults, KUGOU_API_MID: 'custom-device', dfid: 'device-placeholder', token: 'explicit;value', userid: '123', auth: 'header-placeholder'
+  })
+  assert.equal((await (await fetch(url)).json()).count, 1)
+  assert.equal(calls, 2)
+})
+
+test('responses that set module cookies are not reused for a different local request', async t => {
+  let calls = 0
+  const url = await createServer(t, async () => ({ status: 200, body: { count: ++calls }, cookie: [`token=placeholder-${calls}`] }))
+  assert.equal((await (await fetch(url)).json()).count, 1)
+  assert.equal((await (await fetch(url)).json()).count, 2)
+})
+
+test('explicit credentials cannot inherit identity fields from an earlier account', async t => {
+  const url = await createServer(t, async ({ cookie }) => ({ status: 200, body: cookie }))
+  const response = await fetch(url + '?cookie=token%3Dnew-placeholder', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: 'token=old-placeholder; userid=100; dfid=device-placeholder' },
+    body: JSON.stringify({ cookie: { token: 'body-placeholder', userid: '200' } })
+  })
+  const cookie = await response.json()
+  assert.equal(cookie.token, 'new-placeholder')
+  assert.equal(cookie.userid, undefined)
+  assert.equal(cookie.dfid, 'device-placeholder')
+})
+
+test('cover uploads forward the binary request body and reject server-side filenames', async t => {
+  const image = Buffer.from([0xff, 0xd8, 0xff, 0xe0])
+  let calls = 0
+  const url = await createServer(t, async params => {
+    calls++
+    assert.deepEqual(params.data, image)
+    assert.equal(params.body, params.data)
+    return { status: 200, body: { status: 1 } }
+  }, '/playlist/pic/upload', 'playlist_pic_upload')
+  const pathOnly = await fetch(url + '?file=local-cover.jpg')
+  assert.equal(pathOnly.status, 400)
+  const uploaded = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/octet-stream' }, body: image })
+  assert.equal(uploaded.status, 200)
   assert.equal(calls, 1)
 })
 
