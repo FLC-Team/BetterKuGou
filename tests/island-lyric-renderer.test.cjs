@@ -60,6 +60,11 @@ function rendererFixture({ reducedMotion = false, actions = {}, lyricBounds = {}
     }
     setAttribute(name, value) { this.attributes.set(name, String(value)) }
     getAttribute(name) { return this.attributes.get(name) ?? null }
+    toggleAttribute(name, force) {
+      if (force) this.setAttribute(name, '')
+      else this.removeAttribute(name)
+      return force
+    }
     removeAttribute(name) {
       this.attributes.delete(name)
       if (name === 'src') this.src = ''
@@ -113,7 +118,15 @@ function rendererFixture({ reducedMotion = false, actions = {}, lyricBounds = {}
   const document = {
     body: new Element('body'), listeners: new Map(),
     getElementById: id => nodes.get(id),
-    createElement(name) { const element = new Element(name); if (name === 'img') images.push(element); return element },
+    createElement(name) {
+      const element = new Element(name)
+      if (name === 'img') images.push(element)
+      if (name === 'canvas') element.getContext = () => {
+        let image
+        return { drawImage(value) { image = value }, getImageData: () => ({ data: image.samplePixels }) }
+      }
+      return element
+    },
     createDocumentFragment: () => new Element('fragment'),
     addEventListener(name, callback) { this.listeners.set(name, callback) }
   }
@@ -342,6 +355,37 @@ test('romanization and translation share the secondary row and obey the island a
   view.dispose()
 })
 
+test('forced double-line layout reserves window height but only uses a second track for visible text', () => {
+  for (const mode of ['mainland', 'floating']) {
+    const view = rendererFixture({ reducedMotion: true })
+    const island = view.node('island')
+    view.emit('onSettingsUpdate', { mode, alwaysTwoLines: true })
+    assert.equal(island.classList.contains('two-lines'), true)
+    assert.equal(island.classList.contains('has-secondary'), false)
+    const height = island.style['--compact-height']
+    const expandedHeight = island.style['--expanded-height']
+    song(view)
+    view.emit('onLyricUpdate', [{ time: 0, text: '第一句' }, { time: 1000, text: '最后一句', translation: '译文' }])
+    assert.equal(island.classList.contains('has-secondary'), true)
+    if (mode === 'floating') {
+      view.node('notchToggle').click()
+      assert.equal(island.classList.contains('expanded'), true)
+    }
+    view.emit('onTimeUpdate', 1000)
+    view.flush()
+    assert.equal(view.node('nextLyric').textContent, '译文')
+    view.emit('onSettingsUpdate', { hideTranslation: true })
+    assert.equal(view.node('currentLyric').textContent, '最后一句')
+    assert.equal(view.node('nextLyric').textContent, '')
+    assert.equal(island.classList.contains('has-secondary'), false)
+    assert.equal(island.style['--compact-height'], height)
+    assert.equal(island.style['--expanded-height'], expandedHeight)
+    view.emit('onSettingsUpdate', { hideTranslation: false })
+    assert.equal(island.classList.contains('has-secondary'), true)
+    view.dispose()
+  }
+})
+
 test('long lines follow paused position and remeasure when the island expands', () => {
   const view = rendererFixture({ reducedMotion: true })
   song(view)
@@ -429,6 +473,18 @@ test('the zoomed island slides three lyric rows through the canvas and cancels t
   assert.ok(interrupted.every(animation => animation.cancelled))
   assert.equal(view.animations.length, firstExchangeCount + interrupted.length)
   assert.equal(stage.classList.contains('lyric-motion'), false)
+
+  view.emit('onTimeUpdate', 8800, { advancing: true, discontinuity: true })
+  view.flush()
+  assert.equal(next.textContent, '最末句')
+  const finalExchangeStart = view.animations.length
+  view.flush(220)
+  const finalExchange = view.animations.slice(finalExchangeStart)
+  assert.equal(current.textContent, '最末句')
+  assert.equal(next.textContent, '')
+  assert.equal(view.node('island').classList.contains('has-secondary'), false)
+  assert.equal(finalExchange.length, 2, 'the final preview is promoted without animating an empty row')
+  assert.equal(finalExchange.find(animation => animation.element.id === 'currentViewport').keyframes[0].scale, 13 / 22)
   view.dispose()
 })
 
@@ -468,6 +524,86 @@ test('late artwork loads cannot reappear after switching, clearing or unloading'
   view.dispose()
   view.images[5].onload()
   assert.equal(view.node('rightCover').children.length, 0)
+})
+
+test('optional track progress overlays the completed cover color and clears it only on a committed manual change', () => {
+  const view = rendererFixture({ reducedMotion: true })
+  const first = { trackId: 'first', cover: 'https://example.test/first.jpg' }
+  const second = { trackId: 'second', cover: 'https://example.test/second.jpg' }
+  const overlay = view.node('trackProgress')
+  const base = view.node('trackProgressBase')
+  const current = view.node('trackProgressCurrent')
+  const head = view.node('trackProgressHead')
+  const applySample = (image, rgb) => { image.samplePixels = [...rgb, 255]; image.onload(); view.flush() }
+
+  view.emit('onSongUpdate', first, null)
+  assert.equal(overlay.getAttribute('hidden'), '')
+  assert.equal(view.images.length, 2)
+  view.emit('onSettingsUpdate', { showTrackProgress: true, songInfoOnly: true })
+  assert.equal(overlay.getAttribute('hidden'), null)
+  assert.equal(current.getAttribute('d'), 'M0 1.25H380')
+  applySample(view.images[2], [200, 70, 60])
+  assert.equal(overlay.style['--track-progress-color'], 'rgb(200, 70, 60)')
+
+  view.emit('onSongUpdate', second, first)
+  assert.equal(base.getAttribute('stroke'), 'rgb(200, 70, 60)')
+  assert.equal(current.getAttribute('stroke-dasharray'), '0 1')
+  applySample(view.images.at(-1), [55, 140, 210])
+  view.emit('onPlaybackUpdate', { playing: true, available: true })
+  view.emit('onTimeUpdate', 200, { duration: 1000, advancing: true })
+  view.flush(50)
+  assert.equal(current.getAttribute('stroke-dasharray'), '0.25 1')
+  view.flush(50)
+  assert.equal(current.getAttribute('stroke-dasharray'), '0.3 1')
+  assert.equal(overlay.style['--track-progress-color'], 'rgb(55, 140, 210)')
+  view.emit('onPlaybackUpdate', { playing: false, time: 300 })
+  view.flush(300)
+  assert.equal(current.getAttribute('stroke-dasharray'), '0.3 1')
+
+  view.emit('onSongUpdate', second, second)
+  view.emit('onTimeUpdate', 500, { duration: 1000, discontinuity: true })
+  view.flush()
+  assert.equal(base.getAttribute('stroke'), 'rgb(55, 140, 210)')
+  const [headLength] = head.getAttribute('stroke-dasharray').split(' ').map(Number)
+  assert.ok(headLength > 0)
+  assert.ok(Math.abs(Number(head.getAttribute('stroke-dashoffset')) - headLength + .5) < 1e-10)
+
+  view.emit('onSettingsUpdate', { mode: 'floating', scale: 2 })
+  assert.match(current.getAttribute('d'), /^M140 1\.25H255A23\.75 23\.75 0 0 1 278\.75 25/)
+  assert.equal(base.getAttribute('d'), current.getAttribute('d'))
+  view.node('notchToggle').dispatch('click')
+  view.resize()
+  view.flush()
+  assert.equal(overlay.getAttribute('viewBox'), '0 0 280 132')
+  assert.equal(current.getAttribute('stroke-dasharray'), '0.5 1')
+
+  view.emit('onSongUpdate', { trackId: 'third' }, null)
+  assert.equal(base.getAttribute('stroke'), 'none')
+  assert.equal(head.getAttribute('stroke-dasharray'), '0 1')
+  view.emit('onSettingsUpdate', { showTrackProgress: false })
+  assert.equal(overlay.getAttribute('hidden'), '')
+  view.dispose()
+})
+
+test('track color samples stay with their cover through automatic advance and stale manual results are ignored', () => {
+  const view = rendererFixture()
+  const first = { trackId: 'first', cover: 'https://example.test/first.jpg' }
+  const second = { trackId: 'second', cover: 'https://example.test/second.jpg' }
+  const base = view.node('trackProgressBase')
+  view.emit('onSettingsUpdate', { showTrackProgress: true })
+  view.emit('onSongUpdate', first, null)
+  const firstSample = view.images.at(-1)
+  view.emit('onSongUpdate', second, first)
+  const secondLoad = view.images.at(-1).onload
+  firstSample.samplePixels = [200, 70, 60, 255]
+  firstSample.onload()
+  view.flush()
+  assert.equal(base.getAttribute('stroke'), 'rgb(200, 70, 60)')
+  view.emit('onSongUpdate', null, null)
+  secondLoad()
+  view.flush()
+  assert.equal(view.node('trackProgress').getAttribute('hidden'), '')
+  view.dispose()
 })
 
 test('floating controls open only on click, context menu or keyboard activation, never on hover or focus', () => {

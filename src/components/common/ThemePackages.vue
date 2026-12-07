@@ -3,9 +3,31 @@
     <div class="theme-share">
       <BackgroundImageSetting
         :model-value="modelValue.backgroundImage"
+        :sample-for-palette="modelValue.backgroundPaletteEnabled"
         description="从本机选择一张图片，作为整个主界面的背景。"
         @update:model-value="updateCustom({ backgroundImage: $event })"
+        @reselected="reloadMainBackground"
       />
+      <label class="background-palette-option" for="background-palette-enabled">
+        <input id="background-palette-enabled" type="checkbox" :checked="modelValue.backgroundPaletteEnabled" :disabled="!modelValue.backgroundImage"
+          aria-describedby="background-palette-description" @change="updateCustom({ backgroundPaletteEnabled: $event.target.checked })">
+        <span>选图时生成新主题</span>
+      </label>
+      <p id="background-palette-description" class="theme-description">按图片亮度选择深浅并混入 30% 主色。生成后可在界面精调中修改主题。</p>
+      <fieldset class="background-effects" :disabled="!modelValue.backgroundImage">
+        <legend class="theme-label">背景效果</legend>
+        <p id="background-effects-description" class="theme-description">底板半透明时可以看到它背后的背景模糊。</p>
+        <div v-for="option in backgroundEffectOptions" :key="option.key" class="background-effect">
+          <label :for="option.id">{{ option.label }}</label>
+          <AnimatedSlider :id="option.id" :max="option.max" :model-value="backgroundEffects[option.key] ?? option.initial"
+            :aria-valuetext="backgroundEffectValue(option)" :aria-describedby="option.key === 'componentBlur' ? 'background-effects-description' : undefined"
+            @update:model-value="setBackgroundEffect(option.key, $event)" />
+          <output :for="option.id" aria-hidden="true">{{ backgroundEffectValue(option) }}</output>
+        </div>
+        <button type="button" class="btn btn-secondary" :disabled="!hasBackgroundEffects" @click="resetBackgroundEffects">
+          恢复默认效果
+        </button>
+      </fieldset>
     </div>
 
     <div class="theme-heading">
@@ -13,7 +35,7 @@
         <div class="theme-label">主题包</div>
         <p class="theme-description">选择喜欢的主题，或导入他人分享的主题包。切换后立即生效。</p>
       </div>
-      <span class="theme-current">当前：{{ currentThemeName }}</span>
+      <span class="theme-current">当前主题 · {{ currentThemeName }}</span>
     </div>
 
     <TransitionGroup name="ui-list" tag="div" class="theme-grid ui-list-container" aria-label="可用主题包" @before-leave="freezeGridLeave" @before-enter="clearGridLeave" @leave-cancelled="clearGridLeave">
@@ -39,7 +61,7 @@
           </span>
           <span class="theme-card-heading">
             <span class="theme-name">{{ theme.name }}</span>
-            <span class="theme-badge">{{ selectedTheme === theme.id ? '使用中' : isBuiltin(theme.id) ? '内置' : '已导入' }}</span>
+            <span class="theme-badge">{{ selectedTheme === theme.id ? '使用中' : isBuiltin(theme.id) ? '内置' : Number.isFinite(theme.wallpaperOpacity) ? '背景主题' : '已导入' }}</span>
           </span>
           <span class="theme-card-description">{{ theme.description || `${theme.base === 'light' ? '浅色' : '深色'}主题` }}</span>
           <span v-if="theme.author" class="theme-author">{{ theme.author }} · v{{ theme.version }}</span>
@@ -114,7 +136,8 @@
 </template>
 
 <script setup>
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, inject, onBeforeUnmount, ref, watch } from 'vue'
+import AnimatedSlider from './AnimatedSlider.vue'
 import BackgroundImageSetting from './BackgroundImageSetting.vue'
 import { freezeGridLeave, clearGridLeave } from './motionLayout.js'
 import {
@@ -133,6 +156,7 @@ const props = defineProps({
   modelValue: { type: Object, required: true }
 })
 const emit = defineEmits(['update:modelValue'])
+const reloadMainBackground = inject('reloadMainBackground', () => {})
 
 const fileInput = ref(null)
 const isImporting = ref(false)
@@ -145,6 +169,14 @@ const exportAuthor = ref('')
 const builtinIds = new Set(BUILTIN_THEMES.map(theme => theme.id))
 const pendingDownloads = new Map()
 let disposed = false
+
+const backgroundEffectOptions = [
+  { key: 'imageOpacity', id: 'main-background-image-opacity', label: '图片不透明度', max: 100, initial: 42, unit: '%' },
+  { key: 'componentOpacity', id: 'main-background-component-opacity', label: '组件底板不透明度', max: 100, initial: 100, unit: '%' },
+  { key: 'componentBlur', id: 'main-background-component-blur', label: '组件背景模糊', max: 40, initial: 0, unit: ' px' }
+]
+const backgroundEffects = computed(() => props.modelValue.backgroundEffects || {})
+const hasBackgroundEffects = computed(() => backgroundEffectOptions.some(({ key }) => backgroundEffects.value[key] != null))
 
 const selectedTheme = computed(() => props.modelValue.theme === 'auto' ? 'system' : props.modelValue.theme || 'dark')
 const installedThemes = computed(() => listThemePackages(props.modelValue).filter(theme => !isBuiltin(theme.id)))
@@ -172,6 +204,19 @@ function updateCustom(patch) {
   emit('update:modelValue', { ...props.modelValue, ...patch })
 }
 
+function backgroundEffectValue(option) {
+  const value = backgroundEffects.value[option.key]
+  return value == null ? '默认' : `${value}${option.unit}`
+}
+
+function setBackgroundEffect(key, value) {
+  updateCustom({ backgroundEffects: { ...backgroundEffects.value, [key]: value } })
+}
+
+function resetBackgroundEffects() {
+  updateCustom({ backgroundEffects: { imageOpacity: null, componentOpacity: null, componentBlur: null } })
+}
+
 function showMessage(text, type = 'success') {
   message.value = text
   messageType.value = type
@@ -179,8 +224,15 @@ function showMessage(text, type = 'success') {
 }
 
 function selectTheme(id) {
-  updateCustom({ theme: id })
+  updateThemeChoice({ theme: id })
   showMessage(`已切换到「${id === 'system' ? '跟随系统' : id === 'custom' ? '自定义配色' : availableThemes.value.find(theme => theme.id === id)?.name || id}」。`)
+}
+
+/** An explicit theme choice wins if automatic generation for this image is still pending. */
+function updateThemeChoice(patch) {
+  const { backgroundImage, backgroundPaletteEnabled } = props.modelValue
+  const backgroundThemeSource = backgroundPaletteEnabled && backgroundImage ? { backgroundThemeSource: backgroundImage } : {}
+  updateCustom({ ...backgroundThemeSource, ...patch })
 }
 
 /** 只给缩略预览映射所需颜色，避免主题包的其他令牌影响设置面板。 */
@@ -191,7 +243,7 @@ function previewStyle(theme) {
   return {
     '--preview-background': resolveColor('--color-background'),
     '--preview-surface': resolveColor('--color-background-light'),
-    '--preview-primary': resolveColor('--color-primary'),
+    '--preview-primary': resolveColor('--color-primary-fill'),
     '--preview-text': resolveColor('--color-text')
   }
 }
@@ -202,8 +254,8 @@ function removeTheme(id) {
   if (!theme) return
   const wasSelected = selectedTheme.value === id
   const patch = { themePackages: installedThemes.value.filter(item => item.id !== id) }
-  if (wasSelected) patch.theme = theme.base
-  updateCustom(patch)
+  if (wasSelected) updateThemeChoice({ ...patch, theme: theme.base })
+  else updateCustom(patch)
   showMessage(`已移除「${theme.name}」${wasSelected ? '，已切换到内置主题' : ''}。`)
 }
 
@@ -226,7 +278,7 @@ async function importTheme(event) {
     }
     const themePackages = installedThemes.value.filter(item => item.id !== theme.id)
     themePackages.push(theme)
-    updateCustom({ themePackages, theme: theme.id })
+    updateThemeChoice({ themePackages, theme: theme.id })
     showMessage(`已${existing ? '更新' : '导入'}并切换到「${theme.name}」。`)
   } catch (error) {
     if (!disposed) showMessage(error instanceof Error ? error.message : '导入主题包失败，请检查文件内容。', 'error')
@@ -483,6 +535,41 @@ onBeforeUnmount(() => {
   border: 1px solid var(--color-border);
   border-radius: var(--radius-lg);
 }
+
+.background-palette-option {
+  display: flex;
+  align-items: center;
+  gap: var(--spacing-sm);
+  width: fit-content;
+  min-height: 32px;
+  margin-top: var(--spacing-sm);
+  color: var(--color-text);
+  font-size: var(--font-size-sm);
+  cursor: pointer;
+}
+
+.background-palette-option input { accent-color: var(--color-primary); }
+.background-palette-option input:focus-visible { outline: 2px solid var(--color-primary); outline-offset: 3px; }
+.background-palette-option:has(input:disabled) { color: var(--color-text-secondary); cursor: default; }
+
+.background-effects {
+  display: grid;
+  gap: var(--spacing-xs);
+  min-width: 0;
+  margin: var(--spacing-md) 0 0;
+  padding: var(--spacing-xs) 0 0;
+  border: 0;
+}
+.background-effect {
+  display: grid;
+  grid-template-columns: minmax(100px, 1fr) minmax(48px, 2fr) 5ch;
+  align-items: center;
+  gap: var(--spacing-sm);
+  color: var(--color-text);
+  font-size: var(--font-size-xs);
+}
+.background-effect output { justify-self: end; color: var(--color-text-secondary); font-variant-numeric: tabular-nums; }
+.background-effects .btn { justify-self: start; margin-top: var(--spacing-xs); }
 
 .theme-metadata {
   display: grid;

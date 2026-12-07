@@ -217,13 +217,13 @@ export default {
 .context-menu {
   position: fixed;
   min-width: 180px;
-  background: var(--bg-menu);
+  background: color-mix(in srgb, var(--bg-menu) var(--background-component-opacity, 100%), transparent);
   border: 1px solid var(--border-light-alpha);
   border-radius: 8px;
   box-shadow: var(--shadow-menu);
   padding: 4px;
   z-index: 10000;
-  backdrop-filter: blur(10px);
+  backdrop-filter: var(--background-component-filter, blur(10px));
   transform-origin: top left;
 }
 
@@ -289,5 +289,17 @@ export default {
   opacity: 0.5;
   margin-left: auto;
 }
+
+html[data-background-palette] .menu-item,
+html[data-background-palette] .menu-item:not(.divider):not(.disabled):is(:hover, :focus-visible) {
+  color: var(--color-text);
+}
+html[data-background-palette] .menu-item .menu-icon {
+  opacity: 1;
+  filter: var(--titlebar-icon-hover-filter);
+}
+html[data-background-palette] .menu-item svg.menu-icon { filter: none; }
+html[data-background-palette] .menu-shortcut { opacity: 1; color: var(--color-text-secondary); }
+
 @media (prefers-reduced-motion: reduce) { .context-menu, .menu-item, .menu-icon { transition-duration: .001ms !important; } }
 </style>

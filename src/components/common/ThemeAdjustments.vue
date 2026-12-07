@@ -1,6 +1,6 @@
 <template>
   <div class="theme-adjustments">
-    <div class="adjustment-heading"><div><h3>界面个性化</h3><p>编辑完整主题令牌，或按区域、拾取元素调整界面。原主题会保留。</p></div><button type="button" @click="$emit('open-studio')">打开可视化编辑器 / 高级 CSS</button></div>
+    <div class="adjustment-heading"><div><h3>界面个性化</h3><p>编辑主题令牌，或按区域调整界面。背景主题的修改保存到当前主题。</p></div><button type="button" @click="$emit('open-studio')">打开可视化编辑器 / 高级 CSS</button></div>
     <p class="adjustment-note">颜色接受 #RRGGBB、rgba() 和主题变量，支持透明度；尺寸直接作用于对应文字、间距或圆角。区域编辑器还能调整封面、按钮、面板、桌面歌词与任意拾取元素。</p>
     <label class="token-search"><span>查找外观参数（{{ fields.length }} 项）</span><input v-model="query" type="search" placeholder="搜索名称、变量或区域" aria-label="搜索外观参数"></label>
     <TransitionGroup name="ui-list" tag="div" class="token-groups ui-list-container" @before-leave="freezeGridLeave" @before-enter="clearGridLeave" @leave-cancelled="clearGridLeave">
@@ -48,7 +48,7 @@ function sizeValue(token) {
 function apply(patch) {
   emit('update:modelValue', adjustThemeTokens(props.modelValue, patch))
   error.value = false
-  message.value = '已应用，沿设置保存流程自动保存到我的个性主题。'
+  message.value = '已应用，设置将自动保存。'
   messageKey.value++
 }
 function update(token, event) {

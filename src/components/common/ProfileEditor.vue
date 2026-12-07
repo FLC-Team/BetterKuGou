@@ -131,8 +131,9 @@ export default {
 </script>
 
 <style scoped>
-.profile-mask { position: fixed; inset: 0; z-index: 15000; display: grid; place-items: center; padding: 20px; background: #0006; backdrop-filter: blur(8px); animation: profile-backdrop-in .2s ease; }
+.profile-mask { position: fixed; inset: 0; z-index: 15000; display: grid; place-items: center; padding: 20px; background: #0006; backdrop-filter: var(--background-component-filter, blur(8px)); animation: profile-backdrop-in .2s ease; }
 .profile-editor { box-sizing: border-box; width: min(540px, 100%); max-height: calc(100dvh - 40px); border: 1px solid var(--color-border); border-radius: 26px; background: var(--color-background-light); color: var(--color-text); box-shadow: 0 24px 80px #0004; overflow-y: auto; animation: profile-in .2s var(--ui-motion-ease); }
+html[data-background-component-opacity] .profile-editor { background: color-mix(in srgb, var(--color-background-light) var(--background-component-opacity), transparent); }
 .profile-mask.is-closing { animation: profile-backdrop-out .16s ease-in forwards; pointer-events: none; }
 .profile-mask.is-closing .profile-editor { animation: profile-out .16s ease-in forwards; }
 .profile-panel { padding: 28px; }
@@ -154,7 +155,7 @@ input:focus-visible, textarea:focus-visible, button:focus-visible { outline: 2px
 .profile-sex label { display: flex; align-items: center; gap: 5px; cursor: pointer; }
 .profile-sex input { accent-color: var(--color-primary); }
 footer { justify-content: flex-end; padding-top: 6px; }
-.profile-save { background: var(--color-primary); color: var(--color-on-primary); border-color: transparent; }
+.profile-save { background: var(--color-primary-fill, var(--color-primary)); color: var(--color-on-primary); border-color: transparent; }
 .profile-loading, .profile-save { display: flex; align-items: center; gap: 8px; }
 .profile-loading { color: var(--color-text-secondary); font-size: 13px; }
 .profile-spinner { display: inline-block; width: 12px; height: 12px; border: 2px solid currentColor; border-right-color: transparent; border-radius: 50%; animation: profile-spin .7s linear infinite; }

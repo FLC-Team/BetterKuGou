@@ -42,15 +42,15 @@
             <span><span class="fm-title">猜你喜欢</span><span class="fm-description">私人 FM · 随心听下去</span></span>
             <span class="fm-arrow" aria-hidden="true">↗</span>
           </span>
-          <span class="fm-status">{{ fmLoading ? '正在寻找好音乐…' : fmCount ? `${fmCount} 首音乐，等你遇见` : '下一首，也许就是心头好' }}</span>
+          <span class="fm-status">下一首，也许就是心头好</span>
         </button>
       </section>
 
-      <section class="recommend-section" aria-labelledby="recommend-title" :aria-busy="aiLoading">
+      <section ref="recommendSection" class="recommend-section" aria-labelledby="recommend-title" :aria-busy="aiLoading">
         <header class="section-header">
           <div><p class="eyebrow">MADE FOR YOU</p><h2 id="recommend-title" class="section-title">为你精选<span class="section-caption">从你的喜欢，听见更多</span></h2></div>
           <div class="section-actions">
-            <button class="refresh-btn text-action" type="button" :disabled="aiLoading" @click="loadAIRecommend">
+            <button class="refresh-btn text-action" type="button" :disabled="aiLoading" @click="loadAIRecommend()">
               <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" aria-hidden="true"><path d="M20 7v5h-5M4 17v-5h5" /><path d="M6.1 7a7 7 0 0 1 11.4-1L20 9M4 15l2.5 3A7 7 0 0 0 18 17" /></svg>
               {{ aiLoading ? '更新中' : '换一批' }}
             </button>
@@ -85,14 +85,14 @@
         </Transition>
       </section>
 
-      <section class="rank-section" aria-labelledby="rank-title" :aria-busy="rankLoading">
+      <section ref="rankSection" class="rank-section" aria-labelledby="rank-title" :aria-busy="rankLoading">
         <header class="section-header">
           <div><p class="eyebrow">ON THE CHARTS</p><h2 id="rank-title" class="section-title">此刻流行<span class="section-caption">好音乐，正在被听见</span></h2></div>
           <button v-if="rankList.length > 4" class="rank-toggle text-action" type="button" :aria-expanded="showRankList" aria-controls="rank-grid" @click="toggleRankList">{{ showRankList ? '收起榜单' : '全部榜单' }} <span aria-hidden="true">{{ showRankList ? '−' : '↗' }}</span></button>
         </header>
         <Transition name="ui-fade" mode="out-in" @before-leave="$event.setAttribute('inert', '')" @before-enter="$event.removeAttribute('inert')" @leave-cancelled="$event.removeAttribute('inert')">
         <div v-if="rankLoading && !rankList.length" class="rank-empty" role="status"><span class="loading-spinner" aria-hidden="true"></span> 正在加载榜单…</div>
-        <div v-else-if="!rankList.length" class="rank-empty"><span>暂时没有榜单，稍后再来听听。</span><button class="text-action" type="button" @click="loadRankList">重新加载 <span aria-hidden="true">↗</span></button></div>
+        <div v-else-if="!rankList.length" class="rank-empty"><span v-if="rankLoadAttempted">暂时没有榜单，稍后再来听听。</span><button class="text-action" type="button" @click="loadRankList()">{{ rankLoadAttempted ? '重新加载' : '加载榜单' }} <span aria-hidden="true">↗</span></button></div>
         <TransitionGroup v-else ref="rankGrid" id="rank-grid" v-content-size="visibleRanks" tag="div" name="ui-list" class="rank-grid ui-list-container" @before-leave="freezeGridLeave" @leave-cancelled="clearGridLeave">
           <button v-for="(rank, index) in visibleRanks" :key="rank.rankid" class="rank-item" type="button" @click="handleRankClick(rank)">
             <span class="rank-cover"><span aria-hidden="true">{{ String(index + 1).padStart(2, '0') }}</span><ArtworkCover v-if="rank.imgurl && !failedImages[fixImgUrl(rank.imgurl)]" image-only :src="fixImgUrl(rank.imgurl)" loading="lazy" @error="markImageFailed(rank.imgurl)" /></span>
@@ -114,12 +114,7 @@ import ArtistLinks from '../components/common/ArtistLinks.vue'
 import ArtworkCover from '../components/common/ArtworkCover.vue'
 import { logger } from '../utils/logger.js'
 
-import { 
-  getPersonalFM, 
-  getEverydayRecommend, 
-  getRankList,
-  getAIRecommend 
-} from '../api/music.js'
+import { getEverydayRecommend, getRankList, getAIRecommend } from '../api/music.js'
 
 function getAccountIdentity() {
   return JSON.stringify([
@@ -140,10 +135,8 @@ export default {
     return {
       isDisposed: false,
       requestIdentity: getAccountIdentity(),
-      // 私人 FM
-      fmLoading: false,
-      fmLoaded: false,
-      fmCount: 0,
+      sectionObserver: null,
+      aiNearViewport: false,
       
       // 每日推荐
       dailyLoading: false,
@@ -156,18 +149,16 @@ export default {
       // 排行榜
       rankLoading: false,
       rankLoaded: false,
+      rankLoadAttempted: false,
       rankList: [],
       showRankList: false,
       
       // AI 推荐
       aiLoading: false,
-      aiRefreshPending: false,
-      aiRequestedSeed: null,
       aiCommittedSeed: null,
       aiRecommendList: [],
       showAllRecommendations: false,
-      failedImages: Object.create(null),
-      recentSongs: [] // 最近收藏的歌曲
+      failedImages: Object.create(null)
     }
   },
   computed: {
@@ -179,31 +170,29 @@ export default {
     }
   },
   mounted() {
-    this.loadData()
+    this.loadDailyRecommend()
+    this.observeSections()
   },
   activated() {
     setContentSizeActive(this.$refs?.recommendGrid, true)
     setContentSizeActive(this.$refs?.rankGrid, true)
-    if (!this.fmLoaded) this.loadPersonalFM()
-    if (!this.rankLoaded) this.loadRankList()
-    if (this.dailyLoadedDate !== new Date().toDateString()) {
-      this.loadDailyRecommend()
-    }
+    this.loadDailyRecommend()
+    this.observeSections()
   },
   deactivated() {
     setContentSizeActive(this.$refs?.recommendGrid, false)
     setContentSizeActive(this.$refs?.rankGrid, false)
+    this.stopObservingSections()
   },
   beforeUnmount() {
     setContentSizeActive(this.$refs?.recommendGrid, false)
     setContentSizeActive(this.$refs?.rankGrid, false)
     this.isDisposed = true
+    this.stopObservingSections()
   },
   watch: {
     favoritesRevision() {
-      const seed = this.getRecentFavoriteSongs()
-      const currentSeed = this.aiLoading ? this.aiRequestedSeed : this.aiCommittedSeed
-      if (seed !== currentSeed) this.loadAIRecommend()
+      if (this.aiNearViewport) this.loadAIRecommend('background')
     }
   },
   methods: {
@@ -222,42 +211,36 @@ export default {
     markImageFailed(url, size = 150) {
       this.failedImages[this.fixImgUrl(url, size)] = true
     },
-    async loadData() {
-      await Promise.all([
-        this.loadPersonalFM(),
-        this.loadDailyRecommend(),
-        this.loadRankList(),
-        this.loadAIRecommend()
-      ])
-    },
-    
-    // 加载私人 FM
-    async loadPersonalFM() {
-      if (this.fmLoading || !this.isCurrentHomeRequest()) return
-      try {
-        this.fmLoading = true
-        const response = await getPersonalFM()
-        if (!this.isCurrentHomeRequest()) return
-        logger.trace('HomeView', 'Personal FM:', response)
-        logger.trace('HomeView', 'Personal FM data:', response.data)
-        
-        if (response.status === 1 && response.data) {
-          // 私人FM返回的数据结构：data.hotsong_num 是数量
-          this.fmCount = response.data.hotsong_num || 0
-          this.fmLoaded = true
+    // 首页自身滚动，分区靠近视口时再取数；离开缓存页后忽略排队中的观察回调。
+    observeSections() {
+      if (this.sectionObserver || typeof IntersectionObserver !== 'function') return
+      const { recommendSection, rankSection } = this.$refs
+      const observer = new IntersectionObserver(entries => {
+        if (this.sectionObserver !== observer || !this.isCurrentHomeRequest()) return
+        for (const { target, isIntersecting } of entries) {
+          if (target === recommendSection) {
+            this.aiNearViewport = isIntersecting
+            if (isIntersecting) this.loadAIRecommend('background')
+          } else if (isIntersecting && !this.rankLoaded) {
+            this.loadRankList('background')
+          }
         }
-      } catch (error) {
-        if (!this.isCurrentHomeRequest()) return
-        logger.error('HomeView', '加载私人 FM 失败:', error)
-      } finally {
-        if (this.isCurrentHomeRequest()) this.fmLoading = false
-      }
+      }, { root: this.$el, rootMargin: '160px 0px' })
+      this.sectionObserver = observer
+      observer.observe(recommendSection)
+      if (!this.rankLoaded) observer.observe(rankSection)
+    },
+    stopObservingSections() {
+      this.sectionObserver?.disconnect()
+      this.sectionObserver = null
+      this.aiNearViewport = false
     },
     
     // 加载每日推荐
     async loadDailyRecommend() {
       if (!this.isCurrentHomeRequest()) return
       const today = new Date().toDateString()
+      if (this.dailyLoadedDate === today) return
       if (this.dailyLoading) {
         if (this.dailyRequestedDate !== today) this.dailyRefreshPending = true
         return
@@ -265,8 +248,8 @@ export default {
       try {
         this.dailyLoading = true
         this.dailyRequestedDate = today
-        const response = await getEverydayRecommend()
-        if (!this.isCurrentHomeRequest()) return
+        const response = await getEverydayRecommend({ priority: 'background' })
+        if (!this.isCurrentHomeRequest() || today !== new Date().toDateString()) return
         logger.trace('HomeView', 'Daily Recommend:', response)
         logger.trace('HomeView', 'Daily Recommend data:', response.data)
         
@@ -279,7 +262,7 @@ export default {
           this.dailyLoadedDate = today
         }
       } catch (error) {
-        if (!this.isCurrentHomeRequest()) return
+        if (!this.isCurrentHomeRequest() || ['BK_READ_COOLDOWN', 'ERR_CANCELED'].includes(error?.code)) return
         logger.error('HomeView', '加载每日推荐失败:', error)
       } finally {
         if (this.isCurrentHomeRequest()) {
@@ -294,11 +277,12 @@ export default {
     },
     
     // 加载排行榜列表
-    async loadRankList() {
+    async loadRankList(priority = 'interactive') {
       if (this.rankLoading || !this.isCurrentHomeRequest()) return
       try {
         this.rankLoading = true
-        const response = await getRankList()
+        this.rankLoadAttempted = true
+        const response = await getRankList({ priority })
         if (!this.isCurrentHomeRequest()) return
         logger.trace('HomeView', 'Rank List:', response)
         logger.trace('HomeView', 'Rank List data:', response.data)
@@ -312,35 +296,33 @@ export default {
           }));
           for (const rank of this.rankList) delete this.failedImages[this.fixImgUrl(rank.imgurl)]
           this.rankLoaded = true
+          this.sectionObserver?.unobserve(this.$refs.rankSection)
         }
       } catch (error) {
-        if (!this.isCurrentHomeRequest()) return
+        if (!this.isCurrentHomeRequest() || ['BK_READ_COOLDOWN', 'ERR_CANCELED'].includes(error?.code)) return
         logger.error('HomeView', '加载排行榜失败:', error)
       } finally {
         if (this.isCurrentHomeRequest()) this.rankLoading = false
       }
     },
     
-    // 收藏通知按实际种子去重，显式调用仍允许手动刷新相同种子。
-    async loadAIRecommend() {
-      if (!this.isCurrentHomeRequest()) return
-      if (this.aiLoading) {
-        this.aiRefreshPending = true
+    // 后台只取当前种子，等在途结果结束后再看最新种子；手动换批可沿用同一种子。
+    async loadAIRecommend(priority = 'interactive') {
+      if (this.aiLoading || !this.isCurrentHomeRequest()) return
+      const recentSongIds = this.getRecentFavoriteSongs()
+      if (priority === 'background' && recentSongIds === this.aiCommittedSeed) return
+      if (!recentSongIds) {
+        this.aiRecommendList = []
+        this.aiCommittedSeed = null
         return
       }
-      const recentSongIds = this.getRecentFavoriteSongs()
-      this.aiRequestedSeed = recentSongIds
       try {
-        // 使用当前账号最近的收藏作为推荐种子。
-        if (!recentSongIds || recentSongIds.length === 0) {
-          this.aiRecommendList = []
-          this.aiCommittedSeed = recentSongIds
-          logger.trace('HomeView', '没有收藏歌曲，跳过 AI 推荐')
-          return
-        }
-        
         this.aiLoading = true
-        const response = await getAIRecommend(recentSongIds)
+        const response = await getAIRecommend(recentSongIds, {
+          priority,
+          shouldStart: () => this.isCurrentHomeRequest() && recentSongIds === this.getRecentFavoriteSongs() &&
+            (priority === 'interactive' || this.aiNearViewport)
+        })
         if (!this.isCurrentHomeRequest() || recentSongIds !== this.getRecentFavoriteSongs()) return
         logger.trace('HomeView', 'AI Recommend:', response)
         logger.trace('HomeView', 'AI Recommend data:', response.data)
@@ -360,14 +342,13 @@ export default {
         }
       } catch (error) {
         if (!this.isCurrentHomeRequest() || recentSongIds !== this.getRecentFavoriteSongs()) return
+        if (['BK_READ_COOLDOWN', 'ERR_CANCELED'].includes(error?.code)) return
         logger.error('HomeView', '加载 AI 推荐失败:', error)
       } finally {
         if (this.isCurrentHomeRequest()) {
           this.aiLoading = false
-          this.aiRequestedSeed = null
-          if (this.aiRefreshPending) {
-            this.aiRefreshPending = false
-            if (this.getRecentFavoriteSongs() !== this.aiCommittedSeed) this.loadAIRecommend()
+          if (this.aiNearViewport && recentSongIds !== this.getRecentFavoriteSongs()) {
+            this.loadAIRecommend('background')
           }
         }
       }

@@ -249,7 +249,7 @@ p { color: var(--color-text-secondary); line-height: 1.7; margin: 6px 0 0; }
 .taskbar-switch input { position: absolute; opacity: 0; width: 100%; height: 100%; margin: 0; cursor: pointer; z-index: 1; }
 .taskbar-switch span { position: absolute; inset: 0; border-radius: 20px; background: var(--color-background-lighter); border: 1px solid var(--color-border); transition: background .2s, border-color .2s; }
 .taskbar-switch span::after { content: ''; position: absolute; width: 14px; height: 14px; left: 3px; top: 3px; border-radius: 50%; background: var(--color-text-secondary); transition: transform .2s, background .2s; }
-.taskbar-switch input:checked + span { background: var(--color-primary); border-color: var(--color-primary); }
+.taskbar-switch input:checked + span { background: var(--color-primary-fill, var(--color-primary)); border-color: var(--color-primary); }
 .taskbar-switch input:checked + span::after { transform: translateX(16px); background: var(--color-on-primary); }
 .taskbar-switch input:focus-visible + span { outline: 2px solid var(--color-primary); outline-offset: 3px; }
 .range-controls, .font-controls, .number-controls { display: flex; align-items: center; gap: 10px; }

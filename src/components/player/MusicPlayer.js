@@ -158,6 +158,7 @@ export default {
       desktopAudioWaiting: false,
       listeningHistory: null,
       playbackInstanceId: 0,
+      playbackInstanceNatural: false,
       listeningHistoryInstanceId: null,
       // 切歌控制
       isSwitchingSong: false, // 是否正在切歌（防止并发）
@@ -667,7 +668,8 @@ export default {
       if (!this.audioEffectsWet || !engine?.graphReady || !Number.isSafeInteger(token) || !this.currentSong) return
       const snapshot = { token, song: this.currentSong, detail: this.loadedSongDetail,
         lyrics: this.currentLyrics, lyricData: this.currentLyricData, placeholder: this.isLyricPlaceholder,
-        duration: this.duration, transition: this.trackTransition, playbackInstanceId: this.playbackInstanceId }
+        duration: this.duration, transition: this.trackTransition, playbackInstanceId: this.playbackInstanceId,
+        playbackInstanceNatural: this.playbackInstanceNatural }
       this.presentedPlaybackSnapshots.set(token, snapshot)
       if (!this.presentedPlaybackSnapshot) this.presentedPlaybackSnapshot = snapshot
     },
@@ -682,7 +684,8 @@ export default {
       for (const token of this.presentedPlaybackSnapshots.keys()) {
         if (!presentation || token < presentation.token || presentation.token === engine.activePresentationToken) this.presentedPlaybackSnapshots.delete(token)
       }
-      if (previous?.token !== snapshot?.token) {
+      const changed = previous?.token !== snapshot?.token
+      if (changed) {
         this.cancelProgressDrag()
         this.beginListeningHistory()
         this.syncDesktopTrack()
@@ -690,7 +693,8 @@ export default {
         if (this.presentedSong) this.updateMediaSession(this.presentedSong)
         this.$emit('playback-state-changed')
       }
-      this.syncDesktopTime()
+      const instanceChanged = changed && previous?.playbackInstanceId !== (snapshot?.playbackInstanceId ?? this.playbackInstanceId)
+      this.syncDesktopTime(instanceChanged)
     },
     clearPresentedPlayback() {
       this.presentedPlaybackSnapshot = null
@@ -863,7 +867,8 @@ export default {
           if (!alternative) throw error
           try { await install(alternative) } catch (localError) {
             if (valid()) this.reportUnplayableCache(preparation.leaseId, audio, localError)
-            throw localError
+            // An unusable fallback does not change the original online failure into a song-specific error.
+            throw error
           }
         }
         const cacheOnly = Boolean(options.cachedNetworkFallback)
@@ -982,8 +987,10 @@ export default {
         this.currentTime = this.presentationTime(audio)
         this.resetAutomaticAdvance()
         this.playbackInstanceId++
+        this.playbackInstanceNatural = true
         this.beginListeningHistory()
         audio.play().catch(error => logger.error('MusicPlayer', '单曲循环重播失败:', error))
+        if (!this.presentedPlaybackSnapshot) this.syncDesktopTrack(this.loadedSongDetail)
         this.refreshPresentedPlayback()
         this.syncDesktopTime(true, { discontinuity: true })
         if (rowChanged) this.$emit('song-changed', this.currentSong)
@@ -1128,10 +1135,14 @@ export default {
 
     isPlaybackNetworkFailure(error) {
       if (error?.code === 'KUGOU_AUTH_EXPIRED') return false
-      const data = error?.response?.data
-      if (data?.priv_status === 0 || data?.error_code || data?.data?.error_code) return false
+      const { data, status } = error?.response || {}
+      if (data?.priv_status === 0) return false
+      if ((status === 502 && ['UPSTREAM_CONNECTION_RESET', 'UPSTREAM_NETWORK_ERROR'].includes(data?.error_code)) ||
+          (status === 504 && data?.error_code === 'UPSTREAM_TIMEOUT') ||
+          (status === 429 && data?.error_code === 'UPSTREAM_RATE_LIMITED')) return true
+      if (data?.error_code || data?.data?.error_code) return false
       return ['ERR_NETWORK', 'ECONNABORTED', 'ETIMEDOUT', 'ENOTFOUND', 'ECONNREFUSED', 'ECONNRESET', 'EAI_AGAIN'].includes(error?.code) ||
-        [502, 503, 504].includes(error?.response?.status)
+        [502, 503, 504].includes(status)
     },
 
     createPlaybackMediaError(audio, message) {
@@ -1331,7 +1342,7 @@ export default {
       }
       let preparation = null
       let committed = false
-      let failed = false
+      let failure = null
       let controller = new AbortController()
       this.songAbortController = controller
       try {
@@ -1361,10 +1372,15 @@ export default {
             await waitForPlaybackOperation(previousAudio.play(), { signal: controller.signal, audio: previousAudio })
           }
           if (!this.isCurrentSongRequest(requestId)) return false
-          if (restarting) { this.playbackInstanceId++; this.beginListeningHistory() }
           const rowChanged = this.currentSong !== song
           if (index !== -1) this.currentIndex = index
           if (rowChanged) this.currentSong = song
+          if (restarting) {
+            this.playbackInstanceId++
+            this.playbackInstanceNatural = options.navigation?.transition === 'auto'
+            this.beginListeningHistory()
+            this.syncDesktopTrack(this.loadedSongDetail)
+          }
           if (rowChanged || (options.navigation && !this.samePlaybackSource(this.song, song))) this.$emit('song-changed', this.currentSong)
           committed = true
           return true
@@ -1449,6 +1465,7 @@ export default {
           this.currentLyricsFromCache = false
           this.playedCacheSongKey = null
           this.playbackInstanceId++
+          this.playbackInstanceNatural = transition === 'auto'
           this.beginListeningHistory()
           this.syncDesktopTrack(preparation.detail)
           this.updateMediaSession(preparation.detail)
@@ -1467,7 +1484,7 @@ export default {
         return true
       } catch (error) {
         if (!this.isCurrentSongRequest(requestId) || controller.signal.aborted) return false
-        failed = true
+        failure = error
         logger.error('MusicPlayer', '加载歌曲失败:', error)
         const message = error.response?.data?.error_msg || error.response?.data?.msg || error.message
         if (qualityChange) this.qualityMessage = `音质切换失败：${message}。已保留原音源。`
@@ -1492,7 +1509,7 @@ export default {
         this.loadingSongTarget = null
         this.loadingSongOptions = null
         this.songLoadStage = ''
-        if (failed && !this.pendingSong && this.currentSong && this.samePlaybackSource(this.song, song) &&
+        if (failure && !this.pendingSong && this.currentSong && this.samePlaybackSource(this.song, song) &&
             !this.samePlaybackSource(this.currentSong, song)) this.$emit('song-changed', this.currentSong)
         if (!this.isDisposed) {
           this.syncDesktopTime(true)
@@ -1502,7 +1519,9 @@ export default {
             if (options.restartFromBeginning) this.$emit('playback-state-changed')
             this.$nextTick(() => this.refreshNextPreparation())
           }
-          if (failed && options.navigation && !this.pendingSong &&
+          // A failed connection also affects the next song. Keep the requested track retryable without querying the rest of the queue.
+          if (failure && failure.code !== 'KUGOU_AUTH_EXPIRED' && !this.isPlaybackNetworkFailure(failure) &&
+              options.navigation && !this.pendingSong &&
               options.navigation.stopVersion === this.playbackStopVersion &&
               options.navigation.attemptedSongs.length < Math.min(5, this.playlist.length)) {
             if (this.isCurrentSongRequest(requestId)) return await this.queueNavigation(options.navigation.direction,
@@ -1601,6 +1620,7 @@ export default {
       this.replacingPlaybackSnapshot = null
       this.pendingSongTransition = 'select'
       this.trackTransition = 'select'
+      this.playbackInstanceNatural = false
       this.pendingLyricView = false
       for (const slot of [0, 1]) if (this.getAudioDeck(slot)) this.releaseAudioDeck(this.getAudioDeck(slot))
       this.releaseAllCacheSources()
@@ -1936,7 +1956,7 @@ export default {
       return lines
     },
 
-    /** Only confirmed songs publish identity; metadata updates keep their existing timeline. */
+    /** Report the audible play instance so island lyrics can distinguish repeat from seek or metadata changes. */
     syncDesktopTrack(detail = this.currentSong) {
       if (!this.currentSong?.hash || this.loadedSongHash !== this.currentSong.hash) return
       const snapshot = this.presentedPlaybackSnapshot
@@ -1947,6 +1967,9 @@ export default {
         title: getSongSearchKeyword(song) || '未知歌曲',
         artist: getSongArtists(song).map(artist => artist.name).join('、') || '未知歌手',
         cover: typeof cover === 'string' ? cover.replace('{size}', '400') : null
+      }, {
+        id: snapshot?.playbackInstanceId ?? this.playbackInstanceId,
+        natural: snapshot?.playbackInstanceNatural ?? this.playbackInstanceNatural
       })
     },
 

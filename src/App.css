@@ -26,11 +26,13 @@
   width: 100%;
   height: 100%;
   object-fit: cover;
-  opacity: 0.42;
+  opacity: var(--main-background-opacity-override, var(--main-background-opacity, 0.42));
   pointer-events: none;
+  transition: opacity 240ms ease;
 }
-.main-background-enter-active, .main-background-leave-active { transition: opacity 240ms ease; }
-.main-background-enter-from, .main-background-leave-to { opacity: 0; }
+.main-background.is-pending { opacity: 0; transition: none; }
+html[data-background-hidden] .main-background,
+html[data-background-hidden] .lyric-view[data-background-mode="main"] .background-art { visibility: hidden; }
 .has-custom-background .main-content,
 .has-custom-background .main-content > .page-view { background: transparent; }
 
@@ -85,7 +87,11 @@
 
 @media (prefers-reduced-motion: reduce) {
   .page-switch-enter-active, .page-switch-leave-active,
-  .main-background-enter-active, .main-background-leave-active { transition: none; }
+  .main-background { transition: none; }
+}
+
+@media (forced-colors: active) {
+  html:is([data-background-palette], [data-background-image-opacity], [data-background-component-opacity], [data-background-component-blur]) .main-background { display: none; }
 }
 
 /* 自定义滚动条 */
@@ -165,6 +171,7 @@
   transition: all 0.3s ease;
   box-shadow: var(--shadow-button);
 }
+html[data-background-palette] .login-required .primary-btn { color: var(--color-on-primary); }
 
 .primary-btn:hover {
   transform: translateY(-2px);

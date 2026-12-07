@@ -88,6 +88,90 @@ test('visual region edits preserve advanced rules, clear individual overrides an
   assert.match(shared.desktopCss, /32px/)
   assert.equal(shared.tokens['--spacing-xs'], '7px')
   assert.deepEqual([...edits.TOKEN_FIELDS].map(field => field.token).sort(), [...catalog.THEME_TOKEN_NAMES].sort())
+  for (const [token, label] of [
+    ['--color-primary-fill', '主按钮填色'],
+    ['--color-primary-fill-hover', '主按钮悬停填色'],
+    ['--color-primary-fill-active', '主按钮按下填色']
+  ]) {
+    assert.equal(edits.TOKEN_FIELDS.find(field => field.token === token)?.label, label)
+  }
+})
+
+test('editing another installed theme clones it without replacing the previous personal theme', async () => {
+  const catalog = await catalogPromise
+  const manager = loadModule('src/utils/themeManager.js', catalog, ['createThemePackage'])
+  const { adjustThemeTokens } = loadModule('src/themes/themeAdjustments.js', { ...catalog, ...manager }, ['adjustThemeTokens'])
+  const personal = catalog.normalizeThemePackage(manifest({ id: 'personal-existing', name: '保留的个人主题' }))
+  const imported = catalog.normalizeThemePackage(manifest({
+    id: 'imported-original', name: '导入的主题', css: '.music-player { border-radius: 22px }',
+    tokens: { '--color-primary': '#abcdef' }
+  }))
+  const original = { theme: imported.id, themeAdjustmentId: personal.id, themePackages: [personal, imported] }
+  const edited = adjustThemeTokens(original, { '--font-size-base': '17px' })
+
+  assert.match(edited.theme, /^personal-/)
+  assert.notEqual(edited.theme, personal.id)
+  assert.equal(edited.themeAdjustmentId, edited.theme)
+  assert.equal(edited.themePackages.length, 3)
+  assert.deepEqual(edited.themePackages[0], personal)
+  assert.deepEqual(edited.themePackages[1], imported)
+  assert.equal(edited.themePackages[2].tokens['--color-primary'], imported.tokens['--color-primary'])
+  assert.equal(edited.themePackages[2].tokens['--font-size-base'], '17px')
+  assert.equal(edited.themePackages[2].css, imported.css)
+})
+
+test('portable wallpaper themes and the selected personal theme remain editable at capacity', async () => {
+  const catalog = await catalogPromise
+  const manager = loadModule('src/utils/themeManager.js', catalog, ['createThemePackage'])
+  const { adjustThemeTokens, setThemeStyles } = loadModule('src/themes/themeAdjustments.js', { ...catalog, ...manager }, ['adjustThemeTokens', 'setThemeStyles'])
+  const wallpaper = catalog.parseThemePackage(catalog.serializeThemePackage(manifest({
+    id: 'wallpaper-clouds', name: '图片主题 · 云层', author: '作者', description: '可共享的壁纸配色',
+    version: '1.2.3', wallpaperOpacity: 0, css: '.title-bar { opacity: .8 }'
+  })))
+  const personal = catalog.normalizeThemePackage(manifest({ id: 'personal-at-capacity', name: '我的个人主题' }))
+  const others = Array.from({ length: catalog.MAX_INSTALLED_THEMES - 2 }, (_, index) => manifest({ id: `installed-${index}` }))
+  const original = { theme: wallpaper.id, themeAdjustmentId: personal.id, themePackages: [wallpaper, personal, ...others] }
+  const styles = setThemeStyles(original, wallpaper.css, '.current-lyric { font-size: 30px }')
+  const edited = adjustThemeTokens(styles, { '--color-primary-fill': '#456789' })
+  const selected = edited.themePackages[0]
+
+  assert.equal(edited.theme, wallpaper.id)
+  assert.equal(edited.themeAdjustmentId, personal.id)
+  assert.equal(edited.themePackages.length, catalog.MAX_INSTALLED_THEMES)
+  assert.deepEqual({ id: selected.id, name: selected.name, author: selected.author, description: selected.description,
+    wallpaperOpacity: selected.wallpaperOpacity, version: selected.version }, {
+    id: wallpaper.id, name: wallpaper.name, author: wallpaper.author, description: wallpaper.description,
+    wallpaperOpacity: 0, version: wallpaper.version
+  })
+  assert.equal(selected.tokens['--color-primary-fill'], '#456789')
+  assert.notEqual(wallpaper.tokens['--color-primary-fill'], '#456789')
+  assert.equal(selected.css, wallpaper.css)
+  assert.match(selected.desktopCss, /30px/)
+  assert.equal(wallpaper.desktopCss, undefined)
+
+  const updatedPersonal = adjustThemeTokens({ ...edited, theme: personal.id }, { '--font-size-base': '18px' })
+  assert.equal(updatedPersonal.theme, personal.id)
+  assert.equal(updatedPersonal.themePackages.length, catalog.MAX_INSTALLED_THEMES)
+  assert.deepEqual(updatedPersonal.themePackages[0], selected)
+  assert.equal(updatedPersonal.themePackages[1].tokens['--font-size-base'], '18px')
+  assert.throws(() => adjustThemeTokens({ ...updatedPersonal, theme: others[0].id }, { '--font-size-base': '18px' }), /主题包已达上限/)
+})
+
+test('a deliberate theme edit takes priority over pending generation for the current wallpaper', async () => {
+  const catalog = await catalogPromise
+  const { normalizeBackgroundImageId } = await import('../electron/backgroundImage.mjs')
+  const manager = loadModule('src/utils/themeManager.js', catalog, ['createThemePackage'])
+  const { adjustThemeTokens } = loadModule('src/themes/themeAdjustments.js', {
+    ...catalog, ...manager, normalizeBackgroundImageId
+  }, ['adjustThemeTokens'])
+  const original = { theme: 'light', backgroundThemeSource: 'b'.repeat(64), themePackages: [] }
+  const backgroundImage = 'a'.repeat(64)
+  const patch = { '--color-primary': '#123456' }
+
+  assert.equal(adjustThemeTokens({ ...original, backgroundPaletteEnabled: true, backgroundImage }, patch).backgroundThemeSource, backgroundImage)
+  assert.equal(adjustThemeTokens({ ...original, backgroundPaletteEnabled: false, backgroundImage }, patch).backgroundThemeSource, original.backgroundThemeSource)
+  assert.equal(adjustThemeTokens({ ...original, backgroundPaletteEnabled: true, backgroundImage: '' }, patch).backgroundThemeSource, original.backgroundThemeSource)
+  assert.equal(adjustThemeTokens({ ...original, backgroundPaletteEnabled: true, backgroundImage: 'C:/picture.png' }, patch).backgroundThemeSource, original.backgroundThemeSource)
 })
 
 test('sheet switching/removal and preview cancellation leave no previous CSS or token values', async () => {

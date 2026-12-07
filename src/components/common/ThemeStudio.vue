@@ -56,6 +56,8 @@ const closing = ref(false)
 const messageId = ref(0)
 let disposed = false
 let previewTimer = null
+let studioPreview = null
+let snapshotTheme = settings.custom.theme
 const activeCss = computed({ get: () => target.value === 'main' ? css.value : desktopCss.value, set: value => { if (target.value === 'main') css.value = value; else desktopCss.value = value } })
 const dirty = computed(() => css.value !== (snapshot.value.css || '') || desktopCss.value !== (snapshot.value.desktopCss || ''))
 const regionOptions = computed(() => [{ value: '', label: '自定义 / 拾取的元素' }, ...regions.filter(item => item.target === target.value).map(item => ({ value: item.selector, label: item.label, group: item.group }))])
@@ -98,26 +100,36 @@ function changeProperty(property, value) {
 function draftPackage() { return normalizeThemePackage({ ...snapshot.value, css: css.value, desktopCss: desktopCss.value }) }
 function preview() {
   try {
-    previewThemePackage(draftPackage())
+    studioPreview = previewThemePackage(draftPackage())
     clearTimeout(previewTimer)
-    previewTimer = setTimeout(() => { cancelThemePreview(); notify('预览已在 30 秒后自动恢复；应用并保存可保留外观。') }, 30000)
+    previewTimer = setTimeout(() => {
+      if (clearStudioPreview()) notify('预览已在 30 秒后自动恢复；应用并保存可保留外观。')
+    }, 30000)
     notify('正在临时预览主窗口；30 秒后自动恢复。应用并保存后保留。')
   } catch (reason) { fail(reason) }
 }
-function cancelPreview() { clearTimeout(previewTimer); previewTimer = null; cancelThemePreview(); notify('已取消预览，保留未保存草稿。') }
+function clearStudioPreview() {
+  clearTimeout(previewTimer)
+  previewTimer = null
+  const owner = studioPreview
+  studioPreview = null
+  return owner ? cancelThemePreview(owner) : false
+}
+function cancelPreview() { clearStudioPreview(); notify('已取消预览，保留未保存草稿。') }
 async function apply() {
   if (saving.value) return
   try {
+    if (settings.custom.theme !== snapshotTheme) throw new Error('当前主题已切换，请先载入当前主题再应用。')
     const draft = draftPackage()
     const next = editThemePackage(settings.custom, theme => { theme.base = draft.base; theme.tokens = { ...draft.tokens }; theme.css = draft.css || ''; theme.desktopCss = draft.desktopCss || '' })
     saving.value = true
     const result = await updateSettings({ custom: next })
     if (result?.error) throw result.error
-    clearTimeout(previewTimer); cancelThemePreview()
-    if (!disposed) { snapshot.value = createThemePackage(settings); css.value = snapshot.value.css || ''; desktopCss.value = snapshot.value.desktopCss || ''; readProperties(); notify('已应用并保存；主窗口与桌面歌词样式会随主题导入导出。') }
-  } catch (reason) { cancelThemePreview(); if (!disposed) fail(reason) } finally { if (!disposed) saving.value = false }
+    clearStudioPreview()
+    if (!disposed) { snapshotTheme = settings.custom.theme; snapshot.value = createThemePackage(settings); css.value = snapshot.value.css || ''; desktopCss.value = snapshot.value.desktopCss || ''; readProperties(); notify('已应用并保存；主窗口与桌面歌词样式会随主题导入导出。') }
+  } catch (reason) { clearStudioPreview(); if (!disposed) fail(reason) } finally { if (!disposed) saving.value = false }
 }
-function loadCurrent() { cancelPreview(); snapshot.value = createThemePackage(settings); css.value = snapshot.value.css || ''; desktopCss.value = snapshot.value.desktopCss || ''; readProperties(); notify('已载入当前保存的主题。') }
+function loadCurrent() { cancelPreview(); snapshotTheme = settings.custom.theme; snapshot.value = createThemePackage(settings); css.value = snapshot.value.css || ''; desktopCss.value = snapshot.value.desktopCss || ''; readProperties(); notify('已载入当前保存的主题。') }
 function clearCss() { activeCss.value = ''; readProperties(); if (target.value === 'main') preview(); else notify('已清空本窗口 CSS 草稿，应用后保存。') }
 async function restoreDefault() {
   try { cancelPreview(); saving.value = true; const result = await updateSettings({ custom: { theme: snapshot.value.base, backgroundImage: '' } }); if (result?.error) throw result.error; loadCurrent(); notify('已恢复内置外观，已安装主题仍可重新选择。') } catch (reason) { fail(reason) } finally { saving.value = false }
@@ -139,10 +151,10 @@ function onKey(event) {
   event.preventDefault(); event.stopImmediatePropagation(); stopPicking(); minimized.value = false
 }
 /** Leave the panel mounted until its exit finishes, while immediately cancelling all preview input. */
-function close() { if (saving.value || closing.value) return; closing.value = true; stopPicking(); clearTimeout(previewTimer); previewTimer = null; cancelThemePreview(); shown.value = false }
+function close() { if (saving.value || closing.value) return; closing.value = true; stopPicking(); clearStudioPreview(); shown.value = false }
 function finishClose() { if (closing.value && !disposed) emit('close') }
 onMounted(() => { readProperties(); document.addEventListener('pointermove', trackPointer, true); document.addEventListener('click', pick, true); document.addEventListener('keydown', onKey, true) })
-onBeforeUnmount(() => { disposed = true; clearTimeout(previewTimer); cancelThemePreview(); document.removeEventListener('pointermove', trackPointer, true); document.removeEventListener('click', pick, true); document.removeEventListener('keydown', onKey, true) })
+onBeforeUnmount(() => { disposed = true; clearStudioPreview(); document.removeEventListener('pointermove', trackPointer, true); document.removeEventListener('click', pick, true); document.removeEventListener('keydown', onKey, true) })
 </script>
 
 <style scoped>

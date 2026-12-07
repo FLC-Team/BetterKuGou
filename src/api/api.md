@@ -9,6 +9,7 @@
 
 - `auth.js`：验证码、账号/手机/二维码登录及本地登录信息保存、读取和清理。
 - `music.js`：歌曲、歌词、推荐、排行、歌单、搜索、歌手、专辑和封面请求。
+- `musicReads.js`：安排首页和启动音乐库读取，合并明确标记的在途请求，按账号和本地日期复用当天推荐。
 - `library.js`：复用音乐 Axios 客户端的发现、搜索辅助、账号歌单读写、历史、关注新作、评论、往期推荐/榜单、其他版本及云盘接口；普通调用保留原响应，完整分页方法返回规范化资源数组。
 - `profile.js`：复用账号作用域的请求边界读取 `/user/detail`，通过 JSON POST `/user/update` 修改昵称、签名、性别和生日；只提交变化的白名单字段，空签名和生日保留清空语义，业务未确认的响应不能作为保存成功。
 
@@ -17,6 +18,10 @@
 - Axios 响应拦截器返回 `response.data`，调用方检查业务状态字段。
 - `auth.js` 请求超时为 10 秒，认证信息从 LocalStorage 读取。
 - `music.js` 为需要登录的请求附加已保存的酷狗认证信息。
+- 榜单目录 `/rank/list` 不发送账号参数或 Cookie，可命中本地 API 的匿名缓存。该接口的响应与账号失效处理独立。
+- 每日推荐首页和详情共享同一账号、同一天的在途请求与成功结果。AI 推荐只合并相同种子的在途读取，发送前检查种子是否仍有效，手动换批可重新请求。
+- 首页与启动音乐库共用两个后台读取槽。主动打开推荐详情或主动刷新歌单目录可以提前执行已排队的同一请求。账号重置取消该账号正在等待或进行中的读取，播放取址、登录和修改操作走原入口。
+- 范围内的读取遇到超时、网络故障、网关失败或限流时按接口短暂冷却，不自动重试。HTTP 429 优先使用后端开放的 `Retry-After`。限流期间复用已有显示数据。
 - `libraryRequest` 在发出前捕获账号并附加 Cookie，发送拦截器和响应均核对账号；认证必需时拒绝访客，业务失败与未确认写入不会被当作成功。所有新接口支持 AbortSignal，错误消息不拼入上游正文或凭证。
 - `completeLibrarySongs` 为历史等列表补齐播放标识和展示资料：缺 hash、曲名或封面且存在曲库 ID 时，每批至多 50 条调用 `/krm/audio`，剩余有 hash 的缺图条目通过 `/privilege/lite` 补图；全程核对同一账号及 AbortSignal。仅填空字段，保留原权限、fileid、云盘账号和原文件名，不启动播放器取流或音频下载，也不保留权限响应中的音源地址。必要播放身份补全失败交给页面重试，纯展示资料失败记入脱敏日志并保留可播放列表。
 - `getAllUserPlaylists` 使用用户目录接口默认的 30 条页长，调用方可指定更小的正整数；无明确 `total/count` 时短页结束、满页继续，不把首批短页当成新的页长，也不将 `list_count/collect_count` 相加推断总数。有明确总数且尚未取完时仍适配服务端限页长；缺数组继续报错，不能作为空目录发布。
@@ -28,7 +33,7 @@
 - `getRankInfo()` 读取榜单介绍；`getRankSongs(rankid, page, pagesize)` 从 `/rank/audio` 读取曲目，返回 `data.songlist` 和总数，页面按总数分页，不能把介绍中的摘要当作可播放歌曲。
 - `getRankSongs` 的第四参数支持 `rankCid` 与 `signal`；`searchMusic` 的第五参数支持 `signal`，原调用参数保持兼容。
 - `getSongUrl(hash, album_id, album_audio_id, quality, options)` 提供播放器使用的旧版播放地址封装，普通音质限于字符串 128/320/flac/high，缺省或非法值回退 128；不请求试听，不将魔法音乐或蝰蛇音效作为普通音质。
-- `getSongDetail(hash, options)` 和 `getSongUrl` 的可选 `options.signal` 直接传给 Axios；切歌取消时终止旧 HTTP 请求，省略该选项保持原调用行为。
+- `getSongDetail(hash, options)` 和 `getSongUrl` 的可选 `options.signal` 直接传给 Axios。切歌取消终止旧 HTTP 请求，普通 `/song/url` 的本地连接关闭也会取消上游取址。播放器将取址连接失败、超时及限流响应交给现有缓存回退。
 - `findArtistByName(name)` 只查询被选中的单个姓名，按 Unicode、空白和大小写规范化后精确匹配搜索结果，并要求有效歌手 ID；无匹配返回 null，请求或响应格式失败继续拒绝 Promise，由歌手页面显示重试入口。
 
 ## 关键保障

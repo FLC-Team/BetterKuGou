@@ -10,6 +10,8 @@
 
 - `logger.js`：日志级别过滤、统一脱敏、最多保留 500 条记录及主进程日志桥接。
 - `themeManager.js`：主题包解析、旧 dark/light/system/custom 模式兼容、系统配色监听、完整 CSS 变量/限定作用域 CSS 应用、草稿预览取消及视觉快照导出。
+- `backgroundImageSample.js`：在 Chromium 中把导入 Canvas 或受限 IPC 提供的托管 WebP 缩至最长边 64 像素，读取 RGBA 像素供主题计算。
+- `backgroundPaletteCache.js`：按图片 ID 复用取色请求，在本机缓存最近 8 个派生色彩统计；缺失或无效的统计按需重新分析。
 - `objectUtils.js`：深拷贝、原地合并、响应式内容替换和可写副本。
 - `keyboardShortcuts.js` 为录键、冲突检查和前台快捷键匹配统一修饰键顺序及字母大小写，兼容历史小写绑定。
 - `libraryMetadata.js` 的 `findQueueSongIndex` 优先识别队列内的具体行；同源的多条记录保留各自位置。会话恢复等场景通过保存的索引和音源标识定位序列化后的曲目。
@@ -24,6 +26,7 @@
 - `libraryMetadata.js`：在已知容器提取列表，保留歌曲权限、歌手、歌单 fileid 和云盘来源；将公开 globalCollectionId、用户 listId 与导航 id 分开。只信明确收藏标记，精确“我喜欢”名称仅标为待确认候选，不推断写入权限。
 - 历史记录的 song/info 包装、mxid、audio_hash 与常见专辑封面字段统一为歌曲行元数据；原始文件名保留供云盘身份和显示层曲名解析使用。`normalizeLibraryArtist` 从关注列表的对象或 JSON 字符串 ext_params 读取 singerid/k_pic，统一 avatar 与 singername，不将用户 ID 当作歌手 ID；头像继续进入 ArtworkCover 的同一账号封面缓存。
 - `musicLibrary.js`：App 拥有的云端收藏与歌单编辑控制器；所有收藏读取、绑定与写入共享队列，精确 listId/fileid 增删，服务端确认后发布。错误读回校验最终结果，读取失败保留快照但使后续写入先刷新；账号代次隔离迟到回调，批量操作每次最多 1000 条。
+  收藏列表刷新由 App 提供后台调度与冷却。用户进入收藏或刷新时可提前执行同一排队读取，真实读写仍按原顺序提交。
 - 普通歌单已有离线快照时，`syncOfflinePlaylist` 先同步云端确认成功的增删批次，再读回完整顺序和条目标识。部分批次失败时仅同步已确认部分。后台核对与页面可通过 `getPlaylistTracks` 共用同一账号代次和资源版本的进行中请求。
 - 显式刷新、收藏和绑定的前置读取允许重试失败目录；初始化、就绪 watcher 和自动读回默认不重试，继续共享请求与账号代次。音乐库不提供一键清空收藏方法；移除只针对明确选择的歌曲条目。
 - `hydrateFavorites` 仅接受显式账号匹配的只读快照，提供离线心形而不绑定云端写入目标或触发同步；首次云端确认后不再接受缓存覆盖，清空账号会话才重置此保护。`librarySongKey` 以来源、云盘账号和规范 hash 标识队列曲目，同 hash 的云盘与曲库歌曲互不合并。
@@ -41,6 +44,8 @@
 - 设置应用调用 `applyTheme()`；system 模式监听系统变化，离开该模式时移除监听。
 - 主题数据与校验统一在 `themes/`；切换整包重置视觉变量，并同步根元素 theme/themeBase 和 colorScheme。主窗口高级 CSS 经目录编译后只替换唯一 style，切回无 CSS 主题则删除；预览独立于持久化，在会话广播期间保持，取消后解析最新保存设置。导出包括主/桌面 CSS，不读取非视觉设置。
 - 外观恢复先应用安全的内置主题预览，再经设置事务持久化；失败保留预览供重试，成功后才取消。ThemeRecovery 负责流程，NotificationRoot 的统一通知宿主通过主题安全标记与 Shadow DOM 隔离高级 CSS；themeManager 不创建恢复面板或消息样式。
+- 主题管理器渲染当前完整主题及其 `color-scheme`，生成主题也直接读取已保存的令牌。带 `wallpaperOpacity` 的包应用背景主题表面及图片默认不透明度。恢复临时隐藏主背景及全屏歌词继承的主背景，主题工作室与外观恢复分别取消自己创建的预览。
+- 主窗展示图片时通过根样式变量应用本机背景效果，手动图片不透明度优先于自动值。图片缺失或紧急恢复时移除运行时覆盖，组件各自按默认表面色与模糊规则渲染。
 - `mergeDeep()` 原地合并对象、替换数组，undefined 字段表示删除。
 - `replaceReactive()` 保持目标引用并移除来源中不存在的旧字段。
 - 菜单打开时注册稳定关闭回调，关闭或卸载时取消注册。

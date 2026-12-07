@@ -30,6 +30,43 @@ const { getDeviceCookies } = require('./device');
 const { generateSimulate } = require('./generate_simulate');
 const { cryptoMd5, rsaEncrypt2, publicLiteRasKey, publicRasKey } = require('./crypto');
 
+const MAX_RETRY_AFTER_SECONDS = 120;
+const PLAYBACK_RETRY_WINDOW_MS = 3000;
+const UPSTREAM_TIMEOUT = { status: 504, code: 'UPSTREAM_TIMEOUT', message: '酷狗请求超时，请稍后重试' };
+const UPSTREAM_CONNECTION_RESET = { status: 502, code: 'UPSTREAM_CONNECTION_RESET', message: '与酷狗服务的连接中断，请稍后重试' };
+const UPSTREAM_NETWORK_ERROR = { status: 502, code: 'UPSTREAM_NETWORK_ERROR', message: '暂时无法连接酷狗服务，请稍后重试' };
+
+/** Keep only a bounded Retry-After delay, whether the upstream sent seconds or an HTTP date. */
+function getRetryAfterSeconds(value) {
+  if (typeof value !== 'string') return undefined;
+  const header = value.trim();
+  if (/^\d+$/.test(header)) return String(Math.min(Number(header), MAX_RETRY_AFTER_SECONDS));
+  if (!header.endsWith(' GMT')) return undefined;
+  const delay = Math.ceil((Date.parse(header) - Date.now()) / 1000);
+  if (!Number.isFinite(delay)) return undefined;
+  return String(Math.min(Math.max(0, delay), MAX_RETRY_AFTER_SECONDS));
+}
+
+/** Only connection resets and timeouts before an HTTP response qualify for a playback retry. */
+function getPlaybackConnectionFailure(error) {
+  if (error?.response) return null;
+  const code = error?.code || error?.cause?.code;
+  if (code === 'ECONNRESET') return UPSTREAM_CONNECTION_RESET;
+  if (code === 'ETIMEDOUT' || code === 'ECONNABORTED') return UPSTREAM_TIMEOUT;
+  return null;
+}
+
+/** A quick connection failure gets one fresh socket on the same gateway and configured proxy. */
+async function requestPlaybackSource(options) {
+  const retryBefore = performance.now() + PLAYBACK_RETRY_WINDOW_MS;
+  try {
+    return await axios(options);
+  } catch (error) {
+    if (options.signal.aborted || performance.now() >= retryBefore || !getPlaybackConnectionFailure(error)) throw error;
+    return axios({ ...options, httpAgent: false, httpsAgent: false });
+  }
+}
+
 // 酷狗云歌单服务（cloudlist）加密协议配置，区分标准版/概念版 lite
 // appkey/apprsa 为客户端内置配置（listen.usersdkparam.appkey / .apprsa）
 const CLOUDLIST_CONF = {
@@ -83,9 +120,12 @@ const CLOUDLIST_CONF = {
  * @param {boolean} [options.notSignature] - 是否跳过签名
  * @param {string} [options.ip] - 客户端 IP
  * @param {string} [options.realIP] - 真实 IP（优先级高于 ip）
+ * @param {Object} [lifecycle] - 本地 HTTP 读取的生命周期
+ * @param {AbortSignal} [lifecycle.signal] - 限定读取路由的取消信号，保留该路由收到的上游 HTTP 429
+ * @param {boolean} [lifecycle.playbackRead] - 同一播放地址请求可对早期连接故障重试一次
  * @returns {Promise<UseAxiosResponse>} 统一格式的响应对象
  */
-const createRequest = (options) => {
+const createRequest = (options, { signal, playbackRead = false } = {}) => {
   return new Promise(async (resolve, reject) => {
     const isLite = process.env.platform === 'lite';
 
@@ -183,6 +223,7 @@ const createRequest = (options) => {
       withCredentials: true,               // 携带 Cookie
       responseType: options.responseType,  // 响应类型（如 'arraybuffer'）
     };
+    if (signal) requestOptions.signal = signal;
 
     // ========== 代理配置 ==========
     // 如果设置了 KUGOU_API_PROXY 环境变量，使用代理发送请求
@@ -208,7 +249,7 @@ const createRequest = (options) => {
     // ========== 发送请求 ==========
     const answer = { status: 500, body: {}, cookie: [], headers: {} };
     try {
-      const response = await axios(requestOptions);
+      const response = await (playbackRead ? requestPlaybackSource(requestOptions) : axios(requestOptions));
 
       let ssaCode = '';
 
@@ -260,6 +301,32 @@ const createRequest = (options) => {
         resolve(answer);
       }
     } catch (e) {
+      if (signal?.aborted) {
+        reject(signal.reason);
+        return;
+      }
+      if (signal && e?.response?.status === 429) {
+        const retryAfter = getRetryAfterSeconds(e.response.headers?.['retry-after']);
+        answer.status = 429;
+        answer.body = { error_code: 'UPSTREAM_RATE_LIMITED', msg: '酷狗请求过于频繁，请稍后重试' };
+        if (!playbackRead) answer.body.status = 0;
+        if (retryAfter !== undefined) answer.headers['Retry-After'] = retryAfter;
+        reject(answer);
+        return;
+      }
+      if (playbackRead) {
+        answer.cause = e;
+        if (e?.response) {
+          answer.status = 502;
+          answer.body = { status: 0, msg: '酷狗服务请求失败' };
+        } else {
+          const failure = getPlaybackConnectionFailure(e) || UPSTREAM_NETWORK_ERROR;
+          answer.status = failure.status;
+          answer.body = { error_code: failure.code, msg: failure.message };
+        }
+        reject(answer);
+        return;
+      }
       // 网络错误或请求异常
       answer.status = 502;
       answer.body = { status: 0, msg: e };
@@ -409,4 +476,4 @@ const createCloudRequest = (options) => {
   });
 };
 
-module.exports = { createRequest, createCloudRequest };
+module.exports = { createRequest, createCloudRequest, UPSTREAM_TIMEOUT };

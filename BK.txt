@@ -2,7 +2,7 @@
 
 本文件保留既有历史资料。当前项目逻辑与维护规则以 BK.md、各目录同名 .md、AGENTS.md 和 agent.md 为准。
 
-## 更新日期：2026-12-03
+## 更新日期：2026-12-07
 
 全屏与桌面歌词默认逐字左右填亮。全屏复用真实音频逐帧采样，可在“歌词窗口”的“全屏歌词”面板调整高亮、模糊强度、控件、排版和背景来源及动效。前奏和间奏条以三段短线与倒计时显示进度，跟随歌词文字对齐，独立于歌词栏位置。流沙通过 ArtworkCover 加载当前歌曲封面并在播放时流动。悬停渐变去除该行模糊，双击或使用键盘跳转句首。桌面与灵动岛以播放器时间驱动逐字高亮，共用 lyricLineMotion.js 完成自然换句。预览保持句首并缓动接唱，新预览从下边缘进入，旧行向上退出。当前时序、缓存和生命周期说明见 src/components/player/player.md 与 electron/electron.md。
 桌面歌词设置由 DesktopLyricSettings 编辑原有草稿，双端 normalizeDesktopLyrics 校验后持久化；独立窗口消费显示/动效/字体配色/阴影，主进程策略处理暂停与同屏全屏隐藏、悬停透明、置顶和解锁热点。Windows 外部全屏观察器按需运行，隐藏窗口停止绘制，节能模式降低刷新频率。详见 electron/services/services.md 与 src/stores/stores.md。
@@ -25,9 +25,10 @@ Windows 后台播放时，桌面歌词和灵动岛只在锁定状态或窗口模
   - `layout/`：`TitleBar.vue`、`Sidebar.vue`、`UserMenu.vue`。
   - `player/`：播放器、歌词、播放列表及独立逻辑/样式。
 - `src/api/`：登录与音乐 HTTP 封装，目标为 `localhost:6500`；识别酷狗认证失效响应并通知根组件退出假登录状态。
+  - `musicReads.js`：首页和启动账号库读取最多同时执行两项。账号切换取消私有请求，每日推荐在同账号同一天共享请求与成功数据。
 - `src/stores/settingsStore.js`：渲染侧设置、迁移和播放会话快照。
 - `src/themes/`：内置深色/浅色主题包、共享校验目录及可导入示例；完整文件格式见 themes.md。
-- `src/components/common/ThemePackages.vue`：主题切换、文件导入更新、移除、独立视觉快照导出及主界面背景选择。
+- `src/components/common/ThemePackages.vue`：主题切换、文件导入更新、移除、独立视觉快照导出及主界面背景选择和主题生成开关。
 - `electron/main.js`：窗口、托盘、IPC、快捷键和应用退出编排。
 - `electron/services/backendService.js`：本地 API 启停、健康检查和超时清理。
 - `electron/services/playlistCacheWorker.cjs`：维护账号歌单、音频、歌词和封面。异常索引保留文件，容量按文件变动核算，淘汰前核实可用空间。已授权的完整播放流可供缓存共用，坏音源通过租约失效。设置页可分页查询、播放和移除本账号缓存歌曲，详见 BK.md 与 electron/services/services.md。
@@ -46,11 +47,13 @@ Windows 后台播放时，桌面歌词和灵动岛只在锁定状态或窗口模
 - `initSettings()`：渲染侧优先读取 Electron 设置，浏览器预览时回退 LocalStorage。
 - `createThemeCatalog(defaultDark, defaultLight)`：渲染和主进程共用的主题包校验、补全、去重与目录 API。
 - `applyTheme(settings)`：解析主题并完整重写视觉变量，管理系统配色监听。
+- `selectBackgroundBase(sample, fallback)` 和 `createBackgroundPalette(theme, sample)`：按图片亮度选深浅基底，界面底色以 70% 基础色、30% 图片主色混合，再校验文字、强调色和按钮前景的对比度。
 - `createThemePackage(settings, metadata)`：仅导出视觉参数和主题元数据，不包含账户或播放会话。
 - `saveSessionSnapshot(partial)`：保存播放列表、歌曲、进度、音量和播放模式。
 - `loadSong(song, transition)`：成功播放后同步提交歌曲和操作来源；底栏首次就绪时以 player-ready 触发整栏滑入，避免空壳提前消耗动画，清空队列保留退场；全屏歌词按来源切换封面、标题、歌手和歌词，背景交叉淡化。
 - `resetTrackLyrics()`：按歌曲与歌词 loading/ready 阶段清理旧行引用、桥段及高亮，从最新播放时间定位新歌词；退场引用和封面错误与当前层隔离。
 - `getSafeRequestUrl(originalUrl)`：对 API 日志中的敏感查询参数脱敏。
+- `scheduleMusicRead()`：安排后台读取、合并在途请求并在超时或限流后短暂冷却。打开每日推荐详情和主动刷新目录可提前执行同一排队请求。
 - `handleAuthExpired()`：清除已失效的本地登录信息，重置用户页面状态并打开登录页。
 - `loadFavorites()`：兼容多种歌单/歌曲返回字段和数字型收藏歌单 ID，认证失效时不再回退到过期缓存。
 
@@ -60,9 +63,12 @@ Windows 后台播放时，桌面歌词和灵动岛只在锁定状态或窗口模
 2. `backendService.start()` 启动本地 API。父进程退出后子进程释放端口。重启遇到旧监听时限时重试绑定，持续冲突显示启动错误。
 3. Vue 通过 `settingsAPI` 加载设置；`App.vue` 恢复会话并渲染 `views/index.js` 暴露的页面。
 4. 页面调用 `src/api/auth.js` 或 `src/api/music.js`，本地 API 再请求酷狗服务；若返回认证错误 `20017`，`music.js` 派发认证失效事件，由 `App.vue` 清理会话并显示登录页。
+   首页先读每日推荐，榜单和 AI 推荐靠近视口加载，私人 FM 进入详情时读取。榜单走公开缓存，选定的上游读取以 7.5 秒为限，真实限流返回 HTTP 429 及有效的 `Retry-After`。
+   普通歌曲取址的短暂连接故障最多重试一次，切歌取消会停止旧取址。持续网络故障尝试同曲缓存，保留当前音源与可手动重试的歌曲，避免依次向上游请求后续曲目。
 5. `MusicPlayer.js` 管理音频、歌词和队列；状态经 `saveSessionSnapshot()` 写回主进程。
 6. 应用退出时统一停止本地 API，不保留端口监听进程。
 7. 主题文件校验后进入 custom.themePackages，选择的 ID 写入 custom.theme；themeManager 解析完整变量应用到根元素，切换和启动恢复共用设置流程。
+   主界面背景按本机图片读取或复用缩略图统计，生成独立主题并持久化后显示图片。已有主题保留，后续切换和精调读取已保存主题。自定义图片不透明度、组件底板不透明度和背景模糊属于主背景偏好，沿同一设置草稿预览并保存。
 8. 主界面与全屏背景选择共用 `BackgroundImageSetting`。图片解码后通过固定 IPC 保存为本机 WebP，设置中只提交图片 ID。`App` 和 `LyricView` 读取成功保存的 ID；全屏鼓点模式按需采集现有音频输出的低频变化。
 
 ## 依赖关系

@@ -442,12 +442,14 @@ export default {
 
 /* 抽屉内容 */
 .drawer-content {
+  --drawer-surface-alpha: var(--background-component-opacity, 100%);
   position: absolute;
   top: 92px; /* TitleBar(32px) + Navigation(60px) */
   right: 0;
   bottom: 10px; /* 距离底部间距 */
   width: min(400px, calc(100vw - 24px));
-  background: var(--color-background);
+  background: color-mix(in srgb, var(--color-background) var(--drawer-surface-alpha), transparent);
+  backdrop-filter: var(--background-component-filter, none);
   border-radius: var(--radius-lg) 0 0 var(--radius-lg); /* 左侧圆角 */
   box-shadow: var(--shadow-playlist);
   border: 1px solid var(--color-border);
@@ -455,6 +457,12 @@ export default {
   display: flex;
   flex-direction: column;
   transform: translateX(0);
+}
+
+html[data-background-palette] .drawer-content {
+  background: linear-gradient(180deg,
+    color-mix(in srgb, var(--color-background-lighter) var(--drawer-surface-alpha), transparent),
+    color-mix(in srgb, var(--color-background-light) var(--drawer-surface-alpha), transparent) 150px);
 }
 
 .drawer-panel-enter-active, .drawer-panel-leave-active { transition: transform 0.3s ease; }
@@ -476,7 +484,8 @@ export default {
   border: 1px solid var(--color-border);
   border-right: 0;
   border-radius: 12px 0 0 12px;
-  background: var(--color-background-light);
+  background: color-mix(in srgb, var(--color-background-light) var(--background-component-opacity, 100%), transparent);
+  backdrop-filter: var(--background-component-filter, none);
   color: var(--color-text-secondary);
   box-shadow: var(--shadow-sidebar);
   pointer-events: auto;
@@ -578,6 +587,10 @@ export default {
 .playlist-item.active .song-name {
   color: var(--color-primary);
 }
+
+html[data-background-palette] .playlist-item:not(.active):is(:hover, :focus-within),
+html[data-background-palette] .close-btn:hover { background: var(--bg-hover); }
+html[data-background-palette] .playlist-item.active { background: var(--bg-focus-medium); }
 
 .play-indicator {
   width: 20px;
@@ -728,6 +741,8 @@ export default {
   color: var(--color-on-primary);
   transform: scale(1.02);
 }
+html[data-background-palette] .footer-btn.confirm-delete,
+html[data-background-palette] .footer-btn.confirm-delete:hover { color: var(--text-black); }
 
 @keyframes deleteWarning {
   0% {

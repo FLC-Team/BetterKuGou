@@ -25,6 +25,8 @@
 <script setup>
 import { computed, onBeforeUnmount, ref, useId, watch } from 'vue'
 import { MAX_BACKGROUND_IMAGE_BYTES, backgroundImageUrl } from '../../../electron/backgroundImage.mjs'
+import { sampleBackgroundImagePixels } from '../../utils/backgroundImageSample.js'
+import { cacheBackgroundSample } from '../../utils/backgroundPaletteCache.js'
 import { logger } from '../../utils/logger.js'
 
 const props = defineProps({
@@ -32,9 +34,10 @@ const props = defineProps({
   id: { type: String, default: '' },
   label: { type: String, default: '主界面背景' },
   description: { type: String, default: '' },
+  sampleForPalette: Boolean,
   disabled: Boolean
 })
-const emit = defineEmits(['update:modelValue'])
+const emit = defineEmits(['update:modelValue', 'reselected'])
 const generatedId = useId()
 const id = computed(() => props.id || generatedId)
 const available = typeof window.electronAPI?.storeBackgroundImage === 'function'
@@ -74,7 +77,15 @@ async function encodeImage(file) {
     if (!snapshot || snapshot.type !== 'image/webp' || snapshot.size > MAX_BACKGROUND_IMAGE_BYTES) {
       throw new Error('无法生成背景图片，请换一张图片。')
     }
-    return new Uint8Array(await snapshot.arrayBuffer())
+    let pixels = null
+    if (props.sampleForPalette) {
+      try {
+        pixels = sampleBackgroundImagePixels(canvas, canvas.width, canvas.height)
+      } catch (error) {
+        logger.trace('BackgroundImageSetting', '导入时的背景取样不可用', error)
+      }
+    }
+    return { bytes: new Uint8Array(await snapshot.arrayBuffer()), pixels }
   } finally {
     URL.revokeObjectURL(source)
   }
@@ -92,12 +103,14 @@ async function selectImage(event) {
   busy.value = true
   errorMessage.value = ''
   try {
-    const bytes = await encodeImage(file)
+    const { bytes, pixels } = await encodeImage(file)
     if (!isCurrent()) return
     const storedId = await window.electronAPI.storeBackgroundImage(bytes)
     if (!isCurrent()) return
     if (!backgroundImageUrl(storedId)) throw new Error('背景图片保存结果无效。')
+    if (pixels) cacheBackgroundSample(storedId, pixels)
     previewFailed.value = false
+    if (storedId === props.modelValue) emit('reselected', storedId)
     emit('update:modelValue', storedId)
   } catch (error) {
     if (!isCurrent()) return

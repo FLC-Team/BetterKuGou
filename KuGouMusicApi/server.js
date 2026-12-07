@@ -8,6 +8,11 @@ const decode = require('safe-decode-uri-component');
 const dotenv = require('dotenv');
 
 const SENSITIVE_QUERY_KEYS = new Set(['token', 'vip_token', 'cookie', 'authorization', 'auth', 'password', 'pwd', 'key', 'accesskey', 'access_key', 'code', 'captcha', 'mobile', 'username', 'userid', 'nickname', 'signature', 'sex', 'birthday', 'dfid', 'mid', 'guid', 'uuid', 'dev', 'mac', 'sid', 'edt', 'ssacode', 'verifyid']);
+const BOUNDED_READ_ROUTES = new Set([
+  '/rank/list', '/everyday/recommend', '/ai/recommend', '/user/playlist',
+  '/playlist/track/all', '/playlist/track/all/new',
+]);
+const UPSTREAM_READ_TIMEOUT_MS = 7500;
 
 /** 日志仅保留路由及非敏感查询参数，直接解析原始 URL 以免预解码改变参数边界。 */
 function getSafeRequestUrl(originalUrl) {
@@ -41,6 +46,31 @@ function getSafeErrorDetails(error, depth = 0) {
   };
 }
 
+/** Bind a known read to the client response and enforce a full-request deadline, even during a partial upstream response. */
+function trackUpstreamRead(req, res, playbackRead) {
+  const controller = new AbortController();
+  const onClose = () => {
+    if (!res.writableEnded) controller.abort();
+  };
+  res.once('close', onClose);
+  const timer = setTimeout(() => {
+    if (res.destroyed || res.writableEnded) return;
+    controller.abort();
+    const { status, code, message } = UPSTREAM_TIMEOUT;
+    console.warn('[ERR]', getSafeRequestUrl(req.originalUrl), { status, code });
+    const body = { error_code: code, msg: message };
+    if (!playbackRead) body.status = 0;
+    res.status(status).send(body);
+  }, UPSTREAM_READ_TIMEOUT_MS);
+  return {
+    signal: controller.signal,
+    dispose() {
+      clearTimeout(timer);
+      res.off('close', onClose);
+    },
+  };
+}
+
 /**
  * @typedef {{
  * identifier?: string,
@@ -60,7 +90,7 @@ if (fs.existsSync(envPath)) {
   dotenv.config({path: envPath, quiet: true});
 }
 
-const { createRequest } = require('./util/request');
+const { createRequest, UPSTREAM_TIMEOUT } = require('./util/request');
 const { getDeviceCookies } = require('./util/device');
 const cache = require('./util/apicache').options({ headerBlacklist: ['set-cookie'] }).middleware;
 
@@ -193,6 +223,10 @@ async function constructServer(moduleDefs) {
 
   for (const moduleDef of moduleDefinitions) {
     app.use(moduleDef.route, async (req, res) => {
+      const playbackRead = req.path === '/' && moduleDef.route === '/song/url' && req.method === 'GET';
+      const catalogRead = req.path === '/' && BOUNDED_READ_ROUTES.has(moduleDef.route)
+        && (req.method === 'GET' || req.method === 'POST');
+      const read = playbackRead || catalogRead ? trackUpstreamRead(req, res, playbackRead) : null;
       // 请求体映射到模块顶层，查询参数保留既有优先级，同时兼容直接读取 body 的调用。
       try {
         const body = Buffer.isBuffer(req.body) ? { data: req.body } : req.body;
@@ -210,8 +244,9 @@ async function constructServer(moduleDefs) {
             ip = ip.substring(7);
           }
           config.ip = ip;
-          return createRequest(config);
+          return createRequest(config, { signal: read?.signal, playbackRead });
         });
+        if (read?.signal.aborted) return;
 
         if (process.env.DEBUG) console.debug('[OK]', getSafeRequestUrl(req.originalUrl));
 
@@ -240,12 +275,13 @@ async function constructServer(moduleDefs) {
 
         res.header(moduleResponse.headers).status(moduleResponse.status).send(moduleResponse.body);
       } catch (e) {
+        if (read?.signal.aborted) return;
         const moduleResponse = e || {};
         console.error('[ERR]', getSafeRequestUrl(req.originalUrl), {
           status: moduleResponse.status,
           code: moduleResponse.body?.error_code ?? moduleResponse.body?.code,
           name: moduleResponse.name,
-          exception: getSafeErrorDetails(moduleResponse) || getSafeErrorDetails(moduleResponse.body?.msg),
+          exception: getSafeErrorDetails(moduleResponse) || getSafeErrorDetails(moduleResponse.cause) || getSafeErrorDetails(moduleResponse.body?.msg),
         });
 
         if (!moduleResponse.body) {
@@ -259,7 +295,10 @@ async function constructServer(moduleDefs) {
 
         const status = Number.isInteger(moduleResponse.status) && moduleResponse.status >= 400 && moduleResponse.status <= 599
           ? moduleResponse.status : 502;
+        if (read && status === 429) res.append('Access-Control-Expose-Headers', 'Retry-After');
         res.header(moduleResponse.headers).status(status).send(moduleResponse.body);
+      } finally {
+        read?.dispose();
       }
     });
   }

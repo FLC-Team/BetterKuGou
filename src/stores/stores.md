@@ -18,12 +18,14 @@
 - `software.telemetryEnabled` 记录本机使用统计授权，默认关闭。主窗口显式编辑后以落盘成功的布尔值生效。设置备份省略授权，导入和整份替换保留本机选择。导入完成时渲染端读取已提交快照并合并尚未保存的编辑。
 - 关闭偏好复用 software：`promptBeforeClose` 默认 true，缺失/非法类型回退 true；`minimizeToTray` 默认 false，仅布尔 true 表示托盘。关闭提示的成功写入会同步原 store，设置草稿仍保留未提交字段；导入、重置和保存使用相同双端补全规则。
 - 主题包列表保存在 `custom.themePackages`，选择的包 ID 使用原 `custom.theme`；旧配置自动补全空列表，不迁移或删除已有配色。
-- `custom.themeAdjustmentId` 仅标识设置页创建的个性主题包；精调保留原包并复用该 ID 更新，不创建另一套主题来源。
+- `custom.themeAdjustmentId` 标识由精调创建的个人主题。精调当前生成主题或已选的个人主题时更新该主题；编辑其他主题时创建个人副本。
 - `custom.backgroundImage` 和 `fullscreenLyrics.backgroundImage` 保存本机托管图片的 SHA-256 ID，默认空字符串，只接受 64 位小写十六进制 ID。图片文件留在本机数据目录，主题包不含本机图片引用。
+- `custom.backgroundPaletteEnabled` 控制选图时一次性生成主题。新设置默认开启，有主背景图的旧设置缺少字段时补为关闭。`custom.backgroundThemeSource` 保存最近已生成或被手动主题处理的图片 ID，主进程与渲染端均限定托管图片格式。生成时同一设置事务写入主题包、选中 ID 和来源 ID。
+- `custom.backgroundEffects` 保存 `imageOpacity`、`componentOpacity` 和 `componentBlur`，只接受 0–100、0–100、0–40 的整数或 `null`。`null` 使用原组件默认值或自动图片不透明度，0 是有效的透明或关闭模糊设置。部分更新合并各字段，旧设置补全三个默认值。
 - 双端 `normalizeFullscreenLyrics()` 补全独立于 `playback.fullscreenLyrics` 的外观偏好。默认启用逐字变亮、播放控件及 25% 模糊，右侧排版、文字居中、32px 字号、12px 行距和默认字体，背景为静态毛玻璃。强度、字号和行距分别夹紧到 0–100、16–64 和 0–40；背景来源和动效使用明确的枚举。
 - `desktopLyrics` 由双端 `normalizeDesktopLyrics()` 补全与白名单校验；主进程导出此函数供窗口同步复用。保留 fontSize=medium、theme=classic、locked=false、bounds=null，默认开启双行、逐字高亮、换句动画及模糊、置顶和同屏全屏歌词隐藏。其余隐藏/节能/信息模式等布尔项默认关闭，严格保留布尔类型。
 - 桌面透明度/悬停透明度/阴影透明度限制 0–100%，描边 0–200%，阴影深度 0–30px、方向 0–360°、半径 0–40px；字体最多 128 字符且拒绝控制符，颜色仅六位十六进制，空文字色继承主题。对齐限制 left/center/right，阴影来源 cover/custom；未知字段丢弃。bounds 仅保留有限的 x/y/width/height 并取整，位置限定 ±100000、宽 420–8192、高 180–4096，实际显示时由主进程夹紧至屏幕工作区。
-- `islandLyrics` 双端按相同规则补全：enabled=false、showLogo=true、mode=mainland（另可选 floating）、displayId=primary、position=null；浮动位置只保留有限 x/y，夹紧至 ±100000 DIP 并取整。所有布尔项严格校验，未知字段过滤；只有成功保存的启用状态控制窗口，启动恢复已保存状态。
+- `islandLyrics` 双端按相同规则补全：enabled=false、showLogo=true、mode=mainland（另可选 floating）、showTrackProgress=false、displayId=primary、position=null；浮动位置只保留有限 x/y，夹紧至 ±100000 DIP 并取整。所有布尔项严格校验，未知字段过滤；只有成功保存的启用状态控制窗口，启动恢复已保存状态。
 - 灵动岛 alwaysTwoLines/hideTranslation/songInfoOnly/boldText 默认 false，karaokeEnabled 默认 true；fontFamily 默认空字符串，最多 100 字符且不含控制符，fontSize 默认 22，有限数值夹紧 14–40 并取整。leftContent/rightContent 默认 logo/cover，分别限定 none/logo/cover；预设只从两侧内容推导，showLogo 独立控制标识显隐。
 - 灵动岛 doubleClickToOpen=true、autoHide=true、idleHideSeconds=20、hideOnFullscreen=false、hideOnLyricView=true。延时夹紧至 0–3600 秒并取整，0 表示未播放时立即隐藏；外部全屏检测按主进程能力提示平台限制。opacity 默认 1、范围 0.2–1，backgroundOpacity 默认 1、范围 0–1，scale 默认 1、范围 0.5–2；数字只接受有限数值，colors 只接受六位十六进制，默认 text=#ffffff、inactive=#656565、background=#000000。
 - `playback.showTranslation` 默认 true，非法类型回退默认；全屏、桌面和灵动岛沿用此总偏好。桌面与灵动岛的 `hideTranslation` 分别隐藏各自窗口的翻译与已有音译，不修改总偏好。
@@ -70,7 +72,7 @@
 | playback.smoothTrackSwitch / preloadNextTrack / skipTrailingSilence | 设置“播放”的独立开关；控制手动约 150ms / 自然约 600ms 的声音过渡、下一首预加载和保守的尾部静音跳过。 |
 | desktopLyrics.fontSize / theme / locked / bounds | 独立歌词窗口字号、配色、原生锁定穿透及位置尺寸；设置与窗口工具栏同步，位置由主进程保存；托盘/设置支持解锁和找回。 |
 | desktopLyrics 显示、动效、外观及隐藏规则 | 设置“桌面歌词”的 DesktopLyricSettings 编辑父级草稿；HTML 消费行数/逐字/字体配色/阴影等，主进程消费显隐、透明度、置顶与穿透；只应用保存成功的偏好。 |
-| islandLyrics.* | 设置“灵动岛歌词”的 IslandLyricSettings 编辑原草稿的启用、贴顶/浮动、屏幕/坐标、内容、字体颜色、透明度缩放及隐藏规则；先保存再重新显示，自动隐藏时提供 3 秒预览，停用时仍可编辑偏好。 |
+| islandLyrics.* | 设置“灵动岛歌词”的 IslandLyricSettings 编辑原草稿的启用、贴顶/浮动、歌曲进度、屏幕/坐标、内容、字体颜色、透明度缩放及隐藏规则；先保存再重新显示，自动隐藏时提供 3 秒预览，停用时仍可编辑偏好。 |
 | taskbarLyrics.* | 设置“任务栏歌词”的 TaskbarLyricSettings 编辑启用、嵌入、屏幕、布局、内容及外观；共用父级草稿，保存成功后生效，系统能力不足时明确禁用。 |
 | custom.playerStyle / theme / customTheme / themePackages | 播放栏布局、完整主题及旧三色配色；设置“外观与主题”，精调只编辑已有消费的视觉令牌。 |
 | shortcuts.enableGlobal / keys | App 与主进程快捷键；设置“快捷键”，注册探测只检查可用性。 |

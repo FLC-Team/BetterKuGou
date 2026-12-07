@@ -93,6 +93,7 @@ let currentTrack = {
   title: '暂无播放',
   cover: null // 可以是文件路径或 dataURL/base64
 }
+let currentTrackInstanceId = null
 let isPlaying = false
 let taskbarIcons = null
 let currentDesktopLyrics = []
@@ -117,6 +118,7 @@ let desktopBoundsRevision = 0
 let desktopLyricEnabled = false
 let islandLyricEnabled = false
 let islandLyricService = null
+let islandPreviousTrack = null
 let islandOpening = null
 let islandPositionSave = Promise.resolve()
 let islandFullscreenMonitor = null
@@ -424,7 +426,9 @@ function sendDesktopLyric(channel, ...payload) {
   if (win && !win.isDestroyed() && desktopWindowStates.get(win)?.loaded) win.webContents.send(channel, ...payload)
   // 辅助窗口消费同一已确认音源；各窗口自己的设置/位置错误不互相传播。
   if (['song-update', 'lyric-update', 'time-update', 'playback-update'].some(name => channel === `desktop-lyric:${name}`)) {
-    islandLyricService?.send(channel.replace('desktop-lyric:', 'island-lyric:'), ...payload)
+    if (channel === 'desktop-lyric:song-update') {
+      islandLyricService?.send('island-lyric:song-update', payload[0], islandPreviousTrack)
+    } else islandLyricService?.send(channel.replace('desktop-lyric:', 'island-lyric:'), ...payload)
     taskbarLyricService?.send(channel.replace('desktop-lyric:', 'taskbar-lyric:'), ...payload)
   }
 }
@@ -655,7 +659,8 @@ function replayIslandLyrics() {
   let settings
   try { settings = getSettings() } catch (error) { logger.trace('island-lyrics', '等待设置初始化', error) }
   islandLyricService?.send('island-lyric:settings-update', islandDisplayPreferences(settings))
-  islandLyricService?.send('island-lyric:song-update', currentTrack.title === '暂无播放' ? null : currentTrack)
+  const song = currentTrack.trackId || currentTrack.title !== '暂无播放' ? currentTrack : null
+  islandLyricService?.send('island-lyric:song-update', song, islandPreviousTrack)
   islandLyricService?.send('island-lyric:lyric-update', currentDesktopLyrics)
   islandLyricService?.send('island-lyric:time-update', currentDesktopTime, { duration: currentDesktopDuration })
   islandLyricService?.send('island-lyric:playback-update', desktopPlaybackSnapshot())
@@ -1873,6 +1878,10 @@ async function initializeApplication() {
       if (isQuitting || !isMainWindowSender(event)) throw new Error('背景图片只能从应用主窗口更改。')
       return backgroundImages.store(bytes)
     })
+    ipcMain.handle('background-image:read-for-sampling', (event, id) => {
+      if (isQuitting || !isMainWindowSender(event)) return null
+      return backgroundImages.readForSampling(id)
+    })
   } catch (error) {
     logger.error('background-image', '初始化背景图片服务失败', error)
   }
@@ -2469,7 +2478,7 @@ app.on('browser-window-focus', () => {
 
 // ============ 播放器相关 IPC (供渲染进程调用) ============
 // 歌曲身份独立于标题；显式空歌曲清除所有重开缓存，同歌元数据更新保留进度。
-ipcMain.on('player:track-update', (event, payload) => {
+ipcMain.on('player:track-update', (event, payload, instance) => {
   if (isQuitting || !isMainWindowSender(event) || (payload !== null && (typeof payload !== 'object' || !payload))) return
   const next = payload === null ? { title: '暂无播放', artist: '', cover: null, trackId: null } : {
     title: typeof payload.title === 'string' ? payload.title || '未知歌曲' : currentTrack.title,
@@ -2480,6 +2489,14 @@ ipcMain.on('player:track-update', (event, payload) => {
   const trackChanged = payload === null || (next.trackId || currentTrack.trackId
     ? next.trackId !== currentTrack.trackId
     : next.title !== currentTrack.title || next.artist !== currentTrack.artist)
+  const instanceId = Number.isSafeInteger(instance?.id) && instance.id > 0 ? instance.id : null
+  if (trackChanged || (instanceId !== null && instanceId !== currentTrackInstanceId)) {
+    // Natural repeats complete a lap. Manual restarts of the same song retain the existing base.
+    if (payload !== null && instanceId !== null && instance.natural === true &&
+        (currentTrack.trackId || currentTrack.title !== '暂无播放')) islandPreviousTrack = currentTrack
+    else if (trackChanged) islandPreviousTrack = null
+    currentTrackInstanceId = payload === null ? null : instanceId
+  }
   if (trackChanged) { currentDesktopLyrics = []; currentDesktopTime = 0; currentDesktopDuration = 0; currentDesktopPlaybackRate = 1 }
   if (payload === null) {
     isPlaying = false

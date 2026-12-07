@@ -67,14 +67,14 @@ function loadView(store, islandLyric) {
 }
 
 const islandDefaults = {
-  enabled: false, showLogo: true, doubleClickToOpen: true, mode: 'mainland', displayId: 'primary', position: null,
+  enabled: false, showLogo: true, doubleClickToOpen: true, mode: 'mainland', showTrackProgress: false, displayId: 'primary', position: null,
   alwaysTwoLines: false, hideTranslation: false, songInfoOnly: false, boldText: false,
   fontFamily: '', fontSize: 22, karaokeEnabled: true, autoHide: true, idleHideSeconds: 20,
   hideOnFullscreen: false, hideOnLyricView: true, opacity: 1, backgroundOpacity: 1,
   colors: { text: '#ffffff', inactive: '#656565', background: '#000000' },
   scale: 1, leftContent: 'logo', rightContent: 'cover'
 }
-const boolKeys = ['enabled', 'showLogo', 'doubleClickToOpen', 'alwaysTwoLines', 'hideTranslation', 'songInfoOnly', 'boldText', 'karaokeEnabled', 'autoHide', 'hideOnFullscreen', 'hideOnLyricView']
+const boolKeys = ['enabled', 'showLogo', 'doubleClickToOpen', 'showTrackProgress', 'alwaysTwoLines', 'hideTranslation', 'songInfoOnly', 'boldText', 'karaokeEnabled', 'autoHide', 'hideOnFullscreen', 'hideOnLyricView']
 const passthrough = { inheritAttrs: false, setup(_props, { slots }) { return () => vue.h(vue.Fragment, null, slots.default?.()) } }
 const AnimatedDetails = { setup(_props, { slots }) { return () => vue.h('details', {}, [vue.h('summary', {}, slots.summary?.()), slots.default?.()]) } }
 const motionVue = { ...vue, Transition: passthrough, Teleport: passthrough }
@@ -232,7 +232,7 @@ test('both schemas clamp finite numbers and positions and validate enums, fonts 
   }
 })
 
-test('logo visibility saves while disabled and survives a later enable and restart', async () => {
+test('logo visibility and song progress save while disabled and survive a later enable and restart', async () => {
   let snapshot = null
   const writes = []
   const loaded = loadRendererStore({ get: async () => snapshot, set: async value => { snapshot = clone(value); writes.push(snapshot); return snapshot } })
@@ -241,16 +241,18 @@ test('logo visibility saves while disabled and survives a later enable and resta
   const view = loadView(store, { show: async () => ({ success: true }) })
   try {
     view.localSettings.islandLyrics.showLogo = false
+    view.localSettings.islandLyrics.showTrackProgress = true
     assert.equal(await view.flushEditableSettings(), true)
-    assert.deepEqual(writes.at(-1).islandLyrics, { ...islandDefaults, showLogo: false })
+    assert.deepEqual(writes.at(-1).islandLyrics, { ...islandDefaults, showLogo: false, showTrackProgress: true })
     view.localSettings.islandLyrics.enabled = true
     assert.equal(await view.flushEditableSettings(), true)
-    assert.deepEqual(writes.at(-1).islandLyrics, { ...islandDefaults, enabled: true, showLogo: false })
+    assert.deepEqual(writes.at(-1).islandLyrics, { ...islandDefaults, enabled: true, showLogo: false, showTrackProgress: true })
     assert.match(view.template, /localSettings\.islandLyrics/)
     assert.match(view.template, /before-action.*flushEditableSettings/)
     const reloaded = loadRendererStore({ get: async () => snapshot, set: async value => value })
     await reloaded.initSettings()
     assert.equal(reloaded.useSettingsStore().settings.islandLyrics.showLogo, false)
+    assert.equal(reloaded.useSettingsStore().settings.islandLyrics.showTrackProgress, true)
   } finally { view.dispose() }
 })
 
@@ -362,7 +364,7 @@ test('every visible setting edits its intended model field and preserves unrelat
     assert.equal(ui.preferences.value.idleHideSeconds, seconds)
     assert.equal(idleDelay.props.value, seconds)
   }
-  const toggles = { showLogo: 'logo', doubleClickToOpen: 'double-click-to-open', alwaysTwoLines: 'alwaysTwoLines', hideTranslation: 'hideTranslation', songInfoOnly: 'songInfoOnly', boldText: 'boldText', karaokeEnabled: 'karaokeEnabled', autoHide: 'auto-hide', hideOnFullscreen: 'hide-fullscreen', hideOnLyricView: 'hide-lyrics' }
+  const toggles = { showLogo: 'logo', doubleClickToOpen: 'double-click-to-open', showTrackProgress: 'track-progress', alwaysTwoLines: 'alwaysTwoLines', hideTranslation: 'hideTranslation', songInfoOnly: 'songInfoOnly', boldText: 'boldText', karaokeEnabled: 'karaokeEnabled', autoHide: 'auto-hide', hideOnFullscreen: 'hide-fullscreen', hideOnLyricView: 'hide-lyrics' }
   for (const [field, id] of Object.entries(toggles)) {
     const next = !islandDefaults[field]
     await ui.byId(`island-${id}`).props.onChange({ target: { checked: next } })

@@ -235,6 +235,10 @@ defineExpose({ close, panel })
 
 <style scoped>
 .dropdown-menu { position: fixed; z-index: 2147483646; display: flex; flex-direction: column; max-width: calc(100vw - 16px); padding: 6px; border: 1px solid color-mix(in srgb, var(--color-border) 80%, transparent); border-radius: 16px; background: var(--color-background-light); color: var(--color-text); box-shadow: var(--shadow-menu), 0 0 0 1px color-mix(in srgb, var(--color-primary) 4%, transparent); font: 13px/1.45 var(--font-family, system-ui, sans-serif); overflow: hidden; isolation: isolate; -webkit-app-region: no-drag; }
+.dropdown-menu:not([data-bk-theme-safety]) {
+  background: color-mix(in srgb, var(--color-background-light) var(--background-component-opacity, 100%), transparent);
+  backdrop-filter: var(--background-component-filter, none);
+}
 .dropdown-options { position: relative; min-height: 0; flex: 1 1 auto; overflow-y: auto; overscroll-behavior: contain; outline: none; scrollbar-width: thin; }
 .dropdown-highlight { position: absolute; top: 0; left: 0; border-radius: 10px; background: color-mix(in srgb, var(--color-primary) 11%, transparent); border: 1px solid color-mix(in srgb, var(--color-primary) 14%, transparent); pointer-events: none; opacity: 0; transition: transform 220ms cubic-bezier(.18,.8,.22,1), width 180ms ease, height 180ms ease, opacity 120ms ease; }
 .dropdown-highlight.is-visible { opacity: 1; }

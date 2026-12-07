@@ -268,12 +268,19 @@ function loadApp(electronAPI = {}, overrides = {}) {
     ...keyboardShortcuts,
     ...loadModule('src/utils/searchHistory.js', { localStorage }, ['normalizeSearchHistory', 'readSearchHistory', 'writeSearchHistory']),
     ...loadModule('src/utils/musicLibrary.js', { AbortController }, ['createMusicLibrary']),
+    ...loadModule('src/api/musicReads.js', { AbortController, localStorage },
+      ['prioritizeAccountMusicRead', 'resetAccountMusicReads', 'scheduleMusicRead']),
     libraryApi,
     librarySongKey: libraryMetadata.librarySongKey,
     findQueueSongIndex: libraryMetadata.findQueueSongIndex,
     ...loadModule('src/utils/musicSharing.js', { ...songMetadata, URL }, ['buildSongShareText']),
     navigator: { onLine: true },
     AbortController,
+    ...loadModule('electron/backgroundImage.mjs', {}, ['backgroundImageUrl']),
+    loadBackgroundSample: overrides.loadBackgroundSample || (async () => null),
+    setMainBackgroundVisible: overrides.setMainBackgroundVisible || (() => {}),
+    resolveTheme: overrides.resolveTheme || (() => ({ base: 'dark' })),
+    createWallpaperThemePatch: overrides.createWallpaperThemePatch,
     provide: (key, value) => provided.set(key, value),
     window: appWindow,
     ...cacheHelpers,
@@ -291,6 +298,7 @@ function loadApp(electronAPI = {}, overrides = {}) {
       settings,
       ready: vue.ref(Boolean(overrides.settingsReady)),
       defaults: () => ({ session: { playbackState: { isPlaying: false, currentTime: 0, duration: 0, volume: 80, playMode: 'loop' } } }),
+      updateSettings: overrides.updateSettings || (async patch => Object.assign(settings.custom, patch.custom)),
       getSessionSnapshot: overrides.getSessionSnapshot || (() => settings.session || {}),
       saveSessionSnapshot: overrides.saveSessionSnapshot || (async () => {}),
       flushPendingSettings: overrides.flushPendingSettings || (async () => {})
@@ -315,7 +323,7 @@ function loadApp(electronAPI = {}, overrides = {}) {
     selectedPlaylistData, getPageKey, rememberPageScroll, restorePageScroll, setInstallPreparation,
     playlistCacheState, musicLibrary, cacheTask: () => playlistCacheTask,
     handlePlay, handlePlayNext, handleShareSong, libraryNotice, handleSongDetails, detailsVisible, detailsSong, detailsPanelMounted,
-    handlePlaylistDirectoryChanged
+    handlePlaylistDirectoryChanged, mainBackgroundUrl, mainBackgroundVisible, setMainBackgroundLoaded
   })`, sandbox))
   return {
     ...app,
@@ -329,6 +337,98 @@ function loadApp(electronAPI = {}, overrides = {}) {
     }
   }
 }
+
+test('main wallpaper waits for its own generated theme and later manual selection is preserved', async () => {
+  const first = 'a'.repeat(64)
+  const second = 'b'.repeat(64)
+  const requests = new Map([[first, deferred()], [second, deferred()]])
+  const created = []
+  const sampledImages = []
+  let wallpaperVisible = false
+  const app = loadApp({}, {
+    settingsReady: true,
+    settings: { custom: { theme: 'dark', backgroundImage: first, backgroundPaletteEnabled: true } },
+    loadBackgroundSample: id => { sampledImages.push(id); return requests.get(id).promise },
+    createWallpaperThemePatch: (custom, id, sample) => {
+      created.push(sample.accent)
+      return { theme: 'wallpaper-two', backgroundThemeSource: id }
+    },
+    setMainBackgroundVisible: visible => { wallpaperVisible = visible }
+  })
+  const imageEvent = url => ({ currentTarget: { getAttribute: () => url } })
+  try {
+    const firstUrl = app.mainBackgroundUrl.value
+    app.setMainBackgroundLoaded(imageEvent(firstUrl), true)
+    await vue.nextTick()
+    assert.equal(app.mainBackgroundVisible.value, false)
+    app.settings.custom.backgroundImage = second
+    await vue.nextTick()
+    const secondUrl = app.mainBackgroundUrl.value
+    app.setMainBackgroundLoaded(imageEvent(firstUrl), true)
+    requests.get(second).resolve({ accent: '#123456' })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(app.mainBackgroundVisible.value, false)
+    app.setMainBackgroundLoaded(imageEvent(secondUrl), true)
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(app.mainBackgroundVisible.value, true)
+    assert.deepEqual(created, ['#123456'])
+    assert.equal(app.settings.custom.theme, 'wallpaper-two')
+    assert.equal(app.settings.custom.backgroundThemeSource, second)
+    requests.get(first).resolve({ accent: '#abcdef' })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.deepEqual(created, ['#123456'])
+    app.settings.custom.theme = 'light'
+    await vue.nextTick()
+    assert.equal(app.mainBackgroundVisible.value, true)
+    assert.equal(wallpaperVisible, true)
+    app.setMainBackgroundLoaded(imageEvent(secondUrl), false)
+    assert.equal(app.mainBackgroundVisible.value, false)
+    await vue.nextTick()
+    assert.equal(wallpaperVisible, false)
+    app.provided.get('reloadMainBackground')(second)
+    await vue.nextTick()
+    app.setMainBackgroundLoaded(imageEvent(secondUrl), true)
+    await vue.nextTick()
+    assert.equal(app.mainBackgroundVisible.value, true)
+    assert.equal(app.settings.custom.theme, 'light')
+    assert.deepEqual(sampledImages, [first, second])
+  } finally {
+    await app.dispose()
+  }
+})
+
+test('manual theme changes during wallpaper analysis win and consume that generation opportunity', async () => {
+  const backgroundImage = 'a'.repeat(64)
+  const sample = deferred()
+  const app = loadApp({}, {
+    settingsReady: true,
+    settings: { custom: { theme: 'dark', backgroundImage, backgroundPaletteEnabled: true } },
+    loadBackgroundSample: () => sample.promise,
+    createWallpaperThemePatch: () => assert.fail('An older wallpaper request cannot replace the manual theme')
+  })
+  try {
+    app.setMainBackgroundLoaded({ currentTarget: { getAttribute: () => app.mainBackgroundUrl.value } }, true)
+    await vue.nextTick()
+    app.settings.custom.theme = 'light'
+    sample.resolve({ accent: '#125634' })
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(app.settings.custom.backgroundThemeSource, backgroundImage)
+    assert.equal(app.settings.custom.theme, 'light')
+    assert.equal(app.mainBackgroundVisible.value, true)
+  } finally {
+    await app.dispose()
+  }
+})
+
+test('renderer keeps a legacy wallpaper manual and remembers explicit background color mode', async () => {
+  const backgroundImage = 'a'.repeat(64)
+  const legacy = loadStore({ get: async () => ({ custom: { backgroundImage } }) })
+  await legacy.initSettings()
+  assert.equal(legacy.useSettingsStore().settings.custom.backgroundPaletteEnabled, false)
+  const updated = loadStore({ get: async () => ({ custom: { backgroundImage, backgroundPaletteEnabled: true } }) })
+  await updated.initSettings()
+  assert.equal(updated.useSettingsStore().settings.custom.backgroundPaletteEnabled, true)
+})
 
 test('only committed searches enter persistent account history and blocked navigation does not create records', async t => {
   const stored = new Map()
@@ -2158,6 +2258,28 @@ test('failed directory reads recover on user refresh without readiness watchers 
     assert.equal(app.musicLibrary.state.favorites[0].hash, 'fresh')
     assert.equal(reads, 3)
   } finally { stop(); await app.dispose() }
+})
+
+test('a rate-limited startup favorites read also cools down a refresh from the favorites page', async () => {
+  const values = new Map([['kugou_token', 'token-a'], ['kugou_userid', 'A']])
+  let reads = 0
+  const app = loadApp({}, {
+    localStorage: { getItem: key => values.get(key) ?? null },
+    isLoggedIn: () => true,
+    getLoginInfo: () => ({ userInfo: { userid: 'A' } }),
+    getUserPlaylists: async () => ({ status: 1, data: { info: [{ id: 'favorites-a', listid: 7, is_favorite: 1, userid: 'A' }] } }),
+    libraryApi: { async getAllPlaylistTracks() {
+      reads++
+      throw Object.assign(new Error('rate limited'), { response: { status: 429, headers: { 'retry-after': '15' } } })
+    } }
+  })
+  try {
+    await app.fetchUserPlaylists()
+    await new Promise(resolve => setImmediate(resolve))
+    assert.equal(reads, 1)
+    await assert.rejects(app.musicLibrary.refreshFavorites({ retryDirectory: true }), { code: 'BK_READ_COOLDOWN' })
+    assert.equal(reads, 1)
+  } finally { await app.dispose() }
 })
 
 test('startup restores cached playlist entries before online directory validation and retains offline-only entries', async () => {

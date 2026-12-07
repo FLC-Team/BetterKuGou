@@ -22,7 +22,7 @@ async function restore() {
   const base = document.documentElement.dataset.themeBase === 'light' ? 'light' : 'dark'
   let release
   try {
-    previewThemePackage(createThemePackage({ custom: { theme: base } }))
+    const preview = previewThemePackage(createThemePackage({ custom: { theme: base } }), { hideBackground: true })
     release = await props.prepareRestore?.(base)
     if (disposed) return
     await updateSettings({ custom: { theme: base, backgroundImage: '' } })
@@ -30,7 +30,7 @@ async function restore() {
     release = null
     await finishRestore?.()
     if (!disposed) {
-      cancelThemePreview()
+      cancelThemePreview(preview)
       type.value = 'success'
       message.value = '已恢复内置外观，已安装主题仍可重新选择。'
     }

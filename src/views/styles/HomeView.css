@@ -32,11 +32,12 @@
 .featured-grid { display: grid; grid-template-columns: minmax(0, 1.85fr) minmax(0, 1fr); gap: 20px; }
 .daily-feature, .fm-feature { position: relative; overflow: hidden; border-radius: calc(var(--radius-lg) + 6px); text-align: left; color: var(--color-text); }
 .daily-feature {
+  --feature-surface: color-mix(in srgb, var(--color-primary) 7%, var(--color-background-light));
   min-height: 286px;
   display: flex;
   align-items: center;
   padding: 30px;
-  background: color-mix(in srgb, var(--color-primary) 7%, var(--color-background-light));
+  background: var(--feature-surface);
   isolation: isolate;
 }
 .feature-copy { position: relative; z-index: 2; display: flex; flex-direction: column; align-items: flex-start; width: 59%; }
@@ -71,7 +72,7 @@
 .sleeve-lettering > span { font-size: 6px; letter-spacing: 1.4px; }
 .sleeve-caption { position: absolute; bottom: 0; inset-inline: 0; display: flex; justify-content: space-between; padding: 7px 10px; font-size: 7px; letter-spacing: 1.4px; background: var(--color-text); color: var(--color-background); }
 
-.fm-feature { display: flex; flex-direction: column; align-items: stretch; padding: 26px; background: var(--color-background-light); border: 1px solid var(--color-border); }
+.fm-feature { --feature-surface: var(--color-background-light); display: flex; flex-direction: column; align-items: stretch; padding: 26px; background: var(--feature-surface); border: 1px solid var(--color-border); }
 .fm-feature > .feature-kicker { justify-content: space-between; color: var(--color-text-secondary); }
 .radio-live { width: 6px; height: 6px; border-radius: 50%; background: var(--color-primary); box-shadow: 0 0 0 4px var(--color-primary-light); }
 .fm-art { flex: 1; min-height: 110px; display: flex; align-items: center; justify-content: center; gap: 5px; padding: 20px 0; }
@@ -83,6 +84,22 @@
 .fm-arrow { display: grid; place-items: center; width: 38px; height: 38px; border: 1px solid var(--color-border); border-radius: 50%; font-size: var(--font-size-xl); transition: background var(--transition-fast), color var(--transition-fast), scale var(--ui-motion-fast) var(--ui-motion-ease); }
 .fm-feature:hover .fm-arrow { background: var(--color-text); color: var(--color-background); }
 .fm-status { margin-top: 18px; font-size: calc(var(--font-size-xs) - 2px); color: var(--color-text-secondary); }
+
+html[data-background-palette] .fm-feature { --feature-surface: var(--color-background-lighter); }
+html[data-background-component-opacity] :is(.daily-feature, .fm-feature) {
+  background: color-mix(in srgb, var(--feature-surface) var(--background-component-opacity), transparent);
+}
+html[data-background-component-blur] :is(.daily-feature, .fm-feature, .rank-item) { backdrop-filter: var(--background-component-filter); }
+html[data-background-palette] .record-sleeve {
+  background: linear-gradient(var(--bg-focus), var(--bg-focus)), var(--color-background-lighter);
+}
+html[data-background-palette] .round-play,
+html[data-background-palette] .record-label,
+html[data-background-palette] .sleeve-caption,
+html[data-background-palette] .fm-feature:hover .fm-arrow {
+  background: var(--color-primary-fill, var(--color-primary));
+  color: var(--color-on-primary);
+}
 
 .recommend-section, .rank-section { margin-top: 36px; }
 .section-header { gap: 20px; margin-bottom: 18px; }
@@ -122,6 +139,8 @@
 .rank-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px 24px; }
 .rank-item { display: flex; align-items: center; min-width: 0; gap: 16px; padding: 12px; border-radius: var(--radius-md); background: var(--color-background-light); color: var(--color-text); text-align: left; transition: background var(--transition-fast), scale var(--ui-motion-fast) var(--ui-motion-ease); }
 .rank-item:hover { background: var(--color-background-lighter); }
+html[data-background-component-opacity] .rank-item { background: color-mix(in srgb, var(--color-background-light) var(--background-component-opacity), transparent); }
+html[data-background-component-opacity] .rank-item:hover { background: color-mix(in srgb, var(--color-background-lighter) var(--background-component-opacity), transparent); }
 .rank-cover { position: relative; flex: 0 0 58px; height: 58px; overflow: hidden; border-radius: var(--radius-sm); display: grid; place-items: center; background: var(--color-primary-light); color: var(--color-primary); font-size: var(--font-size-2xl); font-weight: 600; }
 .rank-cover img { position: absolute; width: 100%; height: 100%; object-fit: cover; }
 .rank-info { flex: 1; min-width: 0; }

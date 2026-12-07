@@ -167,6 +167,95 @@ test('previous near-end restart defaults off and persists only explicit boolean 
   }
 })
 
+test('background palette defaults on for new images and preserves legacy and explicit settings', async () => {
+  const image = 'a'.repeat(64)
+  const fixture = createStore()
+  fixture.files.set(fixture.settingsPath, JSON.stringify({ custom: { backgroundImage: image } }))
+  await fixture.store.initSettingsStore(fixture.app)
+  assert.equal(fixture.store.getDefaultSettings().custom.backgroundPaletteEnabled, true)
+  assert.equal(fixture.store.getSettings().custom.backgroundPaletteEnabled, false)
+  await fixture.store.setSettings({ custom: { backgroundPaletteEnabled: true } })
+  await fixture.store.setSettings({ custom: { backgroundImage: '' } })
+  await fixture.store.setSettings({ custom: { backgroundImage: image } })
+  const reopened = createStore()
+  reopened.files.set(reopened.settingsPath, fixture.files.get(fixture.settingsPath))
+  await reopened.store.initSettingsStore(reopened.app)
+  assert.equal(reopened.store.getSettings().custom.backgroundPaletteEnabled, true)
+  await reopened.store.overwriteSettings({ custom: { backgroundImage: image, backgroundPaletteEnabled: 'true' } })
+  assert.equal(reopened.store.getSettings().custom.backgroundPaletteEnabled, false)
+})
+
+test('background theme source saves only managed image IDs and rolls back failed changes', async () => {
+  const first = 'a'.repeat(64)
+  const second = 'b'.repeat(64)
+  const fixture = createStore()
+  const { store, app, files, settingsPath } = fixture
+  files.set(settingsPath, JSON.stringify({ custom: { backgroundImage: first } }))
+  await store.initSettingsStore(app)
+  assert.equal(store.getDefaultSettings().custom.backgroundThemeSource, '')
+  assert.equal(store.getSettings().custom.backgroundThemeSource, '')
+  await store.setSettings({ custom: { backgroundThemeSource: first, backgroundPaletteEnabled: true } })
+  await store.setSettings({ custom: { backgroundImage: second } })
+  assert.equal(store.getSettings().custom.backgroundThemeSource, first)
+
+  fixture.setWriteHook(() => { throw new Error('background appearance write failed') })
+  await assert.rejects(store.setSettings({ custom: { backgroundThemeSource: second } }), /background appearance write failed/)
+  assert.equal(store.getSettings().custom.backgroundThemeSource, first)
+  fixture.setWriteHook(() => {})
+  await store.setSettings({ custom: { backgroundThemeSource: second } })
+  const reopened = createStore()
+  reopened.files.set(reopened.settingsPath, files.get(settingsPath))
+  await reopened.store.initSettingsStore(reopened.app)
+  assert.equal(reopened.store.getSettings().custom.backgroundThemeSource, second)
+  assert.equal(reopened.store.getSettings().custom.backgroundPaletteEnabled, true)
+
+  for (const backgroundThemeSource of [null, [], {}, true, '../background.webp', 'A'.repeat(64), second + '/']) {
+    const importPath = '/background-source-import.json'
+    files.set(importPath, JSON.stringify({ custom: { backgroundImage: second, backgroundThemeSource } }))
+    await store.importSettings(importPath)
+    assert.equal(store.getSettings().custom.backgroundThemeSource, '')
+    assert.equal(store.getSettings().custom.backgroundImage, second)
+  }
+})
+
+test('background effects use automatic defaults, preserve zero and survive partial saves and restart', async () => {
+  const defaults = { imageOpacity: null, componentOpacity: null, componentBlur: null }
+  const configured = { imageOpacity: 0, componentOpacity: 100, componentBlur: 40 }
+  const plain = value => JSON.parse(JSON.stringify(value))
+  const fixture = createStore()
+  const { store, app, files, settingsPath } = fixture
+  files.set(settingsPath, JSON.stringify({ custom: { backgroundImage: 'a'.repeat(64) } }))
+  await store.initSettingsStore(app)
+  assert.deepEqual(plain(store.getDefaultSettings().custom.backgroundEffects), defaults)
+  assert.deepEqual(plain(store.getSettings().custom.backgroundEffects), defaults)
+  for (const [key, value] of Object.entries(configured)) {
+    await store.setSettings({ custom: { backgroundEffects: { [key]: value } } })
+  }
+  const reopened = createStore()
+  reopened.files.set(reopened.settingsPath, files.get(settingsPath))
+  await reopened.store.initSettingsStore(reopened.app)
+  assert.deepEqual(plain(reopened.store.getSettings().custom.backgroundEffects), configured)
+  await store.setSettings({ custom: { backgroundEffects: { componentOpacity: null } } })
+  assert.deepEqual(plain(store.getSettings().custom.backgroundEffects), { ...configured, componentOpacity: null })
+
+  const rendererSource = fs.readFileSync(path.join(__dirname, '../src/stores/settingsStore.js'), 'utf8')
+  const start = rendererSource.indexOf('function normalizeBackgroundEffects(')
+  const end = rendererSource.indexOf('const baseDefaultSettings', start)
+  const normalize = vm.runInNewContext(rendererSource.slice(start, end) + '\nnormalizeBackgroundEffects')
+  const invalids = [
+    null, false, [], { imageOpacity: '0', componentOpacity: 50.5, componentBlur: 41 },
+    { imageOpacity: -1, componentOpacity: 101, componentBlur: -1, unused: 'discarded' }
+  ]
+  for (const backgroundEffects of invalids) {
+    const importPath = '/background-effects-import.json'
+    files.set(importPath, JSON.stringify({ custom: { backgroundEffects } }))
+    await store.importSettings(importPath)
+    assert.deepEqual(plain(store.getSettings().custom.backgroundEffects), defaults)
+    assert.deepEqual(plain(normalize(backgroundEffects)), defaults)
+  }
+  assert.deepEqual(plain(normalize(configured)), configured)
+})
+
 test('fullscreen appearance migrates, validates imports and keeps the two image references independent', async () => {
   const { store, app, files, settingsPath } = createStore()
   await store.initSettingsStore(app)

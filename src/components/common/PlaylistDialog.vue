@@ -152,10 +152,13 @@ function collect() { return run(async request => {
 </script>
 
 <style scoped>
-.playlist-dialog-mask { position:fixed; inset:0; z-index:15000; background:#0006; display:grid; place-items:center; padding:24px; backdrop-filter:blur(8px); }
+.playlist-dialog-mask { position:fixed; inset:0; z-index:15000; background:#0006; display:grid; place-items:center; padding:24px; backdrop-filter:var(--background-component-filter, blur(8px)); }
 .playlist-dialog { width:min(480px,100%); max-height:80vh; overflow:auto; padding:28px; border-radius:24px; background:var(--color-background-light); color:var(--color-text); box-shadow:0 24px 80px #0004; border:1px solid var(--color-border); }
+html[data-background-component-opacity] .playlist-dialog { background: color-mix(in srgb, var(--color-background-light) var(--background-component-opacity), transparent); }
 header { display:flex; justify-content:space-between; align-items:center; gap:20px; } h2 { margin:6px 0 24px; } .eyebrow { font-size:10px; letter-spacing:.18em; color:var(--color-text-secondary); }
 form,label { display:grid; gap:10px; } form { gap:22px; } input:not([type=checkbox]) { width:100%; padding:12px; border:1px solid var(--color-border); border-radius:10px; background:var(--color-background-lighter); color:inherit; box-sizing:border-box; }
 .privacy { display:flex; align-items:center; gap:10px; margin:18px 0; } button { padding:10px 16px; border:1px solid var(--color-border); border-radius:10px; color:inherit; background:var(--color-background-lighter); cursor:pointer; } button:disabled { opacity:.45; cursor:wait; } .primary { background:var(--color-primary); color:white; } .danger { color:var(--color-error,#c44); } .pending { color:var(--color-text-secondary); }
+html[data-background-palette] .primary { background: var(--color-primary-fill); color: var(--color-on-primary); }
+html[data-background-palette] .primary:hover:not(:disabled) { background: var(--color-primary-fill-hover); }
 .destinations { display:grid; gap:8px; max-height:45vh; overflow:auto; } .destinations button { display:flex; justify-content:space-between; text-align:left; }
 </style>

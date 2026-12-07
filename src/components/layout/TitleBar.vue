@@ -380,8 +380,14 @@ export default {
 
 <style scoped>
 .title-bar {
+  --titlebar-surface: var(--color-background);
+  --titlebar-surface-alpha: var(--background-component-opacity, 100%);
+  --titlebar-start: color-mix(in srgb, var(--color-primary) 5%, var(--titlebar-surface));
+  --search-suggestion-surface: var(--color-background);
   height: var(--titlebar-height);
-  background: linear-gradient(110deg, color-mix(in srgb, var(--color-primary) 5%, var(--color-background)), var(--color-background) 48%);
+  background: linear-gradient(110deg,
+    color-mix(in srgb, var(--titlebar-start) var(--titlebar-surface-alpha), transparent),
+    color-mix(in srgb, var(--titlebar-surface) var(--titlebar-surface-alpha), transparent) 48%);
   border-bottom: 1px solid color-mix(in srgb, var(--color-border) 55%, transparent);
   backdrop-filter: blur(10px);
   display: grid;
@@ -393,6 +399,22 @@ export default {
   position: relative;
   z-index: 9997;
   transition: background 0.3s ease, border-color 0.3s ease;
+}
+
+html[data-background-palette] .title-bar {
+  --titlebar-surface: var(--titlebar-bg);
+  --search-suggestion-surface: var(--bg-menu);
+}
+
+/* Keep anchored menus out of the title bar's backdrop root when blur is customized. */
+html[data-background-component-blur] .title-bar:not(.lyric-mode) { backdrop-filter: none; }
+html[data-background-component-blur] .title-bar:not(.lyric-mode)::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  pointer-events: none;
+  backdrop-filter: var(--background-component-filter, none);
 }
 
 /* 歌词模式：完全透明 */
@@ -407,6 +429,11 @@ export default {
 .title-bar.lyric-mode .search-container {
   /* 全屏歌词时完全隐藏搜索框，避免遮挡与误触 */
   pointer-events: none;
+}
+
+html[data-background-palette] .title-bar.lyric-mode .window-controls {
+  background: var(--bg-menu);
+  border-radius: var(--radius-sm);
 }
 
 .title-bar.lyric-mode .logo-container {
@@ -480,7 +507,7 @@ export default {
   -webkit-app-region: no-drag;
 }
 
-.search-suggestions { position:absolute; top:calc(100% + 10px); left:0; right:0; max-height:min(480px,70vh); overflow:auto; background:var(--color-background); border:1px solid var(--color-border); border-radius:16px; box-shadow:0 12px 38px #0002; padding:12px; font-size:12px; color:var(--color-text); }
+.search-suggestions { position:absolute; top:calc(100% + 10px); left:0; right:0; max-height:min(480px,70vh); overflow:auto; background:color-mix(in srgb, var(--search-suggestion-surface) var(--background-component-opacity, 100%), transparent); backdrop-filter:var(--background-component-filter, none); border:1px solid var(--color-border); border-radius:16px; box-shadow:0 12px 38px #0002; padding:12px; font-size:12px; color:var(--color-text); }
 .suggestion-heading { display:flex; align-items:center; justify-content:space-between; gap:12px; padding:3px 5px 10px; color:var(--color-text-secondary); }
 .suggestion-heading strong { font-size:11px; font-weight:500; }
 .suggestion-controls { display:flex; align-items:center; gap:8px; }
@@ -516,6 +543,12 @@ export default {
   background: var(--color-background-light);
   border-color: color-mix(in srgb, var(--color-primary) 55%, var(--color-border));
   box-shadow: 0 0 0 3px var(--color-primary-light);
+}
+
+html[data-background-palette] .search-box { background: var(--color-background-light); }
+html[data-background-palette] .search-box:is(:hover, :focus-within) { background: var(--color-background-lighter); }
+html[data-background-palette] .search-suggestions [role=option]:is(:hover, [aria-selected=true]) {
+  background: var(--color-background-lighter);
 }
 
 .search-box input {
@@ -645,6 +678,7 @@ export default {
   transform: scale(1.2);
   filter: var(--titlebar-close-icon-filter);
 }
+html[data-background-palette] .control-btn.close:hover .icon { filter: brightness(0); }
 
 /* 登录按钮样式 */
 .login-btn {

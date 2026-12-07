@@ -697,7 +697,7 @@ export default {
 }
 
 .captcha-btn:hover:not(:disabled) {
-  background: var(--color-primary);
+  background: var(--color-primary-fill, var(--color-primary));
   border-color: var(--color-primary);
   color: var(--text-white);
 }
@@ -711,7 +711,7 @@ export default {
   width: 100%;
   margin-top: var(--spacing-lg);
   padding: var(--spacing-md);
-  background: var(--color-primary);
+  background: var(--color-primary-fill, var(--color-primary));
   border: none;
   border-radius: var(--radius-md);
   color: white;
@@ -722,14 +722,17 @@ export default {
   transition: all var(--transition-base);
 }
 
+html[data-background-palette] .login-submit,
+html[data-background-palette] .captcha-btn:hover:not(:disabled) { color: var(--color-on-primary); }
+
 .login-submit:hover:not(:disabled) {
-  background: var(--color-primary-hover);
+  background: var(--color-primary-fill-hover, var(--color-primary-hover));
   transform: translateY(-1px);
   box-shadow: var(--shadow-md);
 }
 
 .login-submit:active:not(:disabled) {
-  background: var(--color-primary-active);
+  background: var(--color-primary-fill-active, var(--color-primary-active));
   transform: translateY(0);
 }
 

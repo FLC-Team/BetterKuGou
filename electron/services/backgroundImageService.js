@@ -25,6 +25,14 @@ async function createBackgroundImageService(userDataPath, logger) {
     }
   }
 
+  /** Return a bounded copy of a managed image for origin-clean sampling in Chromium. */
+  async function readForSampling(value) {
+    const id = normalizeBackgroundImageId(value)
+    if (!id) return null
+    const buffer = await readImage(id)
+    return buffer ? new Uint8Array(buffer) : null
+  }
+
   /** Publish a bounded WebP snapshot atomically before a setting can refer to it. */
   async function store(bytes) {
     if (!(bytes instanceof Uint8Array) || bytes.byteLength > MAX_BACKGROUND_IMAGE_BYTES) {
@@ -76,7 +84,7 @@ async function createBackgroundImageService(userDataPath, logger) {
     }
   }
 
-  return { store, handleRequest }
+  return { store, handleRequest, readForSampling }
 }
 
 module.exports = { createBackgroundImageService }

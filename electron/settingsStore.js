@@ -141,6 +141,17 @@ function normalizeBackgroundImageId(value) {
   return typeof value === 'string' && /^[a-f0-9]{64}$/.test(value) ? value : ''
 }
 
+/** Null lets each visual effect use its automatic or theme default. */
+function normalizeBackgroundEffects(raw) {
+  const effects = Object.prototype.toString.call(raw) === '[object Object]' ? raw : {}
+  const integer = (value, max) => Number.isInteger(value) && value >= 0 && value <= max ? value : null
+  return {
+    imageOpacity: integer(effects.imageOpacity, 100),
+    componentOpacity: integer(effects.componentOpacity, 100),
+    componentBlur: integer(effects.componentBlur, 40)
+  }
+}
+
 /** 补全灵动岛偏好并过滤非法导入值；窗口位置使用 DIP，视觉参数不接收字符串数值。 */
 function normalizeIslandLyrics(value) {
   const island = value && typeof value === 'object' && !Array.isArray(value) ? value : {}
@@ -156,6 +167,7 @@ function normalizeIslandLyrics(value) {
     enabled: bool('enabled', false),
     showLogo: bool('showLogo', true),
     mode: ['mainland', 'floating'].includes(island.mode) ? island.mode : 'mainland',
+    showTrackProgress: bool('showTrackProgress', false),
     displayId: plainText(island.displayId) && island.displayId.trim() ? island.displayId.trim() : 'primary',
     position,
     alwaysTwoLines: bool('alwaysTwoLines', false),
@@ -260,6 +272,11 @@ function ensureSchema(settings) {
   normalized.taskbarLyrics = normalizeTaskbarLyrics(normalized.taskbarLyrics)
   if (!isPlainObject(normalized.custom)) normalized.custom = cloneDeep(defaultsCache.custom)
   normalized.custom.backgroundImage = normalizeBackgroundImageId(normalized.custom.backgroundImage)
+  normalized.custom.backgroundThemeSource = normalizeBackgroundImageId(normalized.custom.backgroundThemeSource)
+  const backgroundPaletteEnabled = settings?.custom?.backgroundPaletteEnabled
+  normalized.custom.backgroundPaletteEnabled = typeof backgroundPaletteEnabled === 'boolean'
+    ? backgroundPaletteEnabled : !normalized.custom.backgroundImage
+  normalized.custom.backgroundEffects = normalizeBackgroundEffects(normalized.custom.backgroundEffects)
   normalized.audioEffects = normalizeAudioEffects(normalized.audioEffects)
   if (!isPlainObject(normalized.software)) normalized.software = cloneDeep(defaultsCache.software)
   normalized.software.telemetryEnabled = normalized.software.telemetryEnabled === true
@@ -368,6 +385,9 @@ function createDefaults(app) {
       theme: 'dark',
       themePackages: [],
       backgroundImage: '',
+      backgroundThemeSource: '',
+      backgroundPaletteEnabled: true,
+      backgroundEffects: normalizeBackgroundEffects(),
       customTheme: {
         primary: '#667eea',
         hover: '#764ba2',

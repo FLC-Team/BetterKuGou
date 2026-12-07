@@ -2005,6 +2005,34 @@ test('navigation skips unavailable songs without a fixed retry delay', async t =
   }
 })
 
+test('a playback gateway reset stops navigation on the requested song and allows a manual retry', async t => {
+  const calls = []
+  let gatewayAvailable = false
+  const { player, audio } = createPlayer(t, {
+    getSongUrl: async hash => {
+      calls.push(hash)
+      if (hash === 'B' && !gatewayAvailable) {
+        throw Object.assign(new Error('bad gateway'), { response: { status: 502,
+          data: { error_code: 'UPSTREAM_CONNECTION_RESET', msg: '酷狗取址连接中断，请重试' } } })
+      }
+      return { status: 1, url: `https://example.test/${hash}.mp3` }
+    }
+  })
+  player.playlist = ['A', 'B', 'C'].map(song)
+  assert.equal(await player.requestSong(player.playlist[0]), true)
+  assert.equal(await player.playNext(), false)
+  assert.deepEqual(calls, ['A', 'B'])
+  assert.equal(player.currentSong.hash, 'A')
+  assert.equal(audio.src, 'https://example.test/A.mp3')
+  assert.equal(player.failedSong.hash, 'B')
+  assert.match(player.songLoadError, /酷狗取址连接中断/)
+
+  gatewayAvailable = true
+  assert.equal(await player.retrySongLoad(), true)
+  assert.equal(player.currentSong.hash, 'B')
+  assert.deepEqual(calls, ['A', 'B', 'B'])
+})
+
 test('a superseded first playback clears its source if the next selection also fails', async t => {
   const playback = deferred()
   const { player, audio } = createPlayer(t, {
@@ -2182,18 +2210,35 @@ test('track transitions commit with the new song only after its URL and playback
   assert.deepEqual(emitted.filter(event => event.name === 'song-changed').map(event => event.value.hash), ['B'])
 })
 
-test('a one-song loop restarts ended audio without fetching the same URL', async t => {
+test('a one-song loop reports natural and manual restarts without fetching the same URL', async t => {
   let requests = 0
-  const { player, audio } = createPlayer(t, { getSongUrl: async () => { requests++; return { status: 1, url: 'https://example.test/A.mp3' } } })
+  const { player, audio, sandbox } = createPlayer(t, { getSongUrl: async () => { requests++; return { status: 1, url: 'https://example.test/A.mp3' } } })
+  const instances = []
+  sandbox.window.electronAPI = { updateTrack: (track, instance) => {
+    if (track) instances.push({ trackId: track.trackId, ...instance })
+  } }
   player.playlist = [song('A')]
   await player.loadSong(player.playlist[0])
   audio.ended = true
   audio.paused = true
   audio.currentTime = audio.duration
-  await player.playNext()
+  player.handleEnded({ type: 'ended', target: player.getActiveAudio() })
+  await flush()
   assert.equal(audio.currentTime, 0)
   assert.equal(audio.playCount, 2)
+
+  audio.ended = true
+  audio.paused = true
+  audio.currentTime = audio.duration
+  await player.playNext()
+  assert.equal(audio.currentTime, 0)
+  assert.equal(audio.playCount, 3)
   assert.equal(requests, 1)
+  assert.deepEqual(instances, [
+    { trackId: 'A', id: 1, natural: false },
+    { trackId: 'A', id: 2, natural: true },
+    { trackId: 'A', id: 3, natural: false }
+  ])
 })
 
 test('previous restarts the confirmed source in the final ten seconds across modes and pause states', async t => {
@@ -4429,6 +4474,23 @@ test('only network failures may use a different cached quality and the actual qu
   }
 })
 
+test('structured playback transport failures use the same offline fallback as network errors', async t => {
+  for (const [status, code] of [[502, 'UPSTREAM_CONNECTION_RESET'], [502, 'UPSTREAM_NETWORK_ERROR'],
+    [504, 'UPSTREAM_TIMEOUT'], [429, 'UPSTREAM_RATE_LIMITED']]) {
+    const reads = []
+    const { player, audio, sandbox } = createPlayer(t, {
+      getSongUrl: async () => { throw Object.assign(new Error(code), { response: { status, data: { error_code: code } } }) }
+    })
+    sandbox.window.electronAPI = { playlistCache: {
+      getSource: async request => { reads.push(request.allowFallback); return request.allowFallback ? cachedSource(request.hash) : null },
+      releaseSource: async () => {}, readLyrics: async () => null
+    } }
+    assert.equal(await player.requestSong(song('A'), 'select', { quality: 'flac' }), true, code)
+    assert.equal(audio.src, 'bk-cache://media/A-128')
+    assert.deepEqual(reads, [false, true])
+  }
+})
+
 test('cached candidate failure restores the old lease and successful replacement releases it only after confirmation', async t => {
   const releases = []
   const { player, audio, sandbox } = createPlayer(t, {
@@ -5396,7 +5458,11 @@ test('latest queued selection followed by pause stays paused when a superseded r
 test('ready-next automatic overlap and the outgoing ended event advance only once', async t => {
   const store = qualityStore()
   Object.assign(store.settings.playback, { preloadNextTrack: true, smoothTrackSwitch: true })
-  const { player } = createPlayer(t, { useSettingsStore: () => store })
+  const { player, sandbox } = createPlayer(t, { useSettingsStore: () => store })
+  const instances = []
+  sandbox.window.electronAPI = { updateTrack: (track, instance) => {
+    if (track) instances.push({ trackId: track.trackId, ...instance })
+  } }
   player.playlist = ['A', 'B', 'C'].map(song)
   await player.requestSong(player.playlist[0])
   await flush()
@@ -5410,6 +5476,10 @@ test('ready-next automatic overlap and the outgoing ended event advance only onc
   assert.equal(player.trackTransition, 'auto')
   player.handleEnded({ target: old })
   assert.equal(player.currentSong.hash, 'B')
+  assert.deepEqual(instances, [
+    { trackId: 'A', id: 1, natural: false },
+    { trackId: 'B', id: 2, natural: true }
+  ])
 })
 
 test('confirmed trailing silence repeats a single song without another audio source', async t => {

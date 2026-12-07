@@ -149,7 +149,22 @@ export default {
 .volume-slider.is-muted { --slider-fill: color-mix(in srgb, var(--volume-fill-color) 35%, var(--volume-track-color)); }
 .volume-control-lyric { color: var(--lyric-text-secondary); --volume-slider-width: 62px; --volume-track-color: var(--lyric-track); --volume-fill-color: var(--lyric-text); }
 .volume-control-lyric .volume-button:hover, .volume-control-lyric .volume-value:hover { color: var(--lyric-text); background: var(--lyric-hover); }
-.volume-editor { position: fixed; z-index: 11000; box-sizing: border-box; width: 220px; max-width: calc(100vw - 16px); padding: 14px; border: 1px solid var(--color-border); border-radius: var(--radius-md); background: var(--color-background-light); color: var(--color-text); box-shadow: var(--shadow-playlist); font-size: 13px; -webkit-app-region: no-drag; }
+.volume-editor {
+  position: fixed;
+  z-index: 11000;
+  box-sizing: border-box;
+  width: 220px;
+  max-width: calc(100vw - 16px);
+  padding: 14px;
+  border: 1px solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: color-mix(in srgb, var(--color-background-light) var(--background-component-opacity, 100%), transparent);
+  backdrop-filter: var(--background-component-filter, none);
+  color: var(--color-text);
+  box-shadow: var(--shadow-playlist);
+  font-size: 13px;
+  -webkit-app-region: no-drag;
+}
 .volume-field { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
 .volume-input-wrap { display: flex; align-items: center; gap: 6px; }
 .volume-input-wrap input { width: 72px; padding: 6px; border: 1px solid var(--color-border); border-radius: var(--radius-sm); background: var(--color-background); color: var(--color-text); font: inherit; }
@@ -157,7 +172,7 @@ export default {
 .volume-editor button:hover { background: var(--bg-hover); }
 .volume-editor button:active { scale: .96; }
 .volume-editor button:focus-visible, .volume-input-wrap input:focus-visible { outline: 2px solid var(--color-primary); outline-offset: 2px; }
-.volume-editor .volume-confirm { background: var(--color-primary); color: var(--color-on-primary, #fff); }
+.volume-editor .volume-confirm { background: var(--color-primary-fill, var(--color-primary)); color: var(--color-on-primary, #fff); }
 .volume-editor-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 12px; }
 .volume-editor-enter-active, .volume-editor-leave-active { transition: opacity .16s ease, translate .16s ease; }
 .volume-editor-enter-from, .volume-editor-leave-to { opacity: 0; translate: 0 4px; }

@@ -152,7 +152,7 @@ export default {
     isCurrentDailyRequest() {
       return !this.isDisposed && this.requestIdentity === getAccountIdentity()
     },
-    // 同一天重用缓存；跨日激活刷新，旧日请求未结束时合并为一次后续刷新。
+    // 与首页共用当天请求；跨日切回时合并为一次后续刷新。
     async loadData() {
       if (!this.isCurrentDailyRequest()) return
       if (this.selectedHistory) return this.loadHistoricalData()
@@ -166,8 +166,8 @@ export default {
         this.loading = true
         this.error = null
         this.lastLoadedDate = today
-        const response = await getEverydayRecommend()
-        if (!this.isCurrentDailyRequest() || requestId !== this.dailyRequestId) return
+        const response = await getEverydayRecommend({ priority: 'interactive' })
+        if (!this.isCurrentDailyRequest() || requestId !== this.dailyRequestId || today !== new Date().toDateString()) return
         logger.trace('DailyRecommendView', '每日推荐响应:', response)
         
         if (response.status === 1 && response.data) {
@@ -178,8 +178,12 @@ export default {
         }
       } catch (error) {
         if (!this.isCurrentDailyRequest() || requestId !== this.dailyRequestId) return
-        logger.error('DailyRecommendView', '加载每日推荐失败:', error)
-        this.error = '加载失败，请重试'
+        if (error?.code === 'BK_READ_COOLDOWN') {
+          this.error = error.message || '请求暂时受限，请稍后重试'
+        } else if (error?.code !== 'ERR_CANCELED') {
+          logger.error('DailyRecommendView', '加载每日推荐失败:', error)
+          this.error = '加载失败，请重试'
+        }
       } finally {
         if (this.isCurrentDailyRequest() && requestId === this.dailyRequestId) {
           this.loading = false

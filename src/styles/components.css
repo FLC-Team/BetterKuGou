@@ -20,16 +20,16 @@
 }
 
 .btn-primary {
-  background-color: var(--color-primary);
+  background-color: var(--color-primary-fill, var(--color-primary));
   color: var(--color-on-primary);
 }
 
 .btn-primary:hover:not(:disabled) {
-  background-color: var(--color-primary-hover);
+  background-color: var(--color-primary-fill-hover, var(--color-primary-hover));
 }
 
 .btn-primary:active:not(:disabled) {
-  background-color: var(--color-primary-active);
+  background-color: var(--color-primary-fill-active, var(--color-primary-active));
 }
 
 .btn-secondary {

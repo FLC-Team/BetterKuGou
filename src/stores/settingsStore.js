@@ -75,6 +75,17 @@ function normalizeBackgroundImageId(value) {
   return typeof value === 'string' && /^[a-f0-9]{64}$/.test(value) ? value : ''
 }
 
+/** Null lets each visual effect use its automatic or theme default. */
+function normalizeBackgroundEffects(raw) {
+  const effects = Object.prototype.toString.call(raw) === '[object Object]' ? raw : {}
+  const integer = (value, max) => Number.isInteger(value) && value >= 0 && value <= max ? value : null
+  return {
+    imageOpacity: integer(effects.imageOpacity, 100),
+    componentOpacity: integer(effects.componentOpacity, 100),
+    componentBlur: integer(effects.componentBlur, 40)
+  }
+}
+
 const baseDefaultSettings = Object.freeze({
   schemaVersion: CURRENT_SCHEMA_VERSION,
   playback: {
@@ -113,6 +124,9 @@ const baseDefaultSettings = Object.freeze({
     theme: 'dark',
     themePackages: [],
     backgroundImage: '',
+    backgroundThemeSource: '',
+    backgroundPaletteEnabled: true,
+    backgroundEffects: normalizeBackgroundEffects(),
     customTheme: {
       primary: '#667eea',
       hover: '#764ba2',
@@ -202,6 +216,10 @@ async function resolvePathDefaults(settings, paths) {
 }
 
 function applySettings(newSettings, { notify = true } = {}) {
+  if (Object.prototype.toString.call(newSettings.custom) === '[object Object]') {
+    newSettings.custom.backgroundThemeSource = normalizeBackgroundImageId(newSettings.custom.backgroundThemeSource)
+    newSettings.custom.backgroundEffects = normalizeBackgroundEffects(newSettings.custom.backgroundEffects)
+  }
   replaceReactive(state.settings, newSettings)
   applyTheme(state.settings)
   if (notify) {
@@ -348,6 +366,7 @@ function normalizeIslandLyrics(value) {
     showLogo: bool('showLogo', true),
     doubleClickToOpen: bool('doubleClickToOpen', true),
     mode: ['mainland', 'floating'].includes(island.mode) ? island.mode : 'mainland',
+    showTrackProgress: bool('showTrackProgress', false),
     displayId: plainText(island.displayId) && island.displayId.trim() ? island.displayId.trim() : 'primary',
     position,
     alwaysTwoLines: bool('alwaysTwoLines', false),
@@ -447,6 +466,11 @@ function migrateSettings(rawSettings, defaults) {
   normalized.taskbarLyrics = normalizeTaskbarLyrics(normalized.taskbarLyrics)
   if (!normalized.custom || typeof normalized.custom !== 'object' || Array.isArray(normalized.custom)) normalized.custom = cloneDeep(defaults.custom)
   normalized.custom.backgroundImage = normalizeBackgroundImageId(normalized.custom.backgroundImage)
+  normalized.custom.backgroundThemeSource = normalizeBackgroundImageId(normalized.custom.backgroundThemeSource)
+  const backgroundPaletteEnabled = rawSettings.custom?.backgroundPaletteEnabled
+  normalized.custom.backgroundPaletteEnabled = typeof backgroundPaletteEnabled === 'boolean'
+    ? backgroundPaletteEnabled : !normalized.custom.backgroundImage
+  normalized.custom.backgroundEffects = normalizeBackgroundEffects(normalized.custom.backgroundEffects)
   if (!normalized.software || typeof normalized.software !== 'object' || Array.isArray(normalized.software)) normalized.software = cloneDeep(defaults.software)
   normalized.software.telemetryEnabled = normalized.software.telemetryEnabled === true
   normalized.software.minimizeToTray = normalized.software.minimizeToTray === true
@@ -521,6 +545,16 @@ async function updateSettings(patch, { merge = true, persist = true } = {}) {
     mergeDeep(state.settings, cloned)
   } else {
     replaceReactive(state.settings, cloned)
+  }
+  const custom = state.settings.custom
+  if (Object.prototype.toString.call(custom) === '[object Object]') {
+    if (!merge || Object.hasOwn(cloned.custom ?? {}, 'backgroundThemeSource')) {
+      custom.backgroundThemeSource = normalizeBackgroundImageId(custom.backgroundThemeSource)
+      cloned.custom.backgroundThemeSource = custom.backgroundThemeSource
+    }
+    if (!merge || Object.hasOwn(cloned.custom ?? {}, 'backgroundEffects')) {
+      custom.backgroundEffects = normalizeBackgroundEffects(custom.backgroundEffects)
+    }
   }
   mutationVersion += 1
   pendingMutations.push({ version: mutationVersion, patch: cloned, merge })

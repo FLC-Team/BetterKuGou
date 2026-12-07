@@ -27,15 +27,22 @@ test('managed backgrounds publish atomically, persist and serve only bounded ima
   assert.equal(response.headers.get('content-type'), 'image/webp')
   assert.equal(response.headers.get('access-control-allow-origin'), null)
   assert.deepEqual(Buffer.from(await response.arrayBuffer()), pixel)
+  const sampleBytes = await restarted.readForSampling(id)
+  assert.deepEqual(sampleBytes, new Uint8Array(pixel))
+  assert.equal(sampleBytes.buffer.byteLength, pixel.byteLength)
 
   for (const value of ['../settings.json', 'file:///settings.json', 'a'.repeat(63), id + '/']) {
     assert.equal(normalizeBackgroundImageId(value), '')
     assert.equal(backgroundImageUrl(value), '')
+    assert.equal(await restarted.readForSampling(value), null)
   }
   for (const value of [`${url}?path=settings.json`, 'bk-background://image/../settings.json', 'bk-background://image/' + '0'.repeat(64)]) {
     assert.equal((await restarted.handleRequest(new Request(value))).status, 404)
   }
   assert.equal((await restarted.handleRequest(new Request(url, { method: 'POST' }))).status, 405)
+  assert.equal(await restarted.readForSampling('0'.repeat(64)), null)
+  await fs.writeFile(path.join(root, 'background-images', `${id}.webp`), 'broken file')
+  assert.equal(await restarted.readForSampling(id), null)
   await assert.rejects(service.store(Buffer.from('image/svg+xml')), /格式或大小/)
   await assert.rejects(service.store(new Uint8Array(MAX_BACKGROUND_IMAGE_BYTES + 1)), /格式或大小/)
 })

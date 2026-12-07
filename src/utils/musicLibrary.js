@@ -4,7 +4,8 @@
  */
 export function createMusicLibrary({ api, getDirectory, getIdentity, isOnline = () => true,
   onFavorites = () => {}, onPlaylistChanged = () => {}, offlineCache, getFavoriteBinding = () => null,
-  saveFavoriteBinding = () => {}, reactive = value => value }) {
+  saveFavoriteBinding = () => {}, reactive = value => value,
+  scheduleFavoriteRefresh = run => run(), prioritizeFavoriteRefresh = () => {} }) {
   const state = reactive({ favorites: [], resource: null, loaded: false, loading: false,
     offlineSnapshot: false, error: '', pending: {}, revision: 0, playlistRevisions: {}, favoriteCandidates: [] })
   let generation = 0
@@ -88,14 +89,22 @@ export function createMusicLibrary({ api, getDirectory, getIdentity, isOnline = 
     return songs
   }
   /** 显式刷新可重试失败目录；自动读取默认只报告错误，防就绪通知形成重试循环。 */
-  function refreshFavorites({ retryDirectory = false } = {}) {
-    if (refreshTask) return refreshTask
+  function refreshFavorites({ retryDirectory = false, priority = 'interactive' } = {}) {
+    if (refreshTask) {
+      if (priority === 'interactive') prioritizeFavoriteRefresh()
+      return refreshTask
+    }
     const scope = capture()
     if (!scope.userId || !scope.token) return Promise.resolve([])
     state.loading = true
     state.error = ''
-    // Reads share the mutation queue: a slow UI refresh must never publish a pre-write snapshot.
-    const task = serializeFavorites(() => { requireCurrent(scope); return readFavorites(scope, { retryDirectory }) }).catch(error => {
+    // Wait for a background slot before taking the mutation queue, then serialize the actual read with writes.
+    const read = () => serializeFavorites(() => {
+      requireCurrent(scope)
+      if (priority === 'background' && confirmedFavorites && state.loaded) return state.favorites
+      return readFavorites(scope, { retryDirectory })
+    })
+    const task = scheduleFavoriteRefresh(read, priority).catch(error => {
       if (current(scope)) {
         state.loaded = false
         state.error = error.message || '收藏读取失败，请重试'

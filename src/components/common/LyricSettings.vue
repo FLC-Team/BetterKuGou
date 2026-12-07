@@ -102,7 +102,7 @@ defineExpose({ prepareLeave: () => libraryPanel.value?.prepareLeave?.() ?? true 
 .lyric-switch input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
 .lyric-switch span { display: block; width: 100%; height: 100%; border-radius: 22px; border: 1px solid var(--color-border); background: var(--color-background-lighter); pointer-events: none; transition: background-color .18s ease; }
 .lyric-switch span::after { content: ''; position: absolute; width: 14px; height: 14px; left: 4px; top: 4px; border-radius: 50%; background: var(--color-text-secondary); transition: transform .18s ease, background-color .18s ease; }
-.lyric-switch input:checked + span { background: var(--color-primary); border-color: transparent; }
+.lyric-switch input:checked + span { background: var(--color-primary-fill, var(--color-primary)); border-color: transparent; }
 .lyric-switch input:checked + span::after { transform: translateX(15px); background: var(--color-on-primary); }
 .lyric-switch input:focus-visible + span { outline: 2px solid var(--color-primary); outline-offset: 3px; }
 .lyric-switch input:disabled { cursor: default; }

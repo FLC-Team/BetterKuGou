@@ -2,6 +2,7 @@
 import axios from 'axios'
 import { logger } from '../utils/logger.js'
 import { getSongArtists, getSongSearchKeyword } from '../utils/songMetadata.js'
+import { scheduleMusicRead } from './musicReads.js'
 
 // API 基础地址
 const API_BASE_URL = 'http://localhost:6500'
@@ -16,6 +17,7 @@ const isAuthExpiredPayload = (payload) => {
 }
 
 const notifyAuthExpired = (config) => {
+  if (config?.skipKugouAuth) return
   const identity = config && requestIdentities.get(config)
   if (identity && (identity.token !== localStorage.getItem('kugou_token') ||
       identity.userId !== localStorage.getItem('kugou_userid'))) return
@@ -41,6 +43,7 @@ export const apiClient = axios.create({
 // 请求拦截器
 apiClient.interceptors.request.use(
   (config) => {
+    if (config.skipKugouAuth) return config
     // 只为部分 API 添加 token 和 userid 参数
     // 对于需要完整认证的 API（如 getSongUrl），会在函数内部单独处理
     const token = localStorage.getItem('kugou_token')
@@ -100,16 +103,21 @@ export const getPersonalFM = () => {
  * 获取每日推荐歌曲
  * @returns {Promise}
  */
-export const getEverydayRecommend = () => {
-  return apiClient.post('/everyday/recommend')
+export const getEverydayRecommend = ({ priority = 'interactive' } = {}) => {
+  const route = '/everyday/recommend'
+  const day = new Date().toDateString()
+  return scheduleMusicRead(route, (signal, libraryIdentity) => apiClient.post(route, undefined, { signal, libraryIdentity }),
+    { priority, key: `daily:${day}`, day })
 }
 
 /**
  * 获取排行榜列表
  * @returns {Promise}
  */
-export const getRankList = () => {
-  return apiClient.get('/rank/list')
+export const getRankList = ({ priority = 'interactive' } = {}) => {
+  const route = '/rank/list'
+  return scheduleMusicRead(route, () => apiClient.get(route, { skipKugouAuth: true, withCredentials: false }),
+    { priority, key: route, publicRead: true })
 }
 
 /**
@@ -138,10 +146,10 @@ export const getRankSongs = (rankid, page = 1, pagesize = 100, options = {}) => 
  * @param {string} album_audio_id - 歌曲 ID，多个用逗号分隔
  * @returns {Promise}
  */
-export const getAIRecommend = (album_audio_id) => {
-  return apiClient.post('/ai/recommend', {
-    album_audio_id
-  })
+export const getAIRecommend = (album_audio_id, { priority = 'interactive', shouldStart } = {}) => {
+  const route = '/ai/recommend'
+  return scheduleMusicRead(route, (signal, libraryIdentity) => apiClient.post(route, { album_audio_id }, { signal, libraryIdentity }),
+    { priority, key: `${route}:${album_audio_id}`, shouldStart })
 }
 
 /**

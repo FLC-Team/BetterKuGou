@@ -13,7 +13,7 @@
   overscroll-behavior: contain;
   color: var(--color-text);
   background: color-mix(in srgb, var(--color-background) 65%, transparent);
-  backdrop-filter: blur(9px) brightness(.75);
+  backdrop-filter: var(--background-component-filter, blur(9px) brightness(.75));
   -webkit-app-region: no-drag;
 }
 
@@ -31,6 +31,11 @@
   box-shadow: 0 26px 90px #0005;
   animation: app-dialog-panel-in 250ms cubic-bezier(.18, .8, .25, 1) both;
 }
+
+html[data-background-component-opacity] .dialog-panel {
+  background: color-mix(in srgb, var(--color-background-light) var(--background-component-opacity), transparent);
+}
+html[data-background-component-opacity] .dialog-footer { background: transparent; }
 
 .dialog-intro {
   display: grid;
@@ -87,8 +92,8 @@
   font-weight: 650;
 }
 .dialog-actions button:hover { background: var(--color-background-lighter); }
-.dialog-actions [data-variant="primary"] { color: var(--color-on-primary); background: var(--color-primary); border-color: var(--color-primary); }
-.dialog-actions [data-variant="primary"]:hover { background: var(--color-primary-hover); }
+.dialog-actions [data-variant="primary"] { color: var(--color-on-primary); background: var(--color-primary-fill, var(--color-primary)); border-color: var(--color-primary); }
+.dialog-actions [data-variant="primary"]:hover { background: var(--color-primary-fill-hover, var(--color-primary-hover)); }
 .dialog-actions [data-variant="danger"] { color: var(--color-text); background: var(--color-error-light); border-color: var(--color-error); }
 .dialog-actions [data-variant="danger"]:hover { background: color-mix(in srgb, var(--color-error) 25%, var(--color-background)); }
 

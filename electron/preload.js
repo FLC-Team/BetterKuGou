@@ -148,15 +148,18 @@ const electronAPI = {
   },
 
   // 播放器相关: 向主进程汇报当前歌曲/状态
-  updateTrack: (track) => {
+  updateTrack: (track, instance) => {
     if (track === null) { ipcRenderer.send('player:track-update', null); return }
     if (!track || typeof track !== 'object') return
-    ipcRenderer.send('player:track-update', {
+    const payload = {
       trackId: typeof track.trackId === 'string' ? track.trackId : null,
       title: track.title || track.name || '未知歌曲',
       cover: track.cover || track.pic || track.image || null,
       artist: track.artist || track.singername || '未知歌手'
-    })
+    }
+    if (Number.isSafeInteger(instance?.id) && instance.id > 0) {
+      ipcRenderer.send('player:track-update', payload, { id: instance.id, natural: instance.natural === true })
+    } else ipcRenderer.send('player:track-update', payload)
   },
   updatePlaybackState: (isPlaying) => {
     ipcRenderer.send('player:playback-state', isPlaying ? 'playing' : 'paused')
@@ -241,6 +244,7 @@ const electronAPI = {
 
   // 主题管理 API
   storeBackgroundImage: bytes => ipcRenderer.invoke('background-image:store', bytes),
+  readBackgroundImageForSampling: id => ipcRenderer.invoke('background-image:read-for-sampling', id),
   loadThemesConfig: () => ipcRenderer.invoke('theme:load-config'),
   getAvailableThemes: () => ipcRenderer.invoke('theme:get-available'),
   setActiveTheme: (themeName) => ipcRenderer.invoke('theme:set-active', themeName),

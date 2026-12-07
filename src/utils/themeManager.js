@@ -12,6 +12,8 @@ let latestSettings = null
 let systemMediaQuery = null
 let systemListener = null
 let previewTheme = null
+let previewHidesBackground = false
+let mainBackgroundVisible = false
 
 function clamp(number, min, max) {
   return Math.min(Math.max(number, min), max)
@@ -170,7 +172,7 @@ function applyPalette(theme) {
 function handleSystemChange(event) {
   if (previewTheme) return
   if (!latestSettings || !['system', 'auto'].includes(latestSettings.custom?.theme)) return
-  applyPalette(BUILTIN_THEMES[event.matches ? 0 : 1])
+  applyDisplayTheme(BUILTIN_THEMES[event.matches ? 0 : 1])
 }
 
 function ensureSystemListener() {
@@ -209,24 +211,76 @@ function resolveTheme(settings = {}) {
   return getThemePackage(choice, custom) || BUILTIN_THEMES[0]
 }
 
+/** Apply local wallpaper preferences only while the main wallpaper can actually be seen. */
+function applyBackgroundEffects(root) {
+  const effects = mainBackgroundVisible && !previewHidesBackground ? latestSettings?.custom?.backgroundEffects : null
+  const image = effects?.imageOpacity
+  const component = effects?.componentOpacity
+  const blur = effects?.componentBlur
+  const properties = [
+    ['backgroundImageOpacity', '--main-background-opacity-override', Number.isInteger(image) ? String(image / 100) : null],
+    ['backgroundComponentOpacity', '--background-component-opacity', Number.isInteger(component) ? `${component}%` : null],
+    ['backgroundComponentBlur', '--background-component-filter', Number.isInteger(blur) ? (blur ? `blur(${blur}px)` : 'none') : null]
+  ]
+  for (const [attribute, property, value] of properties) {
+    if (value !== null) {
+      root.dataset[attribute] = ''
+      root.style.setProperty(property, value)
+    } else if (attribute in root.dataset) {
+      delete root.dataset[attribute]
+      root.style.removeProperty(property)
+    }
+  }
+}
+
+/** Apply the selected theme verbatim and keep local background effects independent of its colors. */
+function applyDisplayTheme(theme = previewTheme || resolveTheme(latestSettings || {})) {
+  if (typeof document === 'undefined') return
+  const root = document.documentElement
+  if (previewHidesBackground) root.dataset.backgroundHidden = ''
+  else delete root.dataset.backgroundHidden
+  applyBackgroundEffects(root)
+
+  if (Number.isFinite(theme.wallpaperOpacity)) {
+    root.dataset.backgroundPalette = ''
+    root.style.setProperty('--main-background-opacity', String(theme.wallpaperOpacity))
+  } else if ('backgroundPalette' in root.dataset) {
+    root.style.removeProperty('--main-background-opacity')
+    delete root.dataset.backgroundPalette
+  }
+  applyPalette(theme)
+}
+
+/** The displayed image owns the visibility of local opacity and blur overrides. */
+function setMainBackgroundVisible(visible) {
+  if (visible === mainBackgroundVisible) return
+  mainBackgroundVisible = visible
+  applyDisplayTheme()
+}
+
 /** 整包重写所有视觉变量，避免切换时遗留上一个主题的圆角、字体或颜色。 */
 function applyTheme(settings) {
   latestSettings = settings || {}
   const choice = latestSettings.custom?.theme
   if (['system', 'auto'].includes(choice)) ensureSystemListener()
   else removeSystemListener()
-  applyPalette(previewTheme || resolveTheme(latestSettings))
+  applyDisplayTheme()
 }
 
 /** A draft preview never writes settings and survives unrelated session broadcasts until cancelled. */
-function previewThemePackage(theme) {
+function previewThemePackage(theme, { hideBackground = false } = {}) {
   previewTheme = normalizeThemePackage(theme)
-  applyPalette(previewTheme)
+  previewHidesBackground = hideBackground
+  applyDisplayTheme()
+  return previewTheme
 }
 
-function cancelThemePreview() {
+function cancelThemePreview(owner = previewTheme) {
+  if (!previewTheme || owner !== previewTheme) return false
   previewTheme = null
-  applyPalette(resolveTheme(latestSettings || {}))
+  previewHidesBackground = false
+  applyDisplayTheme()
+  return true
 }
 
 function getThemeSnapshot(theme = 'dark') {
@@ -244,6 +298,7 @@ function createThemePackage(settings, metadata = {}) {
     name: metadata.name || resolved.name, version: metadata.version || installed?.version || '1.0.0',
     author: metadata.author ?? installed?.author ?? '', description: metadata.description ?? installed?.description ?? '',
     base: resolved.base, tokens: { ...resolved.tokens },
+    ...(Number.isFinite(resolved.wallpaperOpacity) ? { wallpaperOpacity: resolved.wallpaperOpacity } : {}),
     ...(resolved.css ? { css: resolved.css } : {}),
     ...(resolved.desktopCss ? { desktopCss: resolved.desktopCss } : {})
   })
@@ -251,6 +306,7 @@ function createThemePackage(settings, metadata = {}) {
 
 export {
   applyTheme,
+  setMainBackgroundVisible,
   getThemeSnapshot,
   resolveTheme,
   createThemePackage,

@@ -7,6 +7,7 @@ import HomeView from './views/HomeView.vue'
 import PageLoadingView from './views/PageLoadingView.vue'
 import { clearLoginInfo, getLoginInfo, isLoggedIn } from './api/auth.js'
 import { KUGOU_AUTH_EXPIRED_EVENT } from './api/music.js'
+import { prioritizeAccountMusicRead, resetAccountMusicReads, scheduleMusicRead } from './api/musicReads.js'
 import * as libraryApi from './api/library.js'
 import { createMusicLibrary } from './utils/musicLibrary.js'
 import { buildSongShareText } from './utils/musicSharing.js'
@@ -20,6 +21,9 @@ import { initializePlaylistCacheSession, getPlaylistCacheAPI, callPlaylistCache 
 import ThemeRecovery from './components/common/ThemeRecovery.vue'
 import AppDialog from './components/common/AppDialog.vue'
 import { backgroundImageUrl } from '../electron/backgroundImage.mjs'
+import { createWallpaperThemePatch } from './themes/wallpaperTheme.js'
+import { loadBackgroundSample } from './utils/backgroundPaletteCache.js'
+import { resolveTheme, setMainBackgroundVisible } from './utils/themeManager.js'
 
 /** 非首页界面首次使用时加载，保留原组件名供 KeepAlive 缓存。 */
 function createLazyView(name, loader, options = {}) {
@@ -300,6 +304,8 @@ const pageScrollPositions = new WeakMap()
 const navigationHistory = ref([])
 const navigationPending = ref(false)
 const canGoBack = computed(() => !navigationPending.value && !preparingInstall.value && (showLogin.value || navigationHistory.value.length > 0))
+const playlistDirectoryReadKey = 'playlist-directory'
+const favoriteRefreshReadKey = 'favorite-refresh'
 let navigationVersion = 0
 let playlistDirectoryRequestId = 0
 let playlistDirectoryTask = null
@@ -309,6 +315,7 @@ const removedPlaylistIds = new Set()
 /** 账户改变后释放私有页面缓存；仅打开登录页面不影响已有页面。 */
 const resetPageSession = () => {
   profileEditorOpen.value = false
+  resetAccountMusicReads()
   musicLibrary.reset()
   appDialog.value?.cancelLocal()
   libraryNotice.value = ''
@@ -429,6 +436,8 @@ const hasPlayer = computed(() => Boolean(currentSong.value && typeof currentSong
 const musicLibrary = createMusicLibrary({
   api: libraryApi,
   reactive,
+  scheduleFavoriteRefresh: (read, priority) => scheduleMusicRead('/playlist/track/all/new', read, { priority, key: favoriteRefreshReadKey }),
+  prioritizeFavoriteRefresh: () => prioritizeAccountMusicRead(favoriteRefreshReadKey),
   getIdentity: () => userLoggedIn.value ? {
     userId: localStorage.getItem('kugou_userid'), token: localStorage.getItem('kugou_token')
   } : null,
@@ -472,6 +481,7 @@ const musicLibrary = createMusicLibrary({
 provide('musicLibrary', musicLibrary)
 
 function refreshAccountLibrary() {
+  const session = pageSessionVersion.value
   const userId = localStorage.getItem('kugou_userid')
   try {
     if (userId && localStorage.getItem('favorite_songs_userid') === userId) {
@@ -479,8 +489,15 @@ function refreshAccountLibrary() {
       if (Array.isArray(cached)) musicLibrary.hydrateFavorites(cached, null, { userId })
     }
   } catch (error) { logger.warn('App', '读取收藏只读备份失败', { name: error?.name }) }
-  return fetchUserPlaylists().then(() => musicLibrary.refreshFavorites()).catch(error => {
-    logger.warn('App', '初始化账号音乐库未完成', { name: error?.name, message: error?.message })
+  return fetchUserPlaylists('background').then(lists => {
+    if (!lists || session !== pageSessionVersion.value || isAppUnmounting) return
+    if (musicLibrary.state.loaded && !musicLibrary.state.offlineSnapshot) return
+    return musicLibrary.refreshFavorites({ priority: 'background' })
+  }).catch(error => {
+    if (session === pageSessionVersion.value && !isAppUnmounting &&
+        !['ERR_CANCELED', 'STALE_ACCOUNT', 'BK_READ_COOLDOWN'].includes(error?.code)) {
+      logger.warn('App', '初始化账号音乐库未完成', { name: error?.name, message: error?.message })
+    }
   })
 }
 
@@ -511,8 +528,11 @@ const checkLoginStatus = () => {
 }
 
 // 获取用户歌单
-const fetchUserPlaylists = () => {
-  if (playlistDirectoryTask) return playlistDirectoryTask
+const fetchUserPlaylists = (priority = 'interactive') => {
+  if (playlistDirectoryTask) {
+    if (priority === 'interactive') prioritizeAccountMusicRead(playlistDirectoryReadKey)
+    return playlistDirectoryTask
+  }
   const requestId = ++playlistDirectoryRequestId
   const token = localStorage.getItem('kugou_token')
   const userId = localStorage.getItem('kugou_userid')
@@ -520,25 +540,23 @@ const fetchUserPlaylists = () => {
     localStorage.getItem('kugou_token') === token && localStorage.getItem('kugou_userid') === userId
   userPlaylistsLoaded.value = false
   userPlaylistsError.value = ''
-  const task = Promise.resolve().then(async () => {
-    try {
-      if (window.electronAPI?.playlistCache) await playlistCacheTask
-      if (!isCurrentRequest()) return
-      const lists = await libraryApi.getAllUserPlaylists()
-      if (!isCurrentRequest()) return
-      onlineUserPlaylists = lists.filter(item => !removedPlaylistIds.has(String(item.listId))).map(item =>
-        musicLibrary.state.resource?.listId != null && String(item.listId) === String(musicLibrary.state.resource.listId) ? { ...item, isFavorite: true } : item)
-      userPlaylists.value = mergeCachedPlaylistDirectory(onlineUserPlaylists)
-      return onlineUserPlaylists
-    } catch (error) {
-      if (isCurrentRequest()) {
-        userPlaylistsError.value = error.message || '获取用户歌单失败，请重试'
-        logger.error('App', '获取用户歌单失败:', error)
-      }
-    } finally {
-      if (isCurrentRequest()) userPlaylistsLoaded.value = true
-      if (playlistDirectoryTask === task) playlistDirectoryTask = null
+  const task = scheduleMusicRead('/user/playlist', async signal => {
+    if (window.electronAPI?.playlistCache) await playlistCacheTask
+    if (signal.aborted || !isCurrentRequest()) return
+    const lists = await libraryApi.getAllUserPlaylists({ signal })
+    if (signal.aborted || !isCurrentRequest()) return
+    onlineUserPlaylists = lists.filter(item => !removedPlaylistIds.has(String(item.listId))).map(item =>
+      musicLibrary.state.resource?.listId != null && String(item.listId) === String(musicLibrary.state.resource.listId) ? { ...item, isFavorite: true } : item)
+    userPlaylists.value = mergeCachedPlaylistDirectory(onlineUserPlaylists)
+    return onlineUserPlaylists
+  }, { priority, key: playlistDirectoryReadKey }).catch(error => {
+    if (isCurrentRequest() && error?.code !== 'ERR_CANCELED') {
+      userPlaylistsError.value = error.message || '获取用户歌单失败，请重试'
+      if (error?.code !== 'BK_READ_COOLDOWN') logger.error('App', '获取用户歌单失败:', error)
     }
+  }).finally(() => {
+    if (isCurrentRequest()) userPlaylistsLoaded.value = true
+    if (playlistDirectoryTask === task) playlistDirectoryTask = null
   })
   playlistDirectoryTask = task
   return task
@@ -962,10 +980,77 @@ const {
   ready: settingsReady,
   saveSessionSnapshot,
   flushPendingSettings,
+  updateSettings,
   getSessionSnapshot,
   defaults: getSettingsDefaults
 } = useSettingsStore()
-const mainBackgroundUrl = computed(() => settings.custom?.backgroundImage ? backgroundImageUrl(settings.custom.backgroundImage) : '')
+const mainBackgroundId = computed(() => settings.custom?.backgroundImage || '')
+const mainBackgroundUrl = computed(() => mainBackgroundId.value ? backgroundImageUrl(mainBackgroundId.value) : '')
+const followsBackground = computed(() => settings.custom?.backgroundPaletteEnabled === true)
+const loadedBackgroundUrl = ref('')
+const backgroundLoadRevision = ref(0)
+const wallpaperThemePending = ref('')
+const wallpaperThemeRetry = ref(0)
+const wallpaperThemeError = ref('')
+const wallpaperThemeErrorRevision = ref(0)
+const mainBackgroundReady = computed(() => Boolean(mainBackgroundUrl.value && loadedBackgroundUrl.value === mainBackgroundUrl.value))
+const mainBackgroundVisible = computed(() => mainBackgroundReady.value && wallpaperThemePending.value !== mainBackgroundId.value)
+
+function themeSelectionKey(custom) {
+  const installed = Array.isArray(custom.themePackages) ? custom.themePackages : []
+  const selected = custom.theme === 'custom' ? custom.customTheme : installed.find(theme => theme?.id === custom.theme)
+  return JSON.stringify([custom.theme, selected])
+}
+
+watch(mainBackgroundUrl, () => { loadedBackgroundUrl.value = '' }, { flush: 'sync' })
+// Generate once after the background is available. Only image, preference and retry changes start this work.
+watch([settingsReady, mainBackgroundReady, mainBackgroundId, followsBackground, wallpaperThemeRetry], async ([ready, loaded, id, enabled], _previous, onCleanup) => {
+  wallpaperThemeError.value = ''
+  if (!ready || !loaded || !id || !enabled || settings.custom.backgroundThemeSource === id) return
+  const initialTheme = themeSelectionKey(settings.custom)
+  let current = true
+  const isCurrent = () => current && mainBackgroundId.value === id && followsBackground.value && settings.custom.backgroundThemeSource !== id
+  onCleanup(() => {
+    current = false
+    wallpaperThemePending.value = ''
+  })
+  wallpaperThemePending.value = id
+  try {
+    const sample = await loadBackgroundSample(id)
+    if (!isCurrent()) return
+    if (settingsViewRef.value && !await settingsViewRef.value.flushEditableSettings()) return
+    await flushPendingSettings()
+    if (!isCurrent()) return
+    if (themeSelectionKey(settings.custom) !== initialTheme) {
+      await updateSettings({ custom: { backgroundThemeSource: id } })
+      return
+    }
+    if (!sample) throw new Error('无法读取图片颜色，背景图片仍可使用。')
+    const patch = createWallpaperThemePatch(settings.custom, id, sample, resolveTheme(settings).base)
+    await updateSettings({ custom: patch })
+  } catch (error) {
+    if (!current) return
+    logger.warn('App', '生成背景主题失败', error)
+    wallpaperThemeError.value = error.message || '背景主题生成失败，请重试。'
+    wallpaperThemeErrorRevision.value++
+  } finally {
+    if (current) wallpaperThemePending.value = ''
+  }
+}, { immediate: true })
+
+provide('reloadMainBackground', id => {
+  if (!loadedBackgroundUrl.value && backgroundImageUrl(id) === mainBackgroundUrl.value) backgroundLoadRevision.value++
+})
+
+watch(mainBackgroundVisible, setMainBackgroundVisible)
+onBeforeUnmount(() => {
+  if (mainBackgroundVisible.value) setMainBackgroundVisible(false)
+})
+
+function setMainBackgroundLoaded(event, loaded) {
+  const url = event.currentTarget.getAttribute('src')
+  if (url === mainBackgroundUrl.value) loadedBackgroundUrl.value = loaded ? url : ''
+}
 
 const defaultSessionTemplate = cloneDeep(getSettingsDefaults().session)
 const hasAppliedDefaultPage = ref(false)
@@ -1271,6 +1356,7 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  resetAccountMusicReads()
   musicLibrary.reset()
   isAppUnmounting = true
   navigationVersion++
@@ -1610,10 +1696,10 @@ provide('songActions', songActionEvents)
   <Teleport to="body">
     <Transition name="ui-fade" @before-leave="$event.setAttribute('inert', '')" @before-enter="$event.removeAttribute('inert')" @leave-cancelled="$event.removeAttribute('inert')"><div v-if="preparingInstall" class="install-preparation" aria-hidden="true"></div></Transition>
   </Teleport>
-  <div class="app-container" :class="{ 'has-player': hasPlayer, 'has-floating-player': hasPlayer && settings.custom?.playerStyle === 'netease', 'has-custom-background': mainBackgroundUrl }">
-    <Transition name="main-background">
-      <img v-if="mainBackgroundUrl" :key="mainBackgroundUrl" :src="mainBackgroundUrl" class="main-background" alt="" aria-hidden="true" draggable="false" />
-    </Transition>
+  <div class="app-container" :class="{ 'has-player': hasPlayer, 'has-floating-player': hasPlayer && settings.custom?.playerStyle === 'netease', 'has-custom-background': mainBackgroundVisible }">
+    <img v-if="mainBackgroundUrl" :key="`${mainBackgroundUrl}:${backgroundLoadRevision}`" :src="mainBackgroundUrl" class="main-background"
+      :class="{ 'is-pending': !mainBackgroundVisible }" alt="" aria-hidden="true" draggable="false"
+      @load="setMainBackgroundLoaded($event, true)" @error="setMainBackgroundLoaded($event, false)" />
     <TitleBar
       v-model="searchDraft"
       :can-go-back="canGoBack"
@@ -1777,6 +1863,8 @@ provide('songActions', songActionEvents)
   <SongDetailsPanel v-if="detailsPanelMounted" :visible="detailsVisible" :song="detailsSong" :resource="detailsResource" :current-song="currentSong"
     v-on="songActionEvents" @close="detailsVisible = false" @navigate="handleNavigate" @play="handlePlay" @play-all="handlePlayAll" @play-next="handlePlayNext" @search="handleSearch" />
   <ThemeRecovery :prepare-restore="prepareThemeRecovery" />
+  <AppNotice :message="wallpaperThemeError" :revision="wallpaperThemeErrorRevision" title="背景主题" type="error"
+    :actions="[{ label: '重试', run: () => wallpaperThemeRetry++ }]" />
   <AppNotice :message="libraryNotice" :type="libraryNoticeType" :revision="libraryNoticeRevision"
     :actions="libraryNoticeActions" @close="libraryNotice = ''" />
 </template>

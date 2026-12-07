@@ -43,6 +43,26 @@
   --background-tint: color-mix(in srgb, var(--lyric-background) 66%, transparent);
 }
 [data-background-mode="main"] { background: linear-gradient(135deg, var(--color-background), var(--color-background-light)); }
+html[data-background-palette] [data-background-mode="main"] {
+  background: var(--color-background);
+  --lyric-background: var(--color-background);
+  --lyric-text: var(--color-text);
+  --lyric-text-secondary: var(--color-text-secondary);
+  --lyric-text-muted: var(--color-text-tertiary);
+  --lyric-line: var(--color-text-secondary);
+  --lyric-translation: var(--color-text-tertiary);
+  --lyric-control: var(--color-text-secondary);
+  --lyric-accent: var(--color-primary);
+  --lyric-pending: var(--color-text);
+  --lyric-track: var(--color-border);
+  --lyric-hover: var(--bg-hover);
+  --lyric-active-hover: var(--bg-focus-medium);
+  --lyric-cover-placeholder: var(--color-primary-light);
+  --lyric-cover-placeholder-text: var(--color-primary);
+}
+html[data-background-palette] [data-background-mode="main"] .lyric-background {
+  --background-tint: color-mix(in srgb, var(--color-background) calc(100% - var(--main-background-opacity) * 100%), transparent);
+}
 [data-background-motion="beat"] .background-motion { transform: scale(calc(1 + var(--lyric-beat, 0) * 0.055)); }
 [data-background-motion="beat"] .background-flow {
   background: radial-gradient(ellipse at 48% 65%, var(--color-primary), transparent 74%);
@@ -149,6 +169,8 @@
 .control-btn:focus-visible, .close-btn:focus-visible { outline: 2px solid var(--lyric-text); outline-offset: 4px; }
 .control-btn.play-btn { width: 52px; height: 52px; color: var(--lyric-background); background: var(--lyric-text); }
 .control-btn.play-btn:hover { background: var(--lyric-play-hover); }
+html[data-background-palette] [data-background-mode="main"] .control-btn.play-btn { color: var(--color-on-primary); background: var(--color-primary-fill); }
+html[data-background-palette] [data-background-mode="main"] .control-btn.play-btn:hover { background: var(--color-primary-fill-hover); }
 .favorite-btn.active { color: var(--lyric-favorite); }
 .mode-icon { display: block; width: 20px; height: 20px; background: currentColor; mask: var(--mode-icon) center / contain no-repeat; -webkit-mask: var(--mode-icon) center / contain no-repeat; }
 .lyric-tools { display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 8px; margin-top: 14px; }

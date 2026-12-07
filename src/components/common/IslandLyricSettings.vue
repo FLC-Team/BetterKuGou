@@ -15,6 +15,10 @@
         <AnimatedSelect id="island-mode" class="island-select" :model-value="preferences.mode" :options="modeOptions" label="灵动大陆模式" :disabled="!available || busy" @update:model-value="setPreference('mode', $event)" />
       </div>
       <div class="island-row">
+        <div><label for="island-track-progress">显示歌曲进度</label><p id="island-track-progress-hint">贴顶时在顶部显示，浮动时沿边缘环绕。</p></div>
+        <label class="island-switch"><input id="island-track-progress" type="checkbox" aria-describedby="island-track-progress-hint" :checked="preferences.showTrackProgress" @change="setPreference('showTrackProgress', $event.target.checked)"><span></span></label>
+      </div>
+      <div class="island-row">
         <div><label for="island-double-click-to-open">双击灵动岛打开主窗口</label><p id="island-double-click-hint">关闭后，贴顶模式会避让鼠标并允许点击穿透。</p></div>
         <label class="island-switch"><input id="island-double-click-to-open" type="checkbox" aria-describedby="island-double-click-hint" :checked="preferences.doubleClickToOpen" @change="setPreference('doubleClickToOpen', $event.target.checked)"><span></span></label>
       </div>

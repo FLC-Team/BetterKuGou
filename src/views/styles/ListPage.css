@@ -1,5 +1,6 @@
 /* Scoped by each list page: the scroll root and player spacing remain owned by App. */
 .list-page { container-type: inline-size; background: var(--color-background); color: var(--color-text); }
+html:is([data-background-component-opacity], [data-background-component-blur]) .main-content .list-page { background: transparent; }
 .list-content { width: min(100%, 1320px); margin: 0 auto; padding: 34px clamp(24px, 4cqi, 56px) 30px; }
 .list-page .eyebrow { color: var(--color-text-secondary); font-size: calc(var(--font-size-xs) - 2px); font-weight: 600; letter-spacing: 2.1px; line-height: 1.6; }
 .list-page .back-btn { display: inline-flex; align-items: center; gap: 5px; color: var(--color-text-secondary); font-size: var(--font-size-xs); min-height: 30px; margin-bottom: 23px; border-radius: var(--radius-sm); }
@@ -16,12 +17,19 @@
 .list-page .primary-btn, .list-page .play-all-btn, .list-page .action-btn, .list-page .retry-btn { display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: 39px; padding: 9px 19px; border: 1px solid var(--color-border); border-radius: 50px; color: var(--color-text); background: transparent; font-size: var(--font-size-xs); font-weight: 500; line-height: 1.5; transition: background var(--transition-fast), color var(--transition-fast), scale var(--ui-motion-fast) var(--ui-motion-ease); }
 .list-page .primary-btn, .list-page .play-all-btn { background: var(--color-text); color: var(--color-background); border-color: transparent; }
 .list-page .primary-btn:hover:not(:disabled), .list-page .play-all-btn:hover:not(:disabled) { background: var(--color-primary); color: var(--color-on-primary); }
+html[data-background-palette] .list-page :is(.primary-btn, .play-all-btn) { background: var(--color-primary-fill); color: var(--color-on-primary); }
+html[data-background-palette] .list-page :is(.primary-btn, .play-all-btn):hover:not(:disabled) { background: var(--color-primary-fill-hover); }
+html[data-background-palette] .list-page :is(.primary-btn, .play-all-btn):active:not(:disabled) { background: var(--color-primary-fill-active); }
 .list-page .action-btn:hover:not(:disabled), .list-page .retry-btn:hover:not(:disabled) { border-color: var(--color-primary); color: var(--color-primary); }
 .list-page button:disabled { opacity: .45; cursor: default; }
 .list-page .section-heading { display: flex; align-items: baseline; gap: 12px; justify-content: space-between; margin-bottom: 14px; }
 .list-page .section-heading h2 { font-size: var(--font-size-lg); font-weight: 600; letter-spacing: -.35px; }
 .list-page .section-heading > span { color: var(--color-text-secondary); font-size: calc(var(--font-size-xs) - 2px); }
-.list-page .song-list { position: relative; background: transparent; }
+.list-page .song-list { position: relative; background: transparent; backdrop-filter: var(--background-component-filter, none); }
+html:is([data-background-palette], [data-background-component-opacity]) .list-page .song-list {
+  background: color-mix(in srgb, var(--color-background-light) var(--background-component-opacity, 78%), transparent);
+  border-radius: var(--radius-md);
+}
 .list-page .song-selection-toolbar { position: sticky; top: 0; z-index: 2; padding-block: 8px; background: var(--color-background); border-bottom: 1px solid var(--color-border); }
 .list-page .visually-hidden { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
 .list-page .song-list > .list-header, .list-page .song-list > .song-item { display: grid; grid-template-columns: 38px minmax(0, 1.9fr) minmax(0, .9fr) minmax(0, 1fr) 44px 92px; gap: 18px; align-items: center; padding: 12px 14px; }

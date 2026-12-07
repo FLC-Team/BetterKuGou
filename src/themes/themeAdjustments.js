@@ -1,5 +1,6 @@
 import { BUILTIN_THEMES, MAX_INSTALLED_THEMES, THEME_TOKEN_NAMES, listThemePackages, normalizeThemePackage } from './themePackages.js'
 import { createThemePackage } from '../utils/themeManager.js'
+import { normalizeBackgroundImageId } from '../../electron/backgroundImage.mjs'
 
 export const FONT_OPTIONS = [
   { value: 'system-ui, sans-serif', label: '系统默认' },
@@ -34,19 +35,32 @@ export const LYRIC_COLOR_ADJUSTMENTS = [
 const legacyAdjustableTokens = new Set(['--font-family', ...NUMBER_ADJUSTMENTS.map(item => item.token), ...LYRIC_COLOR_ADJUSTMENTS.map(item => item.token)])
 const adjustableTokens = new Set(THEME_TOKEN_NAMES)
 
-/** 克隆当前完整主题并只更新可见的视觉项，沿原主题包校验和安装上限保存。 */
+/** 更新当前生成或个人主题，对内置和其他已安装主题创建独立的个人副本。 */
 export function editThemePackage(custom, change) {
   const installed = listThemePackages(custom).filter(theme => !BUILTIN_THEMES.some(builtin => builtin.id === theme.id))
-  const previousId = custom.themeAdjustmentId
-  const existing = typeof previousId === 'string' && installed.some(theme => theme.id === previousId)
-  if (!existing && installed.length >= MAX_INSTALLED_THEMES) {
+  const selected = installed.find(theme => theme.id === custom.theme)
+  const generated = typeof selected?.wallpaperOpacity === 'number'
+  const editable = selected && (generated || selected.id === custom.themeAdjustmentId)
+  if (!editable && installed.length >= MAX_INSTALLED_THEMES) {
     throw new Error('主题包已达上限，请先移除一个不再使用的主题包。')
   }
-  const id = existing ? previousId : `personal-${globalThis.crypto?.randomUUID?.() || `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`}`
-  const theme = createThemePackage({ custom }, { id, name: '我的个性主题', description: '可视化编辑与高级 CSS 的完整视觉主题。' })
+  const theme = editable
+    ? { ...selected, tokens: { ...selected.tokens } }
+    : createThemePackage({ custom }, {
+      id: `personal-${globalThis.crypto?.randomUUID?.() || `${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 10)}`}`,
+      name: '我的个性主题',
+      description: '可视化编辑与高级 CSS 的完整视觉主题。'
+    })
   change(theme)
   const normalized = normalizeThemePackage(theme)
-  return { ...custom, theme: normalized.id, themeAdjustmentId: normalized.id, themePackages: [...installed.filter(item => item.id !== normalized.id), normalized] }
+  const backgroundThemeSource = custom.backgroundPaletteEnabled === true ? normalizeBackgroundImageId(custom.backgroundImage) : ''
+  return {
+    ...custom,
+    theme: normalized.id,
+    ...(!generated ? { themeAdjustmentId: normalized.id } : {}),
+    ...(backgroundThemeSource ? { backgroundThemeSource } : {}),
+    themePackages: editable ? installed.map(item => item.id === selected.id ? normalized : item) : [...installed, normalized]
+  }
 }
 
 /** Set any registered token using its CSS value; full shared validation runs before it can be saved. */
@@ -92,6 +106,7 @@ export function setThemeStyles(custom, css, desktopCss) {
 
 const tokenLabels = {
   '--font-family': '界面字体', '--color-primary': '主色', '--color-primary-hover': '主色悬停', '--color-primary-active': '主色按下', '--color-primary-light': '主色浅背景', '--color-on-primary': '主色上的文字',
+  '--color-primary-fill': '主按钮填色', '--color-primary-fill-hover': '主按钮悬停填色', '--color-primary-fill-active': '主按钮按下填色',
   '--color-background': '主背景', '--color-background-light': '次级背景', '--color-background-lighter': '三级背景', '--color-text': '主要文字', '--color-text-secondary': '次要文字', '--color-text-tertiary': '辅助文字',
   '--sidebar-bg': '侧栏背景', '--sidebar-radius': '侧栏圆角', '--titlebar-bg': '标题栏背景', '--lyric-text': '主要歌词', '--lyric-line': '未唱歌词', '--lyric-accent': '歌词强调色', '--lyric-overlay': '封面遮罩',
   '--spacing-xs': '极小间距', '--spacing-sm': '小间距', '--spacing-md': '常规间距', '--spacing-lg': '分组间距', '--spacing-xl': '面板留白',

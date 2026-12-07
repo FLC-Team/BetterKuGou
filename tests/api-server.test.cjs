@@ -1,10 +1,12 @@
 const test = require('node:test')
 const assert = require('node:assert/strict')
 const http = require('node:http')
+const { once } = require('node:events')
 const { spawn } = require('node:child_process')
 const path = require('node:path')
 const { constructServer, startService } = require('../KuGouMusicApi/server')
 const apiCache = require('../KuGouMusicApi/util/apicache')
+const songUrlModule = require('../KuGouMusicApi/module/song_url')
 
 async function createServer(t, handler, route = '/test', identifier) {
   const app = await constructServer([{ identifier, route, module: handler }])
@@ -17,6 +19,26 @@ async function createServer(t, handler, route = '/test', identifier) {
     await new Promise(resolve => server.close(resolve))
   })
   return `http://127.0.0.1:${server.address().port}${route}`
+}
+
+/** Use a loopback upstream so tests exercise the real Axios transport without calling KuGou. */
+async function createUpstream(t, listener) {
+  const previousEnv = { KUGOU_API_PROXY: process.env.KUGOU_API_PROXY, no_proxy: process.env.no_proxy }
+  delete process.env.KUGOU_API_PROXY
+  process.env.no_proxy = '127.0.0.1'
+  t.after(() => {
+    for (const [name, value] of Object.entries(previousEnv)) {
+      if (value === undefined) delete process.env[name]
+      else process.env[name] = value
+    }
+  })
+  const server = http.createServer(listener)
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  t.after(async () => {
+    server.closeAllConnections()
+    await new Promise(resolve => server.close(resolve))
+  })
+  return { server, url: `http://127.0.0.1:${server.address().port}` }
 }
 
 test('POST body fields reach the API module and query fields retain their existing priority', async t => {
@@ -191,6 +213,205 @@ test('API error logs retain exception context while redacting query credentials 
   assert.equal(diagnostics[0][2].exception.code, 'ECONNRESET')
   assert.equal(diagnostics[0][2].exception.name, 'Error')
   assert.ok(diagnostics[0][2].exception.stack)
+})
+
+test('known reads expose only genuine upstream HTTP 429 and the bounded Retry-After delay', async t => {
+  t.mock.method(console, 'error', () => {})
+  const values = ['8', '600', 'Thu, 01 Jan 1970 00:00:00 GMT', 'invalid-delay']
+  let calls = 0
+  const upstream = await createUpstream(t, (_req, res) => {
+    const retryAfter = values[calls++]
+    res.setHeader('Content-Type', 'application/json')
+    if (retryAfter) res.setHeader('Retry-After', retryAfter)
+    res.writeHead(retryAfter ? 429 : 200)
+    res.end('{"status":0,"error_code":429,"msg":"upstream-only detail"}')
+  })
+  const url = await createServer(t, (_params, request) => request({ baseURL: upstream.url, url: '/', method: 'post' }), '/everyday/recommend')
+  const send = () => fetch(url, { method: 'POST', headers: { Origin: 'http://localhost:5173' } })
+  for (const expected of ['8', '120', '0', null]) {
+    const response = await send()
+    assert.equal(response.status, 429)
+    assert.equal(response.headers.get('retry-after'), expected)
+    assert.equal(response.headers.get('access-control-expose-headers'), 'Retry-After')
+    const body = await response.json()
+    assert.equal(body.error_code, 'UPSTREAM_RATE_LIMITED')
+    assert.doesNotMatch(JSON.stringify(body), /upstream-only detail/)
+  }
+  const businessError = await send()
+  assert.equal(businessError.status, 502)
+  assert.equal(businessError.headers.get('retry-after'), null)
+  await businessError.json()
+  assert.equal(calls, 5)
+})
+
+test('unrelated requests retain their existing upstream error response handling', async t => {
+  t.mock.method(console, 'error', () => {})
+  const upstream = await createUpstream(t, (_req, res) => {
+    res.writeHead(429, { 'Retry-After': '8' })
+    res.end('rate limited')
+  })
+  const url = await createServer(t, (_params, request) => request({ baseURL: upstream.url, url: '/', method: 'post' }), '/login')
+  const response = await fetch(url, { method: 'POST' })
+  assert.equal(response.status, 502)
+  assert.equal(response.headers.get('retry-after'), null)
+  assert.equal(response.headers.get('access-control-expose-headers'), null)
+  await response.json()
+})
+
+test('known reads stop a partial upstream response at the whole-request deadline', { timeout: 5000 }, async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  t.mock.method(console, 'warn', () => {})
+  let calls = 0
+  const upstream = await createUpstream(t, (_req, res) => {
+    calls++
+    res.writeHead(200, { 'Content-Type': 'application/json' })
+    res.write('{"status":1,')
+  })
+  const url = await createServer(t, (_params, request) => request({ baseURL: upstream.url, url: '/', method: 'get' }), '/playlist/track/all/new')
+  const upstreamStarted = once(upstream.server, 'request')
+  const pending = fetch(url)
+  const [, upstreamResponse] = await upstreamStarted
+  const upstreamClosed = once(upstreamResponse, 'close')
+  t.mock.timers.tick(7500)
+  const response = await pending
+  assert.equal(response.status, 504)
+  assert.equal((await response.json()).error_code, 'UPSTREAM_TIMEOUT')
+  await upstreamClosed
+  assert.equal(calls, 1)
+})
+
+test('disconnecting a known read aborts its upstream request without logging an error', { timeout: 5000 }, async t => {
+  const diagnostics = []
+  t.mock.method(console, 'error', (...args) => diagnostics.push(args))
+  t.mock.method(console, 'warn', (...args) => diagnostics.push(args))
+  let calls = 0
+  const upstream = await createUpstream(t, () => { calls++ })
+  const url = await createServer(t, (_params, request) => request({ baseURL: upstream.url, url: '/', method: 'get' }), '/rank/list')
+  const upstreamStarted = once(upstream.server, 'request')
+  const controller = new AbortController()
+  const pending = fetch(url, { signal: controller.signal })
+  const [, upstreamResponse] = await upstreamStarted
+  const upstreamClosed = once(upstreamResponse, 'close')
+  controller.abort()
+  await assert.rejects(pending, { name: 'AbortError' })
+  await upstreamClosed
+  assert.equal(calls, 1)
+  assert.deepEqual(diagnostics, [])
+})
+
+test('playback source retries an early reset once on the same signed request', async t => {
+  t.mock.method(console, 'info', () => {})
+  const requests = []
+  const upstream = await createUpstream(t, (req, res) => {
+    requests.push(req)
+    if (requests.length === 1) {
+      req.socket.destroy()
+      return
+    }
+    res.setHeader('Content-Type', 'application/json')
+    res.end('{"status":1,"url":"https://example.test/audio"}')
+  })
+  const gateway = 'https://127.0.0.1:1'
+  process.env.KUGOU_API_PROXY = upstream.url
+  const url = await createServer(t, (params, request) => songUrlModule(params,
+    options => request({ ...options, baseURL: gateway })), '/song/url')
+  const response = await fetch(url + '?hash=placeholder&quality=320')
+  assert.equal(response.status, 200)
+  assert.deepEqual(await response.json(), { status: 1, url: 'https://example.test/audio' })
+  assert.equal(requests.length, 2)
+  assert.equal(requests[0].url, requests[1].url)
+  const forwarded = new URL(requests[1].url)
+  assert.equal(forwarded.origin, gateway)
+  assert.equal(forwarded.searchParams.get('quality'), '320')
+  assert.equal(requests[1].headers['x-router'], 'trackercdn.kugou.com')
+  assert.notEqual(requests[0].socket, requests[1].socket)
+})
+
+test('playback source reports repeated connection resets with a public error and private diagnostic', async t => {
+  const diagnostics = []
+  t.mock.method(console, 'error', (...args) => diagnostics.push(args))
+  let calls = 0
+  const upstream = await createUpstream(t, req => { calls++; req.socket.destroy() })
+  const url = await createServer(t, (_params, request) => request({ baseURL: upstream.url, url: '/', method: 'get' }), '/song/url')
+  const response = await fetch(url + '?cookie=token%3Dtoken-placeholder%3Buserid%3D123')
+  assert.equal(response.status, 502)
+  const body = await response.json()
+  assert.equal(body.error_code, 'UPSTREAM_CONNECTION_RESET')
+  assert.deepEqual(Object.keys(body).sort(), ['error_code', 'msg'])
+  assert.equal(calls, 2)
+  assert.equal(diagnostics.length, 1)
+  assert.equal(diagnostics[0][2].exception.code, 'ECONNRESET')
+  assert.doesNotMatch(JSON.stringify(diagnostics), /token-placeholder/)
+})
+
+test('only an early GET playback failure can retry', async t => {
+  t.mock.method(console, 'error', () => {})
+  let now = 0
+  t.mock.method(performance, 'now', () => now)
+  let calls = 0
+  const upstream = await createUpstream(t, req => {
+    if (++calls === 2) now = 3001
+    req.socket.destroy()
+  })
+  const url = await createServer(t, (_params, request) => request({ baseURL: upstream.url, url: '/', method: 'get' }), '/song/url')
+  const post = await fetch(url, { method: 'POST' })
+  assert.equal(post.status, 502)
+  await post.json()
+  assert.equal(calls, 1)
+
+  const late = await fetch(url)
+  assert.equal(late.status, 502)
+  assert.equal((await late.json()).error_code, 'UPSTREAM_CONNECTION_RESET')
+  assert.equal(calls, 2)
+})
+
+test('playback source keeps rate limits and business replies without retrying them', async t => {
+  t.mock.method(console, 'error', () => {})
+  let calls = 0
+  const upstream = await createUpstream(t, (_req, res) => {
+    res.setHeader('Content-Type', 'application/json')
+    if (++calls === 1) {
+      res.writeHead(429, { 'Retry-After': '15' })
+      res.end('{"status":0,"msg":"upstream-only detail"}')
+      return
+    }
+    res.end('{"status":0,"error_code":20017,"msg":"登录已失效"}')
+  })
+  const url = await createServer(t, (_params, request) => request({ baseURL: upstream.url, url: '/', method: 'get' }), '/song/url')
+  const rateLimited = await fetch(url)
+  assert.equal(rateLimited.status, 429)
+  assert.equal(rateLimited.headers.get('retry-after'), '15')
+  assert.equal(rateLimited.headers.get('access-control-expose-headers'), 'Retry-After')
+  const failure = await rateLimited.json()
+  assert.equal(failure.error_code, 'UPSTREAM_RATE_LIMITED')
+  assert.equal(failure.status, undefined)
+  assert.equal(calls, 1)
+
+  const denied = await fetch(url)
+  assert.equal(denied.status, 502)
+  assert.deepEqual(await denied.json(), { status: 0, error_code: 20017, msg: '登录已失效' })
+  assert.equal(calls, 2)
+})
+
+test('playback source uses a single deadline across the initial request and retry', { timeout: 5000 }, async t => {
+  t.mock.timers.enable({ apis: ['setTimeout'] })
+  t.mock.method(console, 'warn', () => {})
+  let calls = 0
+  const upstream = await createUpstream(t, req => { if (++calls === 1) req.socket.destroy() })
+  const url = await createServer(t, (_params, request) => request({ baseURL: upstream.url, url: '/', method: 'get' }), '/song/url')
+  const firstStarted = once(upstream.server, 'request')
+  const pending = fetch(url)
+  await firstStarted
+  const [, upstreamResponse] = await once(upstream.server, 'request')
+  const upstreamClosed = once(upstreamResponse, 'close')
+  t.mock.timers.tick(7500)
+  const response = await pending
+  assert.equal(response.status, 504)
+  const body = await response.json()
+  assert.equal(body.error_code, 'UPSTREAM_TIMEOUT')
+  assert.equal(body.status, undefined)
+  await upstreamClosed
+  assert.equal(calls, 2)
 })
 
 test('API startup reports a bind failure and exits with a failure code', async t => {

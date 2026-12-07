@@ -218,7 +218,8 @@ export default {
 .user-menu {
   position: fixed;
   width: 280px;
-  background: var(--color-background-light);
+  background: color-mix(in srgb, var(--color-background-light) var(--background-component-opacity, 100%), transparent);
+  backdrop-filter: var(--background-component-filter, none);
   border: 1px solid var(--color-border);
   border-radius: var(--radius-md);
   box-shadow: var(--shadow-lg);
@@ -234,6 +235,7 @@ export default {
   padding: var(--spacing-lg);
   background: var(--color-background);
 }
+html[data-background-component-opacity] .user-menu-header { background: transparent; }
 
 .user-avatar-large {
   width: 56px;

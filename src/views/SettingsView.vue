@@ -656,7 +656,7 @@ async function prepareThemeRecovery(base) {
   // An existing transaction may still commit its captured theme; recovery is queued after it.
   if (saveTask) await saveTask
   const committed = ensureDefaults(settings).custom
-  const themeFields = ['theme', 'themePackages', 'themeAdjustmentId', 'customTheme', 'backgroundImage']
+  const themeFields = ['theme', 'themePackages', 'themeAdjustmentId', 'customTheme', 'backgroundImage', 'backgroundPaletteEnabled', 'backgroundThemeSource', 'backgroundEffects']
   isSyncingFromStore.value = true
   for (const field of themeFields) {
     localSettings.custom[field] = cloneDeep(committed[field])

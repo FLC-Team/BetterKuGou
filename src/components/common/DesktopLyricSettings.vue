@@ -208,7 +208,7 @@ h3, h4 { margin: 0; color: var(--color-text); font-size: var(--font-size-sm); fo
 .desktop-switch input { position: absolute; inset: 0; width: 100%; height: 100%; opacity: 0; cursor: pointer; }
 .desktop-switch span { display: block; height: 100%; border: 1px solid var(--color-border); border-radius: 22px; background: var(--color-background-lighter); pointer-events: none; transition: background-color .18s ease; }
 .desktop-switch span::after { content: ''; position: absolute; width: 14px; height: 14px; top: 4px; left: 4px; border-radius: 50%; background: var(--color-text-secondary); transition: transform .18s ease, background-color .18s ease; }
-.desktop-switch input:checked + span { background: var(--color-primary); border-color: transparent; }
+.desktop-switch input:checked + span { background: var(--color-primary-fill, var(--color-primary)); border-color: transparent; }
 .desktop-switch input:checked + span::after { transform: translateX(15px); background: var(--color-on-primary); }
 .desktop-switch input:focus-visible + span, input:focus-visible, button:focus-visible { outline: 2px solid var(--color-primary); outline-offset: 3px; }
 .desktop-switch input:disabled { cursor: default; }

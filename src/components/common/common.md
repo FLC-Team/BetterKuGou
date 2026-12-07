@@ -21,8 +21,8 @@
 - `AnimatedDetails.vue`：保留原生 details/summary 的折叠组件，提供 `summary` 具名插槽、默认内容插槽及 `open` 初始/外部开合参数；普通点击与键盘激活使用同一开合流程。
 - `detailsMotion.js`：原生折叠的可取消高度动画控制器；返回 `setOpen` / `dispose`，用于 AnimatedDetails 及应用更新。
 - `motionLayout.js`：网格离场坐标冻结及恢复的共享函数；移出正常布局后保留真实离场动画，允许其他项使用 FLIP 平滑移动，离场期间禁用交互和无障碍访问。
-- `ThemePackages.vue`：主界面背景设置、主题缩略预览、切换、文件导入更新、移除回退和当前主题导出。
-- `BackgroundImageSetting.vue`：主界面和全屏歌词共用的图片选择、预览和清除。使用 Chromium 解码本地图片，处理完成后将管理 ID 写入设置草稿，失败保留原图片并通过 AppNotice 提示。
+- `ThemePackages.vue`：主界面背景、选择图片生成新主题及背景效果设置。图片不透明度、组件底板不透明度与背景模糊复用 `AnimatedSlider`，设置可恢复默认。组件亦负责主题缩略预览、切换、导入更新、移除回退和当前主题导出。
+- `BackgroundImageSetting.vue`：主界面和全屏歌词共用的图片选择、预览和清除。使用 Chromium 解码本地图片，处理完成后将管理 ID 写入设置草稿。主界面启用自动配色时复用导入 Canvas，成功托管后缓存统计值。失败保留原图片并通过 AppNotice 提示。
 - `ThemeAdjustments.vue`：全部主题令牌按区域分组编辑、搜索和分组恢复，通过 custom v-model 交由设置页保存；设置入口收纳在“外观与主题 → 界面精调与高级编辑”。
 - `ThemeStudio.vue`：App 常驻的区域/元素拾取编辑器与主窗口/桌面歌词高级 CSS 草稿；预览、取消、保存与失败反馈。
 - `ThemeRecovery.vue`：恢复快捷键及安全主题预览、设置保存握手；恢复进度、结果和重试统一通过 AppNotice，不维护独立面板或样式宿主。
@@ -36,7 +36,7 @@
 
 - `LyricSettings.vue`：独立“歌词内容”面板中的歌词库开关、自动保存/更新及匹配门槛，和翻译、罗马音、简繁、分词、脏词显示选项；使用 playback v-model 与既有设置保存流程。
 - `DesktopLyricSettings.vue`：设置页桌面歌词的播放动画、自动显隐、字体配色、阴影及窗口锁定分组；通过 desktopLyrics v-model 编辑同一父级草稿，保留窗口位置和未知兼容字段。
-- `IslandLyricSettings.vue`：设置页灵动岛的模式/屏幕/浮动位置、双击打开主窗口、内容、字体颜色、透明度缩放、隐藏规则及左右内容；通过 islandLyrics v-model 编辑父级草稿，窗口预览前等待 beforeAction 保存。开启自动隐藏时可编辑未播放隐藏秒数。
+- `IslandLyricSettings.vue`：设置页灵动岛的模式/屏幕/浮动位置、歌曲进度、双击打开主窗口、内容、字体颜色、透明度缩放、隐藏规则及左右内容；通过 islandLyrics v-model 编辑父级草稿，窗口预览前等待 beforeAction 保存。开启自动隐藏时可编辑未播放隐藏秒数。
 - `TaskbarLyricSettings.vue`：Windows 任务栏歌词的嵌入/轮询/显示器、布局对齐、内容、字体动效及边距尺寸；通过 taskbarLyrics v-model 编辑同一父级草稿，启用/预览/恢复前排空保存。复用 AnimatedSelect，能力不足禁用系统操作，保存失败保留草稿及重试，实际回退原因可见；先订阅状态/屏幕再读快照，拒绝迟到覆盖，卸载解绑。
 - `LyricLibrary.vue`：按歌名/歌手搜索已保存曲目，预览与选用歌词版本、保存本地编辑副本；原版本保留，保存失败保留草稿。
 

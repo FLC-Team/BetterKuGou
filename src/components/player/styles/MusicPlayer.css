@@ -1,14 +1,18 @@
 .music-player {
+  --player-surface: var(--color-background-light);
   position: fixed;
   bottom: 0;
   left: 0;
   right: 0;
-  background: var(--color-background-light);
+  background: color-mix(in srgb, var(--player-surface) var(--background-component-opacity, 100%), transparent);
   border-top: 1px solid var(--color-border);
   z-index: 1000;
   user-select: none;
   -webkit-user-select: none;
 }
+
+html[data-background-palette] .music-player { --player-surface: var(--color-background-lighter); }
+.music-player:not(.player-style-netease) { backdrop-filter: var(--background-component-filter, none); }
 
 /* 接到首个选歌即展示底栏预览，音源确认不重复触发整栏入场。 */
 .music-player:not(.player-ready) {
@@ -58,11 +62,11 @@
   max-width: none;
   padding: 10px 20px;
   gap: 20px;
-  background: color-mix(in srgb, var(--color-background-light) 92%, transparent);
+  background: color-mix(in srgb, var(--player-surface) var(--background-component-opacity, 92%), transparent);
   border: 1px solid var(--color-border);
   border-radius: 15px;
   box-shadow: var(--shadow-playlist);
-  backdrop-filter: blur(10px);
+  backdrop-filter: var(--background-component-filter, blur(10px));
 }
 .player-style-netease .song-info-section {
   gap: 12px;
@@ -388,13 +392,18 @@
 .play-btn {
   width: 48px;
   height: 48px;
-  background: var(--color-primary);
+  background: var(--color-primary-fill, var(--color-primary));
   color: var(--color-on-primary);
 }
 
 .play-btn:hover {
-  background: var(--color-primary-hover);
+  background: var(--color-primary-fill-hover, var(--color-primary-hover));
   transform: scale(1.05);
+}
+
+html[data-background-palette] .music-player:not(.player-style-netease) .play-btn:hover { color: var(--color-on-primary); }
+html[data-background-palette] .music-player:not(.player-style-netease) .play-btn:active {
+  background: var(--color-primary-fill-active, var(--color-primary-active));
 }
 
 .time-info {

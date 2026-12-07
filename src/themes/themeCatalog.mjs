@@ -177,7 +177,7 @@ export function createThemeCatalog(defaultDark, defaultLight) {
     if (!isColor(colorPrefix(parts[0]))) {
       const first = parts.shift()
       if (func[1].toLowerCase() === 'linear-gradient') {
-        if (!/^(?:[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:deg|grad|rad|turn)|to (?:(?:left|right|top|bottom)(?: (?:left|right|top|bottom))?))$/i.test(first)) return false
+        if (!/^(?:[+-]?(?:\d+(?:\.\d+)?|\.\d+)(?:deg|grad|rad|turn)|to (?:(?:left|right|top|bottom)(?: (?:left|right|top|bottom))?))(?: in srgb(?:-linear)?)?$/i.test(first)) return false
       } else if (!/^(?:(?:circle|ellipse|closest-side|farthest-side|closest-corner|farthest-corner|at|left|right|top|bottom|center|[\d.]+(?:px|%|rem|em))(?:\s+|$))+$/i.test(first)) return false
     }
     return parts.length >= 2 && parts.every(stop => {
@@ -469,6 +469,11 @@ export function createThemeCatalog(defaultDark, defaultLight) {
     if (!['dark', 'light'].includes(input.base)) throw new Error('主题基础配色必须为 dark 或 light')
     const version = textField(input.version, '主题版本', 32, '1.0.0')
     if (!/^\d+\.\d+\.\d+(?:-[a-zA-Z0-9.-]+)?$/.test(version)) throw new Error('主题版本格式应为 1.0.0')
+    const hasWallpaperOpacity = Object.hasOwn(input, 'wallpaperOpacity')
+    const { wallpaperOpacity } = input
+    if (hasWallpaperOpacity && (!Number.isFinite(wallpaperOpacity) || wallpaperOpacity < 0 || wallpaperOpacity > 1)) {
+      throw new Error('主题背景不透明度必须为 0 至 1 的数值')
+    }
     if (!isRecord(input.tokens) || !Object.keys(input.tokens).length) throw new Error('主题包缺少视觉变量')
     const base = BUILTIN_THEMES.find(theme => theme.id === input.base)
     const tokens = { ...base.tokens }
@@ -481,6 +486,7 @@ export function createThemeCatalog(defaultDark, defaultLight) {
       format: THEME_FORMAT, schemaVersion: THEME_SCHEMA_VERSION, id, name, version,
       author: textField(input.author, '作者', 80), description: textField(input.description, '主题说明', 240),
       base: input.base, tokens,
+      ...(hasWallpaperOpacity ? { wallpaperOpacity } : {}),
       ...(css ? { css } : {}),
       ...(desktopCss ? { desktopCss } : {})
     }

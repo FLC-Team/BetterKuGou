@@ -269,6 +269,40 @@ test('same-title tracks reject stale lyrics and time, preserve metadata updates,
   assert.equal(fixture.last(reopened, 'time-update')[0], 0)
 })
 
+test('island progress retains the previous completed song across metadata, seek and reopen', async t => {
+  const fixture = islandFixture(t)
+  const first = { trackId: 'first', title: 'First', artist: 'Artist', cover: 'https://example.test/first.jpg' }
+  const second = { trackId: 'second', title: 'Second', artist: 'Artist', cover: 'https://example.test/second.jpg' }
+  const third = { trackId: 'third', title: 'Third', artist: 'Artist', cover: 'https://example.test/third.jpg' }
+  const publish = (track, id, natural) => fixture.publish('track-update', track, { id, natural })
+  const win = await fixture.open()
+  publish(first, 1, false)
+  assert.deepEqual(plain(fixture.last(win, 'song-update')), [first, null])
+  publish(second, 2, true)
+  assert.deepEqual(plain(fixture.last(win, 'song-update')), [second, first])
+  const corrected = { ...second, title: 'Updated title' }
+  publish(corrected, 2, true)
+  fixture.publish('lyric-update', [{ time: 0, text: 'second lyric' }], 'second')
+  fixture.publish('time-update', 17000, { trackId: 'second', duration: 40000, discontinuity: true })
+  assert.deepEqual(plain(fixture.last(win, 'song-update')), [corrected, first])
+  assert.equal((await fixture.invoke('island-lyric:close', win)).success, true)
+
+  const reopened = await fixture.open()
+  assert.deepEqual(plain(fixture.last(reopened, 'song-update')), [corrected, first])
+  assert.equal(fixture.last(reopened, 'time-update')[0], 17000)
+  publish(corrected, 3, false)
+  assert.deepEqual(plain(fixture.last(reopened, 'song-update')), [corrected, first])
+  publish(corrected, 4, true)
+  assert.deepEqual(plain(fixture.last(reopened, 'song-update')), [corrected, corrected])
+  assert.equal(fixture.last(reopened, 'lyric-update')[0][0].text, 'second lyric')
+  publish(third, 5, false)
+  assert.deepEqual(plain(fixture.last(reopened, 'song-update')), [third, null])
+  publish(first, 6, true)
+  assert.deepEqual(plain(fixture.last(reopened, 'song-update')), [first, third])
+  fixture.publish('track-update', null)
+  assert.deepEqual(plain(fixture.last(reopened, 'song-update')), [null, null])
+})
+
 test('only the intended top frame can show, open the app, control, translate, close or change pointer interception', async t => {
   const fixture = islandFixture(t)
   const childMain = { sender: fixture.main.webContents, senderFrame: {} }
@@ -631,6 +665,15 @@ test('island preload exposes fixed validated operations and independently dispos
   api.setInteractive(false)
   api.openMainWindow('arbitrary-channel')
   assert.deepEqual(sent, [['island-lyric:set-interactive', true], ['island-lyric:set-interactive', false], ['island-lyric:open-main']])
+  const previousTrack = { trackId: 'previous', title: 'Previous', artist: 'Unknown', cover: null }
+  const currentTrack = { ...previousTrack, trackId: 'current', title: 'Current' }
+  exposed.electronAPI.updateTrack(currentTrack, { id: 2, natural: true, ignored: true })
+  assert.deepEqual(plain(sent.at(-1)), ['player:track-update', currentTrack, { id: 2, natural: true }])
+  let songUpdate
+  const releaseSongUpdate = api.onSongUpdate((...args) => { songUpdate = args })
+  ipc.emit('island-lyric:song-update', { sender: 'privileged object' }, currentTrack, previousTrack)
+  assert.deepEqual(songUpdate, [currentTrack, previousTrack])
+  releaseSongUpdate()
   for (const [method, channel, payload] of [
     ['onSongUpdate', 'song-update', { trackId: 'song', title: 'Song' }],
     ['onLyricUpdate', 'lyric-update', [{ time: 0, text: 'Lyric' }]],

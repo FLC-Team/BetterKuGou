@@ -266,11 +266,12 @@ test('installed themes retain built-ins, skip bad packages and deduplicate ident
 
 function loadManager(globals = {}) {
   return loadModule('src/utils/themeManager.js', { ...loadPackages(), ...globals }, [
-    'applyTheme', 'getThemeSnapshot', 'createThemePackage', 'resolveTheme'
+    'applyTheme', 'getThemeSnapshot', 'createThemePackage', 'resolveTheme', 'setMainBackgroundVisible',
+    'previewThemePackage', 'cancelThemePreview'
   ])
 }
 
-function themeFixture(dark = true) {
+function themeFixture(dark = true, globals = {}) {
   const properties = new Map()
   const listeners = new Set()
   const subscriptions = { added: 0, removed: 0 }
@@ -297,6 +298,7 @@ function themeFixture(dark = true) {
     }
   }
   const manager = loadManager({
+    ...globals,
     document: { documentElement: root },
     window: { matchMedia: query => {
       assert.equal(query, '(prefers-color-scheme: dark)')
@@ -311,6 +313,101 @@ function themeFixture(dark = true) {
     }
   }
 }
+
+test('wallpaper effects are independent of automatic colors and removed with the visible image', () => {
+  const { manager, properties, root } = themeFixture()
+  const backgroundEffects = { imageOpacity: 0, componentOpacity: 50, componentBlur: 14 }
+  const settings = { custom: { theme: 'dark', backgroundPaletteEnabled: false, backgroundEffects } }
+  const keys = ['--main-background-opacity-override', '--background-component-opacity', '--background-component-filter']
+  const styles = () => keys.map(name => properties.get(name))
+
+  manager.applyTheme(settings)
+  assert.deepEqual(styles(), [undefined, undefined, undefined])
+  manager.setMainBackgroundVisible(true)
+  assert.deepEqual(styles(), ['0', '50%', 'blur(14px)'])
+  assert.equal(root.dataset.backgroundPalette, undefined)
+
+  const safe = manager.previewThemePackage(manager.createThemePackage(settings), { hideBackground: true })
+  assert.deepEqual(styles(), [undefined, undefined, undefined])
+  manager.cancelThemePreview(safe)
+  assert.deepEqual(styles(), ['0', '50%', 'blur(14px)'])
+
+  manager.applyTheme({ custom: { ...settings.custom, backgroundEffects: { ...backgroundEffects, componentBlur: 0 } } })
+  assert.deepEqual(styles(), ['0', '50%', 'none'])
+  assert.ok(keys.every(name => !Object.hasOwn(manager.createThemePackage(settings).tokens, name)))
+  manager.setMainBackgroundVisible(false)
+  assert.deepEqual(styles(), [undefined, undefined, undefined])
+  assert.equal(root.dataset.backgroundComponentBlur, undefined)
+})
+
+test('wallpapers create independent portable themes while rendering uses the saved editable tokens', async () => {
+  const wallpaper = await import('../src/themes/backgroundPalette.mjs')
+  const packages = loadPackages()
+  const { createWallpaperThemePatch } = loadModule('src/themes/wallpaperTheme.js', { ...packages, ...wallpaper }, ['createWallpaperThemePatch'])
+  const fixture = themeFixture()
+  const { manager, properties, root } = fixture
+  const original = themePackage()
+  const settings = { custom: { theme: original.id, themePackages: [original] } }
+  const firstImage = 'a'.repeat(64)
+  const dark = wallpaper.analyzeBackgroundPixels(new Uint8ClampedArray([20, 140, 75, 255]))
+  const first = createWallpaperThemePatch(settings.custom, firstImage, dark, 'light')
+  assert.equal(first.backgroundThemeSource, firstImage)
+  assert.equal(first.themePackages[0], original)
+  assert.equal(first.themePackages[1].base, 'dark')
+  assert.notEqual(first.theme, original.id)
+
+  const bright = wallpaper.analyzeBackgroundPixels(new Uint8ClampedArray([240, 209, 173, 255]))
+  const second = createWallpaperThemePatch(first, 'b'.repeat(64), bright, 'dark')
+  assert.equal(second.themePackages[0], original)
+  assert.equal(second.themePackages[1], first.themePackages[1])
+  assert.equal(second.themePackages[2].base, 'light')
+  assert.notEqual(first.theme, second.theme)
+
+  settings.custom = second
+  manager.applyTheme(settings)
+  assert.equal(root.dataset.backgroundPalette, '')
+  assert.equal(root.dataset.theme, second.theme)
+  assert.equal(root.dataset.themeBase, 'light')
+  assert.equal(root.style.colorScheme, 'light')
+  assert.equal(properties.get('--main-background-opacity'), String(second.themePackages[2].wallpaperOpacity))
+  fixture.changeSystem(true)
+  assert.equal(root.dataset.themeBase, 'light')
+
+  second.themePackages[2].tokens['--color-primary'] = '#472991'
+  second.themePackages[2].tokens['--color-primary-fill'] = '#6153ab'
+  manager.applyTheme(settings)
+  assert.equal(properties.get('--color-primary'), '#472991')
+  assert.equal(properties.get('--color-primary-fill'), '#6153ab')
+  const shared = manager.createThemePackage(settings)
+  assert.equal(shared.wallpaperOpacity, second.themePackages[2].wallpaperOpacity)
+  assert.equal(shared.tokens['--color-primary-fill'], '#6153ab')
+  assert.equal(shared.backgroundThemeSource, undefined)
+
+  const studio = manager.previewThemePackage(shared)
+  const recovery = manager.previewThemePackage(manager.createThemePackage({ custom: { theme: 'dark' } }), { hideBackground: true })
+  assert.equal(manager.cancelThemePreview(studio), false)
+  assert.equal(root.dataset.backgroundHidden, '')
+  assert.equal(root.dataset.backgroundPalette, undefined)
+  assert.equal(properties.has('--main-background-opacity'), false)
+  assert.equal(properties.get('--color-primary-fill'), 'var(--color-primary)')
+  manager.applyTheme(settings)
+  assert.equal(root.dataset.themeBase, 'dark')
+  assert.equal(manager.cancelThemePreview(recovery), true)
+  assert.equal(root.dataset.backgroundHidden, undefined)
+  assert.equal(root.dataset.backgroundPalette, '')
+  assert.equal(root.dataset.themeBase, 'light')
+  assert.equal(properties.get('--color-primary'), '#472991')
+
+  manager.applyTheme({ custom: { ...settings.custom, theme: original.id } })
+  assert.equal(root.dataset.backgroundPalette, undefined)
+  assert.equal(properties.get('--color-primary-fill'), 'var(--color-primary)')
+  assert.equal(root.dataset.themeBase, 'dark')
+  assert.equal(properties.get('--color-primary'), original.tokens['--color-primary'])
+
+  const full = { themePackages: Array.from({ length: packages.MAX_INSTALLED_THEMES }, (_, index) => ({ id: `theme-${index}` })) }
+  assert.throws(() => createWallpaperThemePatch(full, firstImage, dark, 'dark'), /50/)
+  assert.equal(full.themePackages.length, packages.MAX_INSTALLED_THEMES)
+})
 
 test('switching installed themes fully replaces visual values and reports their base', () => {
   const fixture = themeFixture()
