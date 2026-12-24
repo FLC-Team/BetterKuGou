@@ -3,6 +3,9 @@ const fsp = fs.promises
 const path = require('path')
 const logger = require('./logger')
 const { normalizeAudioEffects } = require('./audioEffectsConfig.cjs')
+const { normalizeAudioVisualizer } = require('./audioVisualizerConfig.cjs')
+const { normalizeMirrorUrl } = require('./services/updateWorker.cjs')
+const { normalizeProxySettings } = require('./services/networkProxy')
 
 const {
   isAutoLaunchSupported,
@@ -11,6 +14,11 @@ const {
 } = require('./autoLaunch')
 
 const CURRENT_SCHEMA_VERSION = 1
+
+function normalizeAudioOutput(value) {
+  const id = text => typeof text === 'string' && text.length <= 512 && !/[\u0000-\u001f]/.test(text) ? text : ''
+  return { deviceId: id(value?.deviceId), exclusiveDeviceId: id(value?.exclusiveDeviceId), exclusive: value?.exclusive === true }
+}
 
 const desktopLyricDefaults = Object.freeze({
   fontSize: 'medium', theme: 'classic', locked: false, bounds: null,
@@ -121,12 +129,19 @@ function mergeDeep(target, source) {
 function normalizeFullscreenLyrics(raw) {
   const value = isPlainObject(raw) ? raw : {}
   const bool = key => typeof value[key] === 'boolean' ? value[key] : true
-  const number = (key, fallback, min, max) => Number.isFinite(value[key])
-    ? Math.round(Math.max(min, Math.min(max, value[key]))) : fallback
+  const number = (key, fallback, min, max, step = 1) => Number.isFinite(value[key])
+    ? Math.round(Math.max(min, Math.min(max, value[key])) / step) * step : fallback
   const font = value.fontFamily
   return {
     karaokeEnabled: bool('karaokeEnabled'), blurEnabled: bool('blurEnabled'),
     blurPercent: number('blurPercent', 25, 0, 100), showControls: bool('showControls'),
+    controlsLayout: value.controlsLayout === 'compact' ? 'compact' : 'full',
+    autoHideControls: value.autoHideControls === true,
+    lineAnimation: value.lineAnimation === 'wheel' ? 'wheel' : 'scroll',
+    wheelOpening: value.wheelOpening === 'left' || value.wheelOpening === 'right' ? value.wheelOpening : null,
+    wheelArcDegrees: number('wheelArcDegrees', 54, 36, 144, 6),
+    wheelSpacingPercent: number('wheelSpacingPercent', 120, 100, 150, 5),
+    wheelPace: ['old', 'soft', 'brisk'].includes(value.wheelPace) ? value.wheelPace : 'brisk',
     position: value.position === 'left' ? 'left' : 'right',
     alignment: ['left', 'center', 'right'].includes(value.alignment) ? value.alignment : 'center',
     fontSize: number('fontSize', 32, 16, 64), lineSpacing: number('lineSpacing', 12, 0, 40),
@@ -257,6 +272,7 @@ function ensureSchema(settings) {
     normalized.playback[key] = typeof normalized.playback[key] === 'boolean' ? normalized.playback[key] : fallback
   }
   normalized.playback.quality = ['128', '320', 'flac', 'high'].includes(normalized.playback.quality) ? normalized.playback.quality : '128'
+  normalized.playback.audioOutput = normalizeAudioOutput(normalized.playback.audioOutput)
   if (!isPlainObject(normalized.download)) normalized.download = cloneDeep(defaultsCache.download)
   normalized.download.offlinePlaylistCacheEnabled = typeof normalized.download.offlinePlaylistCacheEnabled === 'boolean' ? normalized.download.offlinePlaylistCacheEnabled : true
   normalized.download.cacheSizeIndex = Number.isInteger(normalized.download.cacheSizeIndex) && normalized.download.cacheSizeIndex >= 0 && normalized.download.cacheSizeIndex <= 5 ? normalized.download.cacheSizeIndex : 0
@@ -271,6 +287,7 @@ function ensureSchema(settings) {
   normalized.islandLyrics = normalizeIslandLyrics(normalized.islandLyrics)
   normalized.taskbarLyrics = normalizeTaskbarLyrics(normalized.taskbarLyrics)
   if (!isPlainObject(normalized.custom)) normalized.custom = cloneDeep(defaultsCache.custom)
+  normalized.custom.disableDynamicCursor = normalized.custom.disableDynamicCursor === true
   normalized.custom.backgroundImage = normalizeBackgroundImageId(normalized.custom.backgroundImage)
   normalized.custom.backgroundThemeSource = normalizeBackgroundImageId(normalized.custom.backgroundThemeSource)
   const backgroundPaletteEnabled = settings?.custom?.backgroundPaletteEnabled
@@ -278,16 +295,20 @@ function ensureSchema(settings) {
     ? backgroundPaletteEnabled : !normalized.custom.backgroundImage
   normalized.custom.backgroundEffects = normalizeBackgroundEffects(normalized.custom.backgroundEffects)
   normalized.audioEffects = normalizeAudioEffects(normalized.audioEffects)
+  normalized.audioVisualizer = normalizeAudioVisualizer(normalized.audioVisualizer)
   if (!isPlainObject(normalized.software)) normalized.software = cloneDeep(defaultsCache.software)
   normalized.software.telemetryEnabled = normalized.software.telemetryEnabled === true
   normalized.software.minimizeToTray = normalized.software.minimizeToTray === true
   normalized.software.promptBeforeClose = typeof normalized.software.promptBeforeClose === 'boolean' ? normalized.software.promptBeforeClose : true
+  normalized.software.proxy = normalizeProxySettings(normalized.software.proxy)
   const updates = isPlainObject(normalized.software.updates) ? normalized.software.updates : {}
   normalized.software.updates = {
     autoCheck: typeof updates.autoCheck === 'boolean' ? updates.autoCheck : true,
     autoDownload: typeof updates.autoDownload === 'boolean' ? updates.autoDownload : false,
     channel: ['stable', 'beta'].includes(updates.channel) ? updates.channel : 'stable'
   }
+  const mirrorUrl = normalizeMirrorUrl(updates.mirror?.url)
+  if (mirrorUrl) normalized.software.updates.mirror = { url: mirrorUrl, enabled: updates.mirror.enabled === true }
   return normalized
 }
 
@@ -364,13 +385,15 @@ function createDefaults(app) {
       preferSimplifiedChinese: true,
       segmentLyrics: false,
       showProfanity: false,
-      quality: '128'
+      quality: '128',
+      audioOutput: normalizeAudioOutput()
     },
     fullscreenLyrics: normalizeFullscreenLyrics(),
     desktopLyrics: { ...desktopLyricDefaults },
     islandLyrics: normalizeIslandLyrics(),
     taskbarLyrics: normalizeTaskbarLyrics(),
     audioEffects: normalizeAudioEffects(),
+    audioVisualizer: normalizeAudioVisualizer(),
     download: {
       offlinePlaylistCacheEnabled: true,
       offlineCachePath: '',
@@ -382,6 +405,7 @@ function createDefaults(app) {
     },
     custom: {
       playerStyle: 'default',
+      disableDynamicCursor: false,
       theme: 'dark',
       themePackages: [],
       backgroundImage: '',
@@ -398,6 +422,7 @@ function createDefaults(app) {
       autoLaunch: false,
       telemetryEnabled: false,
       updates: { autoCheck: true, autoDownload: false, channel: 'stable' },
+      proxy: { mode: 'auto', server: '' },
       restorePlaylist: true,
       restorePlaybackState: true,
       defaultPage: 'home',
@@ -474,7 +499,7 @@ function getSettings() {
 }
 
 /** 按调用顺序执行整个设置事务，成功落盘后才发布缓存和通知。 */
-async function setSettings(nextSettings, { merge = true, removedPaths = [], allowTelemetryChange = false } = {}) {
+async function setSettings(nextSettings, { merge = true, removedPaths = [], allowTelemetryChange = false, fromBackup = false } = {}) {
   if (!settingsCache) {
     throw new Error('Settings store not initialized')
   }
@@ -488,19 +513,19 @@ async function setSettings(nextSettings, { merge = true, removedPaths = [], allo
   }
   const payload = cloneDeep(nextSettings)
   const removals = cloneDeep(removedPaths)
-  const task = commitQueue.then(() => commitSettings(payload, merge, removals, allowTelemetryChange))
+  const task = commitQueue.then(() => commitSettings(payload, { merge, removals, allowTelemetryChange, fromBackup }))
   // 调用者仍能收到本次失败，后续事务继续使用最后一次成功的缓存。
   commitQueue = task.catch(() => {})
   return task
 }
 
 /** 队列内读取已提交状态，协调系统自启设置与磁盘提交，失败时保留旧缓存。 */
-async function commitSettings(nextSettings, merge, removedPaths, allowTelemetryChange) {
+async function commitSettings(nextSettings, { merge, removals, allowTelemetryChange, fromBackup }) {
   let updated
   if (merge) {
-    const base = removedPaths.length ? cloneDeep(settingsCache) : settingsCache
+    const base = removals.length ? cloneDeep(settingsCache) : settingsCache
     // Apply removals before the final patch: delete-then-edit of a subtree must not restore its old fields.
-    for (const keys of removedPaths) {
+    for (const keys of removals) {
       let parent = base
       for (const key of keys.slice(0, -1)) parent = isPlainObject(parent) ? parent[key] : null
       if (isPlainObject(parent)) delete parent[keys.at(-1)]
@@ -510,12 +535,28 @@ async function commitSettings(nextSettings, merge, removedPaths, allowTelemetryC
     updated = cloneDeep(nextSettings)
   }
   updated = ensureSchema(updated)
+  if (fromBackup) {
+    if (updated.software.updates.mirror) updated.software.updates.mirror.enabled = false
+    updated.software.proxy = cloneDeep(settingsCache.software.proxy)
+  } else if (!merge && !Object.hasOwn(nextSettings.software?.updates || {}, 'mirror')) {
+    delete updated.software.updates.mirror
+  } else if (settingsCache.software.updates.mirror) {
+    updated.software.updates.mirror = cloneDeep(settingsCache.software.updates.mirror)
+  } else {
+    delete updated.software.updates.mirror
+  }
+  if (fromBackup) updated.playback.audioOutput = cloneDeep(settingsCache.playback.audioOutput)
   // 只有主窗口显式编辑能改变本机授权，导入和排队中的旧快照保留最近一次已提交的选择。
   if (!merge || !allowTelemetryChange || typeof nextSettings.software?.telemetryEnabled !== 'boolean') {
     updated.software.telemetryEnabled = settingsCache.software.telemetryEnabled
   }
   // 路径只能在迁移已校验后提交；旧草稿、重置和导入不能绕过文件迁移。
   updated.download.offlineCachePath = settingsCache.download.offlineCachePath
+  if (fromBackup) {
+    // 新备份没有播放快照。读取事务中的最新会话，避免导入覆盖排队中的进度保存。
+    if (!Object.hasOwn(nextSettings, 'session')) updated.session = settingsCache.session
+    updated.download.cachePath = settingsCache.download.cachePath
+  }
   if (!updated.software) {
     updated.software = {}
   }
@@ -577,6 +618,22 @@ function onSettingsChange(listener) {
   return () => listeners.delete(listener)
 }
 
+/** Only the native update confirmation handler may commit an enabled mirror. */
+function setUpdateMirror(value) {
+  const url = normalizeMirrorUrl(value?.url)
+  if (!settingsCache || !url) return Promise.reject(new TypeError('请填写有效的公开 HTTPS 加速源。'))
+  const task = commitQueue.then(async () => {
+    const updated = cloneDeep(settingsCache)
+    updated.software.updates.mirror = { url, enabled: value.enabled === true }
+    await writeSettingsToDisk(updated)
+    settingsCache = updated
+    notifyListeners()
+    return getSettings()
+  })
+  commitQueue = task.catch(() => {})
+  return task
+}
+
 /** 迁移专用事务：只提交已验证的缓存目录，避免自启等无关系统副作用。 */
 function setOfflineCacheDirectory(directory) {
   if (!settingsCache) return Promise.reject(new Error('Settings store not initialized'))
@@ -626,12 +683,42 @@ async function overwriteSettings(newSettings) {
   return setSettings(newSettings, { merge: false })
 }
 
+/** Prevent a trimmed backup from overwriting the live settings file, including through links. */
+async function isLiveSettingsFile(targetPath) {
+  const resolve = filename => process.platform === 'win32' ? path.resolve(filename).toLowerCase() : path.resolve(filename)
+  if (resolve(targetPath) === resolve(settingsFilePath)) return true
+  try {
+    const target = await fsp.stat(targetPath, { bigint: true })
+    const live = await fsp.stat(settingsFilePath, { bigint: true })
+    return live.ino !== 0n && target.ino === live.ino && target.dev === live.dev
+  } catch (error) {
+    if (error.code !== 'ENOENT') throw error
+    return false
+  }
+}
+
+/** 导出设置偏好，播放快照与缓存位置由本机设置文件维护。 */
 async function exportSettings(targetPath) {
   if (!targetPath) {
     throw new Error('targetPath is required for export')
   }
-  const backup = getSettings()
+  if (!settingsCache) throw new Error('Settings store not initialized')
+  if (await isLiveSettingsFile(targetPath)) throw new Error('请选择其他位置，不能覆盖应用正在使用的设置文件。')
+  const backup = {
+    ...settingsCache,
+    playback: { ...settingsCache.playback },
+    download: { ...settingsCache.download },
+    software: { ...settingsCache.software }
+  }
+  delete backup.session
+  delete backup.playback.audioOutput
+  delete backup.download.cachePath
+  delete backup.download.offlineCachePath
   delete backup.software.telemetryEnabled
+  delete backup.software.proxy
+  if (backup.software.updates.mirror) {
+    backup.software.updates = { ...backup.software.updates, mirror: { ...backup.software.updates.mirror, enabled: false } }
+  }
   const data = JSON.stringify(backup, null, 2)
   await fsp.writeFile(targetPath, data, 'utf8')
   return targetPath
@@ -640,7 +727,7 @@ async function exportSettings(targetPath) {
 async function importSettings(sourcePath) {
   const raw = await fsp.readFile(sourcePath, 'utf8')
   const parsed = JSON.parse(raw)
-  await overwriteSettings(parsed)
+  await setSettings(parsed, { merge: false, fromBackup: true })
   return getSettings()
 }
 
@@ -663,6 +750,7 @@ module.exports = {
   getSettings,
   setSettings,
   setOfflineCacheDirectory,
+  setUpdateMirror,
   overwriteSettings,
   onSettingsChange,
   getSettingsFilePath,

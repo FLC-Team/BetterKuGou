@@ -10,7 +10,16 @@ const quietLogger = Object.fromEntries(['log', 'trace', 'debug', 'info', 'warn',
 const flush = async () => {
   for (let count = 0; count < 4; count++) await new Promise(resolve => setImmediate(resolve))
 }
+const finishPlaybackFade = async player => {
+  const deadline = performance.now() + 1000
+  while (player.playbackFade?.active && performance.now() < deadline) {
+    await new Promise(resolve => setTimeout(resolve, 16))
+  }
+  assert.ok(!player.playbackFade?.active, 'the transport fade completed')
+}
 const song = hash => ({ hash, name: hash, album_audio_id: 1 })
+// Fix only the random draw, keeping production selection, history and retry behavior.
+const fixedDraw = value => Object.assign(Object.create(Math), { random: () => value })
 let lyricConversion
 test.before(async () => {
   const [core, simplified, traditional] = await Promise.all([
@@ -55,6 +64,7 @@ function loadComponent(filename, overrides = {}) {
     document: { ...events, body: { style: { overflow: 'auto' } } },
     localStorage: { getItem: () => null, setItem: () => {} },
     getSongDetail: async () => ({ status: 1, data: [] }),
+    getShuffleGenres: async () => new Map(),
     getSongUrl: async hash => ({ status: 1, url: `https://example.test/${hash}.mp3` }),
     getCloudSongUrl: async () => { throw new Error('Cloud playback tests must provide a URL response') },
     uploadPlayHistory: async () => ({ status: 1 }),
@@ -62,7 +72,7 @@ function loadComponent(filename, overrides = {}) {
     getPlaylistCacheAPI: () => sandbox.window.electronAPI?.playlistCache || null,
     waitForPlaylistCacheSession: async () => sandbox.window.electronAPI?.playlistCache || null,
     getPlaylistCacheSessionVersion: () => 0,
-    PlaylistDrawer: {}, ContextMenu: {}, AnimatedSelect: {}, LyricView: {}, VolumeControl: {}, ArtworkCover: {}, TransitionGroup: {}, SongBadges: {}, SongTitle: {}, ArtistLinks: {}, LibraryActions: {}, AnimatedSlider: {},
+    PlaylistDrawer: {}, ContextMenu: {}, AnimatedSelect: {}, LyricView: {}, VolumeControl: {}, ArtworkCover: {}, TransitionGroup: {}, SongBadges: {}, SongTitle: {}, ArtistLinks: {}, LibraryActions: {}, AnimatedSlider: {}, LyricTimingControl: {},
     contextMenuManager: menuManager,
     useSettingsStore: () => ({ settings: { playback: { quality: '128', preloadNextTrack: false, smoothTrackSwitch: false, skipTrailingSilence: false }, custom: {} }, async updateSettings() {} }),
     ...Object.fromEntries(['playlistIcon', 'repeatAllIcon', 'repeatOneIcon', 'shuffleIcon',
@@ -79,7 +89,8 @@ function loadComponent(filename, overrides = {}) {
   const qualitySource = fs.readFileSync(path.join(playerDirectory, '..', '..', 'utils', 'playbackQuality.js'), 'utf8')
     .replace(/\bexport (?=(?:function|const))/g, '')
   vm.runInContext(qualitySource, sandbox)
-  for (const filename of ['songMetadata.js', 'desktopLyrics.js', 'lyricProcessing.js', 'listeningHistory.js', 'playbackTransition.js', 'trailingSilence.js']) {
+  for (const filename of ['songMetadata.js', 'desktopLyrics.js', 'lyricTiming.js', 'lyricProcessing.js', 'listeningHistory.js',
+    'shuffleListening.js', 'shufflePreferences.js', 'shufflePlayback.js', 'playbackTransition.js', 'trailingSilence.js', 'audioOutput.js']) {
     const utility = fs.readFileSync(path.join(playerDirectory, '..', '..', 'utils', filename), 'utf8')
       .replace(/^import[^\n]*\n/gm, '')
       .replace(/\bexport (?=(?:async |function|const))/g, '')
@@ -223,7 +234,7 @@ function effectsBoundary(options = {}) {
   }
   return { calls, leases, released, engine, api, disposed: () => disposed, unsubscribed: () => unsubscribed,
     overrides: { window: { addEventListener() {}, removeEventListener() {}, electronAPI: { audioEffects: api } },
-      createAudioEffectsEngine: () => { calls.push(['create']); return engine } },
+      createAudioEffectsEngine: ({ nativeEffects }) => { calls.push(['create', nativeEffects]); return engine } },
     publish(value) { state = value; listener?.(value) } }
 }
 
@@ -283,6 +294,7 @@ test('deleting a stalled candidate aborts its wait immediately and retains a pau
   const controller = player.songAbortController
   await player.handleRemoveSong(1)
   await loading; await flush()
+  await finishPlaybackFade(player)
   assert.equal(controller.signal.aborted, true)
   assert.equal(player.isLoadingSong, false)
   assert.equal(player.currentSong.hash, 'A')
@@ -368,6 +380,43 @@ test('delayed output keeps lyrics, desktop identity and checkpoints with the aud
   assert.equal(tracks.at(-1).trackId, 'C')
   assert.equal(lyrics.at(-1).trackId, 'C')
   assert.equal(player.getActiveAudio().currentTime, 20)
+})
+
+test('manual reselection from pause resets buffered output only when a different track commits', async t => {
+  const boundary = effectsBoundary()
+  const { player } = createPlayer(t, { ...boundary.overrides, getSongUrl: async hash => hash === 'unavailable' ? { status: 0 }
+    : { status: 1, url: `https://example.test/${hash}.mp3` } })
+  player.playlist = [song('A'), song('unavailable'), song('B'), song('C'), song('D')]
+  const trackChanges = () => boundary.calls.filter(call => call[0] === 'track').map(call => call[1])
+  await player.requestSong(player.playlist[0])
+  const firstDeck = player.getActiveAudio()
+  firstDeck.currentTime = 40
+  player.togglePlay()
+  await finishPlaybackFade(player)
+  assert.equal(await player.handlePlaylistPlay(player.playlist[0]), true)
+  assert.equal(firstDeck.currentTime, 40)
+  assert.equal(trackChanges().length, 1)
+
+  player.togglePlay()
+  await finishPlaybackFade(player)
+  assert.equal(await player.handlePlaylistPlay(player.playlist[1]), false)
+  assert.equal(trackChanges().length, 1)
+  assert.equal(firstDeck.paused, true)
+  assert.equal(firstDeck.playCount, 2)
+
+  assert.equal(await player.handlePlaylistPlay(player.playlist[2]), true)
+  assert.equal(player.currentSong.hash, 'B')
+  assert.equal(trackChanges().at(-1).resetBufferedAudio, true)
+  assert.equal(firstDeck.playCount, 2)
+  assert.equal(firstDeck.src, '')
+
+  assert.equal(await player.handlePlaylistPlay(player.playlist[3]), true)
+  assert.equal(trackChanges().at(-1).resetBufferedAudio, false)
+  const currentDeck = player.getActiveAudio()
+  currentDeck.ended = true
+  currentDeck.paused = true
+  assert.equal(await player.requestSong(player.playlist[4], 'auto'), true)
+  assert.equal(trackChanges().at(-1).resetBufferedAudio, false)
 })
 
 test('natural repeats preserve the effects queue while a subsequent explicit seek still flushes it', async t => {
@@ -473,6 +522,7 @@ test('presentation clocks drive lyrics, desktop and checkpoints while seeking re
   assert.equal(audio.currentTime, 40)
   assert.equal(boundary.calls.filter(call => call[0] === 'transport').at(-1)[1].seeking, true)
   player.togglePlay()
+  await finishPlaybackFade(player)
   assert.equal(boundary.calls.filter(call => call[0] === 'transport').at(-1)[1].playing, false)
 })
 
@@ -500,9 +550,15 @@ test('native init failure and unsupported platforms keep the selected media play
     const { player } = createPlayer(t, boundary.overrides)
     assert.equal(await player.loadSong(song('A')), true)
     assert.equal(player.getActiveAudio().paused, false)
-    assert.equal(player.getActiveAudio().volume, 0.8)
-    if (options.state) assert.equal(boundary.calls.filter(call => call[0] === 'create').length, 0)
-    else assert.match(player.audioEffectsError, /宿主暂不可用/)
+    if (options.state) {
+      assert.deepEqual(boundary.calls.find(call => call[0] === 'create'), ['create', false])
+      assert.equal(player.getActiveAudio().volume, 1)
+      assert.deepEqual(boundary.calls.filter(call => call[0] === 'master').at(-1), ['master', 0.8, false])
+    } else {
+      await finishPlaybackFade(player)
+      assert.equal(player.getActiveAudio().volume, 0.8)
+      assert.match(player.audioEffectsError, /宿主暂不可用/)
+    }
   }
 })
 
@@ -1166,12 +1222,237 @@ test('external selection aligns queue index before next-track navigation', async
   assert.equal(player.currentIndex, 3)
 })
 
+test('shuffle reservations, priority insertions and history share a round across paused restoration', async t => {
+  const { player, audio } = createPlayer(t, { Math: fixedDraw(0) })
+  const rows = player.playlist = ['A', 'B', 'C', 'D'].map(song)
+  await player.requestSong(rows[0])
+  player.setPlayMode('shuffle')
+  const snapshot = () => JSON.parse(JSON.stringify(player.getPlaybackSnapshot().playbackState.shuffle))
+  const initial = snapshot()
+  for (let i = 0; i < 30; i++) assert.equal(player.peekNavigation().song, rows[1])
+  assert.deepEqual(snapshot(), initial)
+  player.addToPlayNextQueue(rows[3])
+  await player.playNext()
+  assert.equal(player.currentSong.hash, 'D')
+  assert.deepEqual(snapshot().remaining, [1, 2])
+  await player.playPrevious()
+  assert.equal(player.currentSong.hash, 'A')
+  assert.equal(player.peekNavigation().song.hash, 'D')
+  audio.pause()
+  const restored = createPlayer(t, { Math: fixedDraw(0) })
+  restored.player.playlist = rows.map(row => ({ ...row }))
+  restored.player.initialPlaybackState = JSON.parse(JSON.stringify({
+    ...player.getPlaybackSnapshot().playbackState, songHash: 'A'
+  }))
+  restored.component.watch.song.handler.call(restored.player, restored.player.playlist[0])
+  await flush()
+  assert.equal(restored.audio.paused, true)
+  assert.deepEqual(JSON.parse(JSON.stringify(restored.player.shuffleSession.snapshot())), snapshot())
+  for (const hash of ['D', 'B', 'C', 'A']) {
+    const next = restored.player.peekNavigation().song
+    assert.equal(next.hash, hash)
+    await restored.player.playNext()
+    assert.equal(restored.player.currentSong, next)
+  }
+  assert.equal(restored.player.shuffleSession.snapshot().remaining.length, 3)
+})
+
+test('shuffle covers every valid occurrence across rounds and rejects stale or malformed checkpoints', () => {
+  const { sandbox } = loadComponent('MusicPlayer.js')
+  let seed = 12345
+  const random = () => ((seed = Math.imul(1664525, seed) + 1013904223 >>> 0) / 2 ** 32)
+  const queue = Array.from({ length: 1000 }, (_, i) => ({ hash: String(i), singername: 'Artist' + (i % 10) }))
+  queue.push({ ...queue[0], fileid: 20 }, { ...queue[0], source: 'cloud', sourceUserId: '1' })
+  const shuffle = sandbox.createShufflePlayback({ owner: '1', random })
+  shuffle.sync(queue, queue[0])
+  const saved = shuffle.snapshot()
+  for (const change of [{ owner: '2' }, { signature: 'other' }, { remaining: [1, 1] }, { remaining: [-1] },
+    { cursor: 99 }, { history: [99999] }, { history: [1] }, { version: 2 }]) {
+    assert.equal(shuffle.restore({ ...saved, ...change }, queue[0]), false)
+  }
+  const heard = new Set([queue[0]])
+  let previous = queue[0]
+  const orders = []
+  for (let round = 0; round < 2; round++) {
+    while (heard.size < queue.length) {
+      const selection = shuffle.peek()
+      assert.equal(heard.has(selection.song), false)
+      if (!heard.size) assert.notEqual(selection.song.hash, previous.hash)
+      heard.add(selection.song)
+      previous = selection.song
+      shuffle.commit(previous, { selection })
+    }
+    orders.push([...heard].map(song => song.hash))
+    heard.clear()
+    assert.equal(shuffle.snapshot().remaining.length, 0)
+    assert.equal(shuffle.snapshot().history.length, 200)
+  }
+  assert.notDeepEqual(orders[0], orders[1])
+})
+
+test('shuffle learns from returned genres, explores uniformly and ignores stale responses and cloud copies', async () => {
+  const { sandbox } = loadComponent('MusicPlayer.js')
+  const queue = ['A', 'B', 'C', 'D'].map((hash, index) => ({ hash, album_audio_id: index + 1 }))
+  queue[3].source = 'cloud'
+  async function choose(kind, explore, stale) {
+    // A and C share a genre. Place the ticket just either side of the neutral 50% split.
+    const draws = [explore ? 0.1 : 0.8, kind === 'early' ? 0.49 : 0.51]
+    const shuffle = sandbox.createShufflePlayback({ random: () => draws.shift() })
+    shuffle.sync(queue, queue[0])
+    await shuffle.enrichGenres(async ids => {
+      assert.deepEqual([...ids], ['1', '2', '3'])
+      if (stale) shuffle.sync(queue.slice(), queue[0])
+      return new Map([['1', ['摇滚']], ['3', ['摇滚']]])
+    }, () => true)
+    shuffle.commit(queue[1], { feedback: { key: 'catalog:a', kind } })
+    return shuffle.peek().song.hash
+  }
+  assert.equal(await choose('early'), 'D')
+  assert.equal(await choose('complete'), 'C')
+  assert.equal(await choose('early', true), 'C')
+  assert.equal(await choose('early', false, true), 'C')
+})
+
+test('shuffle commits only audible feedback without login, independent of history upload and volume', async t => {
+  let clock = 0
+  const { player, audio } = createPlayer(t, { Math: fixedDraw(0), performance: { now: () => clock } })
+  player.settingsStore.settings.playback.syncPlayHistory = false
+  const rows = player.playlist = ['A', 'B', 'C', 'D'].map(song)
+  await player.requestSong(rows[0])
+  player.setPlayMode('shuffle')
+  const listen = seconds => {
+    player.sampleListeningHistory()
+    for (let i = 0; i < seconds; i++) {
+      clock += 1000
+      audio.currentTime++
+      player.sampleListeningHistory()
+    }
+  }
+  const votes = () => player.shuffleSession.snapshot().preferences.entries
+  listen(3)
+  assert.equal(votes().length, 0)
+  await player.playNext()
+  assert.equal(votes().length, 1)
+  assert.ok(votes()[0][1] < 0)
+  player.isMuted = true
+  listen(12)
+  await player.playNext()
+  assert.equal(votes().length, 1)
+  player.isMuted = false
+  listen(170)
+  audio.currentTime = audio.duration
+  audio.ended = true
+  audio.paused = true
+  player.handleEnded()
+  await flush()
+  assert.equal(player.currentSong.hash, 'D')
+  assert.equal(votes().length, 2)
+  assert.ok(votes()[1][1] > 0)
+  await player.requestSong(rows[0])
+  assert.equal(player.shuffleSession.snapshot().preferences.entries.length, 2)
+  assert.ok(votes().at(-1)[1] > 0, 'explicitly replaying the skipped song outweighs an isolated skip')
+})
+
+test('shuffle retains the current listening interval through a failed or reversed request and isolates account changes', async t => {
+  let owner = 'one', clock = 0, pending
+  const { player, audio } = createPlayer(t, {
+    localStorage: { getItem: key => key === 'kugou_userid' ? owner : '', setItem() {} },
+    performance: { now: () => clock }, Math: fixedDraw(0),
+    getSongUrl: async hash => hash === 'A' ? { status: 1, url: 'https://example.test/A.mp3' }
+      : pending ? pending.promise : { status: 0 }
+  })
+  player.playlist = ['A', 'B'].map(song)
+  await player.requestSong(player.playlist[0])
+  player.setPlayMode('shuffle')
+  player.sampleListeningHistory()
+  clock += 3000
+  audio.currentTime = 3
+  player.sampleListeningHistory()
+  const before = JSON.stringify(player.shuffleSession.snapshot())
+  await player.playNext()
+  assert.equal(JSON.stringify(player.shuffleSession.snapshot()), before)
+  pending = deferred()
+  const moving = player.playNext()
+  await flush()
+  await player.playPrevious()
+  await moving
+  await flush()
+  assert.equal(JSON.stringify(player.shuffleSession.snapshot()), before)
+  const loading = player.playNext()
+  await flush()
+  owner = 'two'
+  player.resetShuffleAccount()
+  pending.resolve({ status: 1, url: 'https://example.test/B.mp3' })
+  await loading
+  assert.equal(player.currentSong.hash, 'B')
+  assert.equal(player.shuffleSession.snapshot().owner, 'two')
+  assert.equal(player.shuffleSession.snapshot().preferences.entries.length, 0)
+})
+
+test('shuffle skips over pending audio without consuming it, even when optional tag lookups fail', async t => {
+  let clock = 0
+  const stale = deferred()
+  const { player, audio } = createPlayer(t, {
+    Math: fixedDraw(0), performance: { now: () => clock },
+    getShuffleGenres: async () => { throw Object.assign(new Error('offline'), { code: 'ERR_NETWORK' }) },
+    getSongUrl: async hash => hash === 'B' ? stale.promise : { status: 1, url: 'https://example.test/' + hash }
+  })
+  player.playlist = ['A', 'B', 'C', 'D'].map(song)
+  await player.requestSong(player.playlist[0])
+  player.setPlayMode('shuffle')
+  clock += 2000
+  audio.currentTime = 2
+  const first = player.playNext()
+  await flush()
+  assert.equal(player.loadingSongTarget.hash, 'B')
+  await player.playNext()
+  await first
+  await flush()
+  assert.equal(player.currentSong.hash, 'C')
+  stale.resolve({ status: 1, url: 'https://example.test/B' })
+  await flush()
+  const state = player.shuffleSession.snapshot()
+  assert.deepEqual([...state.remaining], [1, 3])
+  assert.deepEqual([...state.history], [0, 2])
+  assert.equal(state.preferences.entries.length, 1)
+  assert.equal(state.preferences.entries[0][1], -1)
+})
+
+test('shuffle tracks edits by occurrence, removes the current row through priority and resets a whole list', async t => {
+  const { player, component } = createPlayer(t, { Math: fixedDraw(0) })
+  const rows = player.playlist = ['A', 'B', 'C', 'D'].map(song)
+  await player.requestSong(rows[0])
+  player.setPlayMode('shuffle')
+  await player.playNext()
+  const copy = { ...rows[0] }
+  player.playlist = [rows[3], copy, rows[1], rows[0], rows[2]]
+  const state = () => player.getShuffleSession().snapshot()
+  assert.deepEqual([...state().remaining], [0, 1, 4])
+  assert.deepEqual([...state().history], [3, 2])
+  player.addToPlayNextQueue(rows[2])
+  await player.handleRemoveSong(2)
+  assert.equal(player.currentSong.hash, 'C')
+  assert.deepEqual([...state().remaining], [0, 1])
+  await player.playPrevious()
+  assert.equal(player.currentSong, rows[0])
+  player.replaceShuffleQueue()
+  const old = player.playlist
+  player.playlist = rows.slice()
+  player.song = rows[3]
+  component.watch.playlist.handler.call(player, player.playlist, old)
+  await player.requestSong(rows[3])
+  assert.equal(player.currentSong, rows[3])
+  assert.deepEqual([...state().history], [3])
+  assert.deepEqual([...state().remaining], [0, 1, 2])
+})
+
 test('shuffle skips a failed candidate instead of retrying it on next, previous and natural end', async t => {
   for (const direction of ['next', 'previous', 'ended']) {
     for (const failure of ['url', 'play']) {
       const urls = []
       const failedHash = direction === 'previous' ? 'D' : 'B'
       const { player, audio } = createPlayer(t, {
+        Math: fixedDraw(0),
         getSongUrl: async hash => {
           urls.push(hash)
           return failure === 'url' && hash === failedHash ? { status: 0 }
@@ -1181,7 +1462,6 @@ test('shuffle skips a failed candidate instead of retrying it on next, previous 
       player.playlist = ['A', 'B', 'C', 'D'].map(song)
       await player.requestSong(player.playlist[0])
       player.playMode = 'shuffle'
-      player.shuffledPlaylist = [...player.playlist]
       player.waitForDelay = async () => true
       const play = audio.play.bind(audio)
       audio.play = () => failure === 'play' && audio.src.endsWith(`/${failedHash}.mp3`)
@@ -1316,6 +1596,7 @@ test('queued navigation skips unavailable successors and keeps the index aligned
         const requests = []
         const songs = (direction === 'next' ? ['A', 'B', 'C', 'D', 'E'] : ['A', 'E', 'C', 'B', 'D']).map(song)
         const { state, getPlayer } = mountPlayer(t, songs, {
+          Math: fixedDraw(0),
           getSongUrl: hash => {
             requests.push(hash)
             if (hash === 'B') return stale.promise
@@ -1326,7 +1607,6 @@ test('queued navigation skips unavailable successors and keeps the index aligned
         await flush()
         const player = getPlayer()
         player.playMode = mode
-        player.shuffledPlaylist = [...songs]
         state.song = songs.find(item => item.hash === 'B')
         await flush()
         if (direction === 'next') await player.playNext()
@@ -1456,11 +1736,10 @@ test('direct selection and navigation commit the transition belonging to the suc
 })
 
 test('shuffle, automatic advance and priority queue playback retain their distinct transition intent', async t => {
-  const { player, audio } = createPlayer(t)
+  const { player, audio } = createPlayer(t, { Math: fixedDraw(0.99) })
   player.playlist = ['A', 'B', 'C'].map(song)
   await player.requestSong(player.playlist[0])
   player.playMode = 'shuffle'
-  player.shuffledPlaylist = [player.playlist[0], player.playlist[2], player.playlist[1]]
 
   await player.playNext({ type: 'click' })
   assert.equal(player.currentSong.hash, 'C')
@@ -1878,6 +2157,7 @@ test('the untouched confirmed source keeps its latest position and user pause wh
     assert.equal(player.replacingPlaybackSnapshot, null)
     audio.currentTime = player.currentTime = 50
     player.togglePlay()
+    await finishPlaybackFade(player)
     assert.equal(audio.paused, true)
     assert.equal(player.getPlaybackSnapshot().playbackState.currentTime, 50)
     assert.equal(player.getPlaybackSnapshot().playbackState.isPlaying, false)
@@ -1946,6 +2226,7 @@ test('Vue rollback snapshots release after playback resumes or a paused source i
     assert.equal(player.replacingPlaybackSnapshot, null, String(wasPlaying))
     audio.currentTime = player.currentTime = 70
     if (wasPlaying) player.togglePlay()
+    await finishPlaybackFade(player)
     assert.equal(player.getPlaybackSnapshot().playbackState.currentTime, 70)
     assert.equal(player.getPlaybackSnapshot().playbackState.isPlaying, false)
     successor.resolve({ status: 0 })
@@ -2254,7 +2535,6 @@ test('previous restarts the confirmed source in the final ten seconds across mod
         await player.requestSong(player.playlist[1])
         await flush()
         player.playMode = mode
-        player.shuffledPlaylist = [...player.playlist]
         player.playNextQueue = [player.playlist[2]]
         const lyrics = player.currentLyrics
         const source = audio.src
@@ -2292,12 +2572,11 @@ test('previous navigates normally near the end unless restart is explicitly enab
   for (const enabled of [undefined, false, 'true', 1]) {
     for (const mode of ['loop', 'single', 'shuffle']) {
       for (const paused of [false, true]) {
-        const { player, audio } = createPlayer(t)
+        const { player, audio } = createPlayer(t, { Math: fixedDraw(0.99) })
         if (enabled !== undefined) player.settingsStore.settings.playback.restartOnPreviousNearEnd = enabled
         player.playlist = ['A', 'B', 'C'].map(song)
         await player.requestSong(player.playlist[1])
         player.playMode = mode
-        player.shuffledPlaylist = [...player.playlist]
         audio.currentTime = 175
         if (paused) audio.pause()
 
@@ -2433,7 +2712,6 @@ test('an old ended event cannot advance a restarted source while its asynchronou
     player.playlist = ['A', 'B', 'C'].map(song)
     await player.requestSong(player.playlist[0])
     player.playMode = mode
-    player.shuffledPlaylist = [...player.playlist]
     let position = 180
     Object.defineProperty(audio, 'currentTime', {
       get: () => position,
@@ -2459,11 +2737,10 @@ test('an old ended event cannot advance a restarted source while its asynchronou
 
 test('only genuinely ended audio outside a seek continues through normal automatic playback', async t => {
   for (const mode of ['loop', 'single', 'shuffle']) {
-    const { player, audio } = createPlayer(t)
+    const { player, audio } = createPlayer(t, { Math: fixedDraw(0.99) })
     player.playlist = ['A', 'B', 'C'].map(song)
     await player.requestSong(player.playlist[0])
     player.playMode = mode
-    player.shuffledPlaylist = [player.playlist[0], player.playlist[2], player.playlist[1]]
     audio.currentTime = audio.duration
     audio.paused = true
     audio.ended = true
@@ -5324,8 +5601,90 @@ test('fullscreen text, translation and romanization share offsets and repeated t
   ] } }
   lyric.parseLyrics(lyric.lyrics, lyric.lyricData)
   assert.deepEqual(Array.from(lyric.parsedLyrics, line => [line.time, line.translation]), [[.5, '你'], [1.5, '与你一起'], [3.5, '与你一起']])
-  assert.equal(lyric.romanizationLines.get(.5), 'anata')
-  assert.equal(lyric.romanizationLines.get(3.5), 'kimi to iru')
+  assert.deepEqual(Array.from(lyric.parsedLyrics, line => line.romanization), ['anata', 'kimi to iru', 'kimi to iru'])
+})
+
+test('lyric calibration persists per source and version and aligns fullscreen seeks with auxiliary lyrics', t => {
+  const saved = new Map()
+  const storage = {
+    getItem: key => saved.get(key),
+    setItem: (key, value) => saved.set(key, value),
+    removeItem: key => saved.delete(key)
+  }
+  const { player, component, sandbox } = createPlayer(t, { localStorage: storage })
+  const { lyric, emitted } = createLyric(t)
+  const content = '[offset:500]\n[00:01.00]before start\n[00:03.00]same time\n[00:13.00]first\n[01:20.00]later'
+  const timing = { offsetMs: 2500, rate: 1025 }
+  const updates = []
+  const samples = []
+  sandbox.window.electronAPI = { updateLyrics: lines => updates.push(lines) }
+  player.syncDesktopTime = (force, options) => samples.push({ force, discontinuity: options.discontinuity })
+  player.sendLyricsToDesktop = component.methods.sendLyricsToDesktop.bind(player)
+  player.currentSong = song('A')
+  player.currentLyrics = content
+  player.isLyricPlaceholder = false
+  const key = player.presentedLyricTimingKey
+  assert.equal(player.lyricTimingSettings.key, key)
+  assert.equal(player.lyricTimingSettings.songName, 'A')
+  player.setLyricTiming(timing, key)
+  assert.deepEqual(JSON.parse(saved.get(key)), timing)
+  assert.deepEqual({ ...player.lyricTimingSettings.timing }, timing)
+  assert.deepEqual(samples, [{ force: true, discontinuity: true }])
+  lyric.lyricTiming = player.presentedLyricTiming
+  lyric.lyricsInteractive = true
+  lyric.parseLyrics(content)
+  assert.deepEqual(Array.from(lyric.parsedLyrics, row => row.time), Array.from(updates[0], row => row.time / 1000))
+  assert.deepEqual(Array.from(lyric.parsedLyrics.slice(0, 2), row => row.time), [0, 0])
+  assert.equal(lyric.parsedLyrics[3].time, 77000 / 1025)
+  lyric.activateLyricLine(2, { type: 'keydown' }, lyric.lyricContentKey)
+  assert.equal(emitted.find(event => event.name === 'seek').value, 10000 / 1025)
+
+  player.currentLyrics = '[00:03.00]a different version'
+  assert.equal(player.presentedLyricTiming.rate, 1000)
+  player.setLyricTiming({ rate: 1030 }, key)
+  assert.equal(updates.length, 1)
+  player.currentLyrics = content.replaceAll('\n', '\r\n')
+  player.lyricTimingOverride = null
+  assert.equal(player.presentedLyricTimingKey, key)
+  assert.equal(player.presentedLyricTiming.rate, 1025)
+  player.currentSong = { ...song('A'), source: 'cloud', sourceUserId: '3' }
+  assert.equal(player.presentedLyricTiming.rate, 1000)
+  player.currentSong = song('A')
+  player.setLyricTiming({ rate: 1000, offsetMs: 0 }, key)
+  assert.equal(saved.has(key), false)
+})
+
+test('settings lyric calibration exposes timed lyrics and retries only the version that failed to save', t => {
+  const entries = new Map()
+  let canWrite = false
+  const storage = {
+    getItem: key => entries.get(key),
+    setItem(key, value) {
+      if (!canWrite) throw new Error('Storage unavailable')
+      entries.set(key, value)
+    }
+  }
+  const { player } = createPlayer(t, { localStorage: storage })
+  assert.equal(player.lyricTimingSettings, null)
+  player.currentSong = song('A')
+  player.isLyricPlaceholder = false
+  player.currentLyrics = 'A lyric without timestamps'
+  assert.equal(player.lyricTimingSettings, null)
+
+  player.currentLyrics = '[00:03.00]Timed lyric'
+  const key = player.lyricTimingSettings.key
+  const timing = { offsetMs: 500, rate: 1010 }
+  player.setLyricTiming(timing, key)
+  assert.match(player.lyricTimingSettings.error, /保存失败/)
+  assert.deepEqual({ ...player.lyricTimingSettings.timing }, timing)
+  canWrite = true
+  player.currentLyrics = '[00:04.00]A newer version'
+  player.retryLyricTiming(key)
+  assert.equal(entries.has(key), false)
+  player.currentLyrics = '[00:03.00]Timed lyric'
+  player.retryLyricTiming(key)
+  assert.deepEqual(JSON.parse(entries.get(key)), timing)
+  assert.equal(player.lyricTimingSettings.error, '')
 })
 
 test('pending candidates never replace the confirmed physical deck, clock or playback events', async t => {
@@ -5349,6 +5708,68 @@ test('pending candidates never replace the confirmed physical deck, clock or pla
   assert.equal(active.currentTime, 43)
   assert.equal(active.playCount, 1)
   assert.equal(decks[1].src, '')
+})
+
+test('play and pause reverse the audible envelope and explicit media actions keep their intent', async t => {
+  const { player, sandbox, actions } = createPlayer(t)
+  let now = 0
+  const tasks = new Map()
+  const productionFade = sandbox.createPlaybackFade
+  sandbox.createPlaybackFade = applyGain => productionFade(applyGain, { now: () => now,
+    schedule: (callback, delay) => { tasks.set(callback, now + delay); return callback },
+    cancelSchedule: callback => tasks.delete(callback) })
+  function advance(milliseconds) {
+    const target = now + milliseconds
+    while (tasks.size) {
+      const [callback, time] = [...tasks].sort((left, right) => left[1] - right[1])[0]
+      if (time > target) break
+      tasks.delete(callback)
+      now = time
+      callback()
+    }
+    now = target
+  }
+  await player.loadSong(song('A'))
+  const audio = player.getActiveAudio()
+  assert.equal(audio.volume, 0)
+  advance(150)
+  assert.equal(audio.volume, 0.8)
+
+  player.initMediaSessionHandlers()
+  actions.get('pause')()
+  advance(64)
+  const faded = audio.volume
+  assert.ok(faded > 0 && faded < 0.8)
+  assert.equal(audio.paused, false)
+  assert.equal(player.getPlaybackSnapshot().playbackState.isPlaying, false)
+  actions.get('pause')()
+  assert.equal(audio.volume, faded)
+  player.handleVolumeChange(50)
+  assert.ok(Math.abs(audio.volume - faded * 0.5 / 0.8) < 0.000001)
+  actions.get('play')()
+  advance(150)
+  assert.equal(audio.volume, 0.5)
+  assert.equal(audio.paused, false)
+  assert.equal(player.getPlaybackSnapshot().playbackState.isPlaying, true)
+  assert.equal(audio.playCount, 1)
+
+  player.togglePlay()
+  advance(150)
+  assert.equal(audio.volume, 0)
+  assert.equal(audio.paused, true)
+  assert.equal(player.volume, 50)
+  await actions.get('play')()
+  assert.equal(audio.volume, 0)
+  advance(150)
+  assert.equal(audio.volume, 0.5)
+  assert.equal(audio.paused, false)
+
+  player.togglePlay()
+  player.stopPlayback()
+  advance(150)
+  assert.equal(tasks.size, 0)
+  assert.equal(audio.src, '')
+  assert.equal(audio.paused, true)
 })
 
 test('manual overlap has a bounded 150ms envelope and mute/pause controls both physical decks', async t => {

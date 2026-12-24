@@ -108,6 +108,7 @@ function loadSettingsView(store, applyTheme = () => {}, options = {}) {
     clearTimeout: options.clock?.clearTimeout || clearTimeout,
     useSettingsStore: () => store,
     applyTheme,
+    defineProps: () => ({}),
     defineEmits: () => () => {},
     defineExpose: api => { exposed = api },
     onMounted() {},
@@ -116,6 +117,7 @@ function loadSettingsView(store, applyTheme = () => {}, options = {}) {
   const scope = vue.effectScope()
   const names = [
     'localSettings', 'syncFromStore', 'persistEditableSettings', 'flushEditableSettings', 'prepareThemeRecovery',
+    'audioEffectsRef', 'audioVisualizerRef',
     'handleExportSettings', 'handleImportSettings', 'settingsSaveError', 'actionMessage', 'saveState',
     'activeSection', 'scrollToSection', 'isSectionVisible', 'searchQuery', 'searchResults', 'sectionRefs',
     'settingsMain', 'startEditingShortcut', 'editingShortcut', 'lyricSettingsRef', 'openSearchResult', 'playbackOptions'
@@ -981,7 +983,7 @@ test('fullscreen switching feedback updates and clears without replacing the con
     .replace('export default', 'const component =') + '\ncomponent', {
     logger: quietLogger, process: { env: { NODE_ENV: 'test' } },
     window: { innerWidth: 1200, innerHeight: 800 }, useSettingsStore: () => ({ settings: { playback: {} } }),
-    ContextMenu: stub, ArtistLinks: stub, ArtworkCover: stub, VolumeControl: stub, LibraryActions: stub, AnimatedSlider: loadAnimatedSlider(),
+    ContextMenu: stub, ArtistLinks: stub, ArtworkCover: stub, VolumeControl: stub, LibraryActions: stub, AnimatedSlider: loadAnimatedSlider(), LyricTimingControl: stub,
     ...loadModule('src/utils/songMetadata.js', {}, ['getSongSearchKeyword']),
     repeatAllIcon: '', repeatOneIcon: '', shuffleIcon: ''
   })
@@ -1666,6 +1668,30 @@ test('returning to the same category cannot revive an earlier search focus reque
   assert.deepEqual(motion.calls, [], 'the retired result must not steal focus even when its category is visible again')
 })
 
+test('leaving settings and importing or exporting waits for audio drafts and reveals the failed panel', async t => {
+  const loaded = loadStore()
+  await loaded.initSettings()
+  const view = loadSettingsView(loaded.useSettingsStore(), undefined, { clock: sessionClock() })
+  t.after(() => view.dispose())
+  let dirty = 'effects'
+  const focused = []
+  for (const [name, panel] of [['effects', view.audioEffectsRef], ['visualizer', view.audioVisualizerRef]]) {
+    panel.value = { flushPending: async () => dirty !== name, focusPending: () => focused.push(name) }
+  }
+  view.scrollToSection('about')
+  assert.equal(await view.exposed.flushEditableSettings(), false)
+  assert.equal(view.activeSection.value, 'audioEffects')
+  dirty = 'visualizer'
+  for (const action of [view.handleImportSettings, view.handleExportSettings]) {
+    view.scrollToSection('about')
+    await action()
+    assert.equal(view.activeSection.value, 'audioEffects')
+  }
+  assert.deepEqual(focused, ['effects', 'visualizer', 'visualizer'])
+  dirty = null
+  assert.equal(await view.exposed.flushEditableSettings(), true)
+})
+
 test('blocked settings leave reveals the lyric editor and preserves its unsaved body across categories', async t => {
   const loaded = loadStore()
   await loaded.initSettings()
@@ -2252,10 +2278,11 @@ test('failed directory reads recover on user refresh without readiness watchers 
     assert.equal(app.musicLibrary.refreshFavorites({ retryDirectory: true }), retry)
     await new Promise(resolve => setImmediate(resolve))
     assert.equal(reads, 3)
-    recovered.resolve({ status: 1, data: { info: [{ id: 'favorites-a', listid: 7, is_favorite: 1, userid: 'A' }] } })
+    recovered.resolve({ status: 1, data: { info: [{ id: 'favorites-a', listid: 7, is_favorite: 1, userid: 'A', name: '我喜欢的音乐' }] } })
     await retry
     assert.equal(app.musicLibrary.state.loaded, true)
     assert.equal(app.musicLibrary.state.favorites[0].hash, 'fresh')
+    assert.equal(app.userPlaylists.value[0].name, '我喜欢')
     assert.equal(reads, 3)
   } finally { stop(); await app.dispose() }
 })
@@ -2300,11 +2327,13 @@ test('startup restores cached playlist entries before online directory validatio
   await vue.nextTick()
   assert.equal(calls.some(([name]) => name === 'directory'), false)
   initialization.resolve({ userId: 'A', generation: 1, revision: 1, playlists: [
-    { id: 'shared', name: '缓存旧名称', total: 2 }, { id: 'offline-only', name: '离线歌单', total: 1 }
+    { id: 'shared', name: '缓存旧名称', total: 2 }, { id: 'offline-only', name: '我喜欢的音乐', total: 1, isFavorite: true }
   ] })
   await app.cacheTask()
   await new Promise(resolve => setImmediate(resolve))
   assert.equal(app.userPlaylists.value.length, 2)
+  assert.equal(app.userPlaylists.value[1].name, '我喜欢')
+  assert.equal(app.userPlaylists.value[1].isFavorite, true)
   assert.equal(app.userPlaylistsLoaded.value, false)
   online.resolve({ status: 1, data: { info: [{ id: 'shared', name: '云端新名称' }] } })
   await app.fetchUserPlaylists()
@@ -2864,6 +2893,35 @@ test('a song change during installation saving is persisted again before acknowl
   assert.equal(replies.length, 1)
   assert.equal(replies[0][1].success, true)
   await app.dispose()
+})
+
+test('shuffle checkpoints require both restore options and install checks ignore only advancing listening time', async t => {
+  const writes = []
+  const app = loadApp({}, { settingsReady: true,
+    settings: { software: { restorePlaylist: true, restorePlaybackState: true } },
+    saveSessionSnapshot: async value => writes.push(value) })
+  t.after(() => app.dispose())
+  const currentSong = { hash: 'A' }
+  const shuffle = { remaining: [1], cursor: 0, listening: { elapsed: 2 } }
+  app.playlist.value = [currentSong, { hash: 'B' }]
+  app.currentSong.value = currentSong
+  app.musicPlayerRef.value = { getPlaybackSnapshot: () => ({
+    currentSong, playbackState: { playMode: 'shuffle', currentTime: 2, isPlaying: true, shuffle }
+  }) }
+  await vue.nextTick()
+  const before = app.collectSessionSnapshot()
+  shuffle.listening.elapsed = 3
+  assert.equal(before.playbackState.shuffle.listening.elapsed, 2)
+  assert.equal(app.sameInstallSession(before, app.collectSessionSnapshot(), Date.now()), true)
+  shuffle.remaining = []
+  assert.equal(app.sameInstallSession(before, app.collectSessionSnapshot(), Date.now()), false)
+  app.settings.software.restorePlaylist = false
+  await vue.nextTick()
+  assert.equal(app.collectSessionSnapshot().playbackState.shuffle, null)
+  assert.equal(writes.at(-1).playbackState.shuffle, null)
+  app.settings.software.restorePlaybackState = false
+  await vue.nextTick()
+  assert.equal(writes.at(-1).playbackState.shuffle, null)
 })
 
 test('buffering during a slow installation save is stable while a real seek requires another snapshot', async () => {

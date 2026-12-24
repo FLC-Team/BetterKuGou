@@ -91,6 +91,75 @@ test('native crash preserves the known plugin delay for aligned dry fallback', a
   assert.match(failed.error, /退出/)
 })
 
+test('live EQ updates and its current subscription survive device-rate reconfiguration', async t => {
+  const setup = fixture(t)
+  const selection = { instanceId: 'equalizer', subscriptionId: 4 }
+  await setup.call('initialize', { nativePath: 'fixture-host' })
+  const port = new setup.Port()
+  await setup.call('connect', {}, [port])
+  await setup.call('spectrum', selection)
+  const eq = { instanceId: 'equalizer', builtin: 'eq', parameters: { bands: [], outputGain: 0 } }
+  await setup.call('configure', { enabled: true, chain: [eq] })
+  const parameters = { bands: [], outputGain: 5 }
+  await setup.call('native', { command: 'setBuiltinParameters', payload: { instanceId: 'equalizer', parameters } })
+  port.send({ type: 'configure', sampleRate: 96000 })
+  await tick()
+  const rateConfig = setup.requests.findLast(({ header }) => header.command === 'configure')
+  assert.equal(rateConfig.header.sampleRate, 96000)
+  assert.deepEqual(rateConfig.header.chain[0].parameters, parameters)
+  const subscription = setup.requests.findLast(({ header }) => header.command === 'setBuiltinSpectrum')
+  assert.equal(subscription.header.subscriptionId, selection.subscriptionId)
+
+  const frame = { type: 'builtin-spectrum', ...selection, generation: 7 }
+  port.send({ type: 'audio', sequence: 0, generation: 7, position: 0, frames: 512, pcm: new Float32Array(1024) })
+  await tick()
+  for (const event of [{ ...frame, generation: 6 }, { ...frame, subscriptionId: 3 }, frame]) {
+    setup.children[0].stdout.emit('data', encodeFrame(event))
+  }
+  assert.deepEqual(setup.published.filter(message => message.type === 'builtin-spectrum'), [frame])
+})
+
+test('sample-rate reconfiguration uses the latest accepted bypass flag of each instance', async t => {
+  const setup = fixture(t)
+  await setup.call('initialize', { nativePath: 'fixture-host' })
+  const port = new setup.Port()
+  await setup.call('connect', {}, [port])
+  await setup.call('configure', { enabled: true, chain: [
+    { instanceId: 'eq', builtin: 'eq', bypassed: false }, { instanceId: 'vst', bypassed: true }
+  ] })
+  const bypass = (instanceId, bypassed) => setup.call('native', { command: 'setBypass', payload: { instanceId, bypassed } })
+  await bypass('eq', true)
+  await bypass('vst', false)
+  setup.heldCommands.add('setBypass')
+  const rejected = assert.rejects(bypass('vst', true), /rejected/)
+  await tick()
+  const { child, header } = setup.requests.at(-1)
+  child.stdout.emit('data', encodeFrame({ id: header.id, ok: false, error: 'rejected' }))
+  await rejected
+  port.send({ type: 'configure', sampleRate: 96000 })
+  await tick()
+  const latest = setup.requests.findLast(({ header }) => header.command === 'configure').header
+  assert.equal(latest.sampleRate, 96000)
+  assert.deepEqual(latest.chain.map(item => item.bypassed), [true, false])
+})
+
+test('reconnecting the audio port restores the editor EQ subscription on the replacement host', async t => {
+  const setup = fixture(t)
+  const selection = { instanceId: 'eq', subscriptionId: 7 }
+  const config = { enabled: true, chain: [{ instanceId: 'eq', builtin: 'eq' }] }
+  await setup.call('initialize', { nativePath: 'fixture-host' })
+  await setup.call('connect', {}, [new setup.Port()])
+  await setup.call('configure', config)
+  await setup.call('spectrum', selection)
+  await setup.call('disconnect')
+  await setup.call('connect', {}, [new setup.Port()])
+  await setup.call('configure', config)
+  const latest = setup.requests.findLast(({ header }) => header.command === 'setBuiltinSpectrum')
+  assert.equal(latest.child, setup.children[1])
+  assert.equal(latest.header.instanceId, selection.instanceId)
+  assert.equal(latest.header.subscriptionId, selection.subscriptionId)
+})
+
 test('renderer PCM packets cannot inject native control ids, commands or plugin configuration', async t => {
   const setup = fixture(t)
   await setup.call('initialize', { nativePath: 'fixture-host' })

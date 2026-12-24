@@ -288,7 +288,7 @@ function mountMusicPage(t, name, data, props, cache) {
     window: { innerWidth: 1200, innerHeight: 800 }, localStorage: { getItem: () => null },
     ...vm.runInNewContext(read('src/utils/songMetadata.js').replace(/^export /gm, '') + '\n;({getSongSearchKeyword})'),
     SongBadges: leaf, ArtistLinks: leaf, LibraryActions: leaf, PlaylistOverview: leaf, ContextMenu: leaf, VolumeControl: leaf, ArtworkCover: artwork.component,
-    AnimatedSlider: loadAnimatedSlider(), repeatAllIcon: '', repeatOneIcon: '', shuffleIcon: ''
+    AnimatedSlider: loadAnimatedSlider(), LyricTimingControl: leaf, repeatAllIcon: '', repeatOneIcon: '', shuffleIcon: ''
   })
   vm.runInContext(stripImports(source).replace('export default', 'module.exports ='), sandbox)
   const options = sandbox.module.exports

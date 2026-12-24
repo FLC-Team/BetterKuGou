@@ -21,6 +21,7 @@ const AnimatedSelect = {
       'aria-label': props.label, 'onUpdate:modelValue': value => emit('update:modelValue', value) })
   }
 }
+const LocalFontPicker = AnimatedSelect
 const flush = async () => { await new Promise(resolve => setImmediate(resolve)); await vue.nextTick() }
 
 /** Compile the actual settings component; stub only browser layout and native window capabilities. */
@@ -30,8 +31,8 @@ function mount(t, options = {}) {
     async show() { calls.push('show'); return options.show ? options.show() : true },
     async resetPosition() { calls.push('resetPosition'); return options.recover ? options.recover() : true }
   }
-  const Component = new Function('Vue', 'window', 'logger', 'AnimatedSelect', 'AnimatedDetails', 'AnimatedSlider', compiled)(motionVue,
-    { electronAPI: { desktopLyric: api } }, { warn() {} }, AnimatedSelect, AnimatedDetails, loadAnimatedSlider())
+  const Component = new Function('Vue', 'window', 'logger', 'AnimatedSelect', 'AnimatedDetails', 'AnimatedSlider', 'LocalFontPicker', compiled)(motionVue,
+    { electronAPI: { desktopLyric: api } }, { warn() {} }, AnimatedSelect, AnimatedDetails, loadAnimatedSlider(), LocalFontPicker)
   const node = (type, text = '') => ({ type, text, props: {}, children: [], parent: null })
   const renderer = vue.createRenderer({
     createElement: node, createText: value => node('text', value), createComment: () => node('comment'),
@@ -114,7 +115,8 @@ test('font, grouped colors and shadow reset preserve unrelated window options', 
   assert.equal(ui.byId('desktop-shadow-color').props.value, '#abcdef')
   assert.equal(ui.preferences.value.activeColor, '#12345680')
   assert.equal(ui.preferences.value.shadowColor, '#abcdef80')
-  ui.byId('desktop-reset-font').props.onClick()
+  assert.equal(ui.byId('desktop-font-family').props.modelValue, 'Example Font')
+  ui.byId('desktop-font-family').props['onUpdate:modelValue']('')
   await vue.nextTick()
   ui.byId('desktop-reset-colors').props.onClick()
   await vue.nextTick()

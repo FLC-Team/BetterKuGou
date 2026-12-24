@@ -148,6 +148,7 @@ function rendererFixture({ reducedMotion = false, actions = {}, lyricBounds = {}
   }
   api.setInteractive = value => calls.push({ name: 'setInteractive', args: [value] })
   api.openMainWindow = () => calls.push({ name: 'openMainWindow', args: [] })
+  api.requestRaise = () => calls.push({ name: 'requestRaise', args: [] })
   api.drag = () => calls.push({ name: 'drag', args: [] })
   const media = new Element('media')
   media.matches = reducedMotion
@@ -638,6 +639,19 @@ test('floating controls open only on click, context menu or keyboard activation,
   view.dispose()
 })
 
+test('a trusted press on a docked lyric child requests restacking without changing DOM focus', () => {
+  const view = rendererFixture()
+  const island = view.node('island')
+  const target = view.node('currentLyric')
+  island.dispatch('pointerdown', { target, isTrusted: false })
+  assert.equal(view.calls.some(call => call.name === 'requestRaise'), false)
+  island.dispatch('pointerdown', { target, isTrusted: true })
+  assert.deepEqual(view.calls.filter(call => call.name === 'requestRaise'), [{ name: 'requestRaise', args: [] }])
+  assert.equal(view.document.activeElement, view.document.body)
+  assert.equal(island.classList.contains('expanded'), false)
+  view.dispose()
+})
+
 test('only the rounded visible island receives mouse input; transparent margins and stale positions stay pass-through', () => {
   const view = rendererFixture()
   view.emit('onSettingsUpdate', { mode: 'floating' })
@@ -956,7 +970,7 @@ test('font, colors, background opacity and scale are applied once while maximum-
   })
   const island = view.node('island')
   assert.equal(island.classList.contains('bold-text'), true)
-  assert.equal(view.node('currentLyric').style.fontFamily, 'Example Sans')
+  assert.equal(view.node('currentLyric').style.fontFamily, '"Example Sans", system-ui, sans-serif')
   assert.equal(island.style['--lyric-font-size'], '40px')
   assert.equal(island.style['--lyric-text'], '#aaccee')
   assert.equal(island.style['--lyric-inactive'], '#223344')

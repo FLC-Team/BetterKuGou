@@ -253,7 +253,7 @@ test('translation preferences immediately update an already mounted lyric view',
   const source = fs.readFileSync(path.resolve(__dirname, '../src/components/player/LyricView.js'), 'utf8')
     .replace(/^import\b[\s\S]*?from\s+['"][^'"]+['"]\s*;?\s*$/gm, '')
     .replace('export default', 'module.exports =')
-  const sandbox = { module: { exports: {} }, ContextMenu: {}, VolumeControl: {}, ArtistLinks: {}, ArtworkCover: {}, LibraryActions: {}, AnimatedSlider: {} }
+  const sandbox = { module: { exports: {} }, ContextMenu: {}, VolumeControl: {}, ArtistLinks: {}, ArtworkCover: {}, LibraryActions: {}, AnimatedSlider: {}, LyricTimingControl: {} }
   vm.runInNewContext(source, sandbox)
   let measured = 0
   const lyric = { showTranslation: true, styleCache: new Map([['line', 'cached']]), handleLongLyric() { measured++ } }

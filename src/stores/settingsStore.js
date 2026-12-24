@@ -6,6 +6,29 @@ import { logger } from '../utils/logger.js'
 const LOCAL_STORAGE_KEY = 'betterkugou_settings'
 const CURRENT_SCHEMA_VERSION = 1
 
+function normalizeAudioOutput(value) {
+  const id = text => typeof text === 'string' && text.length <= 512 && !/[\u0000-\u001f]/.test(text) ? text : ''
+  return { deviceId: id(value?.deviceId), exclusiveDeviceId: id(value?.exclusiveDeviceId), exclusive: value?.exclusive === true }
+}
+
+function normalizeAudioVisualizer(value) {
+  const clamp = (number, min, max, fallback) => Number.isFinite(number) ? Math.max(min, Math.min(max, number)) : fallback
+  const position = value?.position
+  return {
+    enabled: value?.enabled === true,
+    mode: ['level', 'spectrum', 'stereo'].includes(value?.mode) ? value.mode : 'spectrum',
+    opacity: clamp(value?.opacity, 0, 1, 0.72),
+    sensitivity: clamp(value?.sensitivity, -24, 24, 0),
+    smoothing: clamp(value?.smoothing, 0, 0.95, 0.65),
+    alwaysOnTop: value?.alwaysOnTop !== false,
+    clickThrough: value?.clickThrough === true,
+    size: ['compact', 'normal', 'wide'].includes(value?.size) ? value.size : 'normal',
+    position: position && Number.isFinite(position.x) && Number.isFinite(position.y)
+      ? { x: Math.round(clamp(position.x, -100000, 100000, 0)), y: Math.round(clamp(position.y, -100000, 100000, 0)) }
+      : null
+  }
+}
+
 const desktopLyricDefaults = Object.freeze({
   fontSize: 'medium', theme: 'classic', locked: false, bounds: null,
   doubleLine: true, efficientMode: false, transitionEnabled: true, transitionBlur: true,
@@ -55,12 +78,19 @@ function normalizeDesktopLyrics(raw) {
 function normalizeFullscreenLyrics(raw) {
   const value = raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {}
   const bool = key => typeof value[key] === 'boolean' ? value[key] : true
-  const number = (key, fallback, min, max) => Number.isFinite(value[key])
-    ? Math.round(Math.max(min, Math.min(max, value[key]))) : fallback
+  const number = (key, fallback, min, max, step = 1) => Number.isFinite(value[key])
+    ? Math.round(Math.max(min, Math.min(max, value[key])) / step) * step : fallback
   const font = value.fontFamily
   return {
     karaokeEnabled: bool('karaokeEnabled'), blurEnabled: bool('blurEnabled'),
     blurPercent: number('blurPercent', 25, 0, 100), showControls: bool('showControls'),
+    controlsLayout: value.controlsLayout === 'compact' ? 'compact' : 'full',
+    autoHideControls: value.autoHideControls === true,
+    lineAnimation: value.lineAnimation === 'wheel' ? 'wheel' : 'scroll',
+    wheelOpening: value.wheelOpening === 'left' || value.wheelOpening === 'right' ? value.wheelOpening : null,
+    wheelArcDegrees: number('wheelArcDegrees', 54, 36, 144, 6),
+    wheelSpacingPercent: number('wheelSpacingPercent', 120, 100, 150, 5),
+    wheelPace: ['old', 'soft', 'brisk'].includes(value.wheelPace) ? value.wheelPace : 'brisk',
     position: value.position === 'left' ? 'left' : 'right',
     alignment: ['left', 'center', 'right'].includes(value.alignment) ? value.alignment : 'center',
     fontSize: number('fontSize', 32, 16, 64), lineSpacing: number('lineSpacing', 12, 0, 40),
@@ -102,7 +132,8 @@ const baseDefaultSettings = Object.freeze({
     preferSimplifiedChinese: true,
     segmentLyrics: false,
     showProfanity: false,
-    quality: '128'
+    quality: '128',
+    audioOutput: normalizeAudioOutput()
   },
   fullscreenLyrics: normalizeFullscreenLyrics(),
   desktopLyrics: { ...desktopLyricDefaults },
@@ -110,6 +141,7 @@ const baseDefaultSettings = Object.freeze({
   taskbarLyrics: normalizeTaskbarLyrics(),
   // Native effect commands consume the main process's canonical configuration, not a page draft.
   audioEffects: { enabled: false, bufferMs: 128, searchPaths: [], chain: [] },
+  audioVisualizer: normalizeAudioVisualizer(),
   download: {
     offlinePlaylistCacheEnabled: true,
     offlineCachePath: '',
@@ -121,6 +153,7 @@ const baseDefaultSettings = Object.freeze({
   },
   custom: {
     playerStyle: 'default',
+    disableDynamicCursor: false,
     theme: 'dark',
     themePackages: [],
     backgroundImage: '',
@@ -150,6 +183,7 @@ const baseDefaultSettings = Object.freeze({
     autoLaunch: false,
     telemetryEnabled: false,
     updates: { autoCheck: true, autoDownload: false, channel: 'stable' },
+    proxy: { mode: 'auto', server: '' },
     minimizeToTray: false,
     promptBeforeClose: true,
     restorePlaylist: true,
@@ -453,6 +487,7 @@ function migrateSettings(rawSettings, defaults) {
     normalized.playback[key] = typeof normalized.playback[key] === 'boolean' ? normalized.playback[key] : fallback
   }
   normalized.playback.quality = ['128', '320', 'flac', 'high'].includes(normalized.playback.quality) ? normalized.playback.quality : '128'
+  normalized.playback.audioOutput = normalizeAudioOutput(normalized.playback.audioOutput)
   if (!normalized.download || typeof normalized.download !== 'object' || Array.isArray(normalized.download)) normalized.download = cloneDeep(defaults.download)
   normalized.download.offlinePlaylistCacheEnabled = typeof normalized.download.offlinePlaylistCacheEnabled === 'boolean' ? normalized.download.offlinePlaylistCacheEnabled : true
   normalized.download.cacheSizeIndex = Number.isInteger(normalized.download.cacheSizeIndex) && normalized.download.cacheSizeIndex >= 0 && normalized.download.cacheSizeIndex <= 5 ? normalized.download.cacheSizeIndex : 0
@@ -464,7 +499,9 @@ function migrateSettings(rawSettings, defaults) {
   normalized.desktopLyrics = normalizeDesktopLyrics(desktop)
   normalized.islandLyrics = normalizeIslandLyrics(normalized.islandLyrics)
   normalized.taskbarLyrics = normalizeTaskbarLyrics(normalized.taskbarLyrics)
+  normalized.audioVisualizer = normalizeAudioVisualizer(normalized.audioVisualizer)
   if (!normalized.custom || typeof normalized.custom !== 'object' || Array.isArray(normalized.custom)) normalized.custom = cloneDeep(defaults.custom)
+  normalized.custom.disableDynamicCursor = normalized.custom.disableDynamicCursor === true
   normalized.custom.backgroundImage = normalizeBackgroundImageId(normalized.custom.backgroundImage)
   normalized.custom.backgroundThemeSource = normalizeBackgroundImageId(normalized.custom.backgroundThemeSource)
   const backgroundPaletteEnabled = rawSettings.custom?.backgroundPaletteEnabled
@@ -475,11 +512,17 @@ function migrateSettings(rawSettings, defaults) {
   normalized.software.telemetryEnabled = normalized.software.telemetryEnabled === true
   normalized.software.minimizeToTray = normalized.software.minimizeToTray === true
   normalized.software.promptBeforeClose = typeof normalized.software.promptBeforeClose === 'boolean' ? normalized.software.promptBeforeClose : true
+  const proxy = normalized.software.proxy
+  normalized.software.proxy = { mode: ['auto', 'system', 'direct', 'custom'].includes(proxy?.mode) ? proxy.mode : 'auto',
+    server: typeof proxy?.server === 'string' ? proxy.server : '' }
   const updates = normalized.software.updates && typeof normalized.software.updates === 'object' && !Array.isArray(normalized.software.updates) ? normalized.software.updates : {}
   normalized.software.updates = {
     autoCheck: typeof updates.autoCheck === 'boolean' ? updates.autoCheck : true,
     autoDownload: typeof updates.autoDownload === 'boolean' ? updates.autoDownload : false,
     channel: ['stable', 'beta'].includes(updates.channel) ? updates.channel : 'stable'
+  }
+  if (typeof updates.mirror?.url === 'string' && updates.mirror.url) {
+    normalized.software.updates.mirror = { url: updates.mirror.url, enabled: updates.mirror.enabled === true }
   }
   return normalized
 }

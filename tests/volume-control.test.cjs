@@ -32,9 +32,12 @@ function mountControl(t, overrides = {}) {
   global.document = document
   function node(type, text = '') {
     return {
-      ...eventTarget(), type, tagName: type.toUpperCase(), text, props: {}, children: [], parent: null, value: '',
+      ...eventTarget(), type, tagName: type.toUpperCase(), text, props: {}, children: [], parent: null, value: '', isConnected: true,
       contains(other) { for (let item = other; item; item = item.parent) if (item === this) return true; return false },
       focus() { document.activeElement = this }, select() { this.selected = true },
+      setPointerCapture(id) { this.capturedPointer = id },
+      hasPointerCapture(id) { return this.capturedPointer === id },
+      releasePointerCapture() { this.capturedPointer = null },
       setAttribute(name, value) { this.props[name] = value },
       removeAttribute(name) { delete this.props[name] },
       getBoundingClientRect() {
@@ -44,7 +47,9 @@ function mountControl(t, overrides = {}) {
   }
   const body = node('body')
   document.body = body
+  const timeouts = new Set()
   const sandbox = vm.createContext({ module: { exports: {} }, document, window, AnimatedSlider: loadAnimatedSlider(),
+    setTimeout: callback => { timeouts.add(callback); return callback }, clearTimeout: callback => timeouts.delete(callback),
     sound0Icon: 'mute.svg', sound1Icon: 'low.svg', sound2Icon: 'medium.svg', sound3Icon: 'high.svg' })
   vm.runInContext(fs.readFileSync(path.join(root, 'src/utils/contextMenuManager.js'), 'utf8')
     .replace('export default new ContextMenuManager()', 'globalThis.contextMenuManager = new ContextMenuManager()'), sandbox)
@@ -94,6 +99,7 @@ function mountControl(t, overrides = {}) {
   const byClass = name => find(item => String(item.props.class || '').split(' ').includes(name))
   const input = () => find(item => item.props['aria-label'] === '音量百分比')
   return { state, changes, document, window, body, container, node, find, byClass, input, all, notices,
+    hold() { for (const callback of [...timeouts]) { timeouts.delete(callback); callback() } },
     get control() { return control }, get toggles() { return toggles }, unmount,
     menuManager: sandbox.contextMenuManager }
 }
@@ -105,6 +111,59 @@ function dispatch(target, name, values = {}) {
   for (const handler of [].concat(target.props['on' + name[0].toUpperCase() + name.slice(1)] || [])) handler(event)
   return event
 }
+
+test('a held speaker adjusts volume vertically, reverses from the limit and leaves ordinary clicks available', async t => {
+  const fixture = mountControl(t, { variant: 'lyric' })
+  const button = fixture.byClass('volume-button')
+  const pointer = { pointerId: 1, pointerType: 'mouse', button: 0, buttons: 1, isPrimary: true, clientX: 12, clientY: 100 }
+  dispatch(button, 'pointerdown', pointer)
+  fixture.hold()
+  assert.equal(button.capturedPointer, 1)
+  fixture.window.dispatch('pointermove', { ...pointer, clientX: 200, clientY: 84 })
+  fixture.window.dispatch('pointermove', { ...pointer, clientY: -50 })
+  fixture.window.dispatch('pointermove', { ...pointer, clientY: -30 })
+  fixture.window.dispatch('pointermove', { ...pointer, clientY: 220 })
+  fixture.window.dispatch('pointermove', { ...pointer, clientY: 204 })
+  assert.deepEqual(fixture.changes, [73, 100, 90, 0, 8])
+  fixture.window.dispatch('pointerup', pointer)
+  assert.equal(button.capturedPointer, null)
+  dispatch(button, 'click', { detail: 1 })
+  assert.equal(fixture.toggles, 0)
+  await vue.nextTick()
+  assert.equal(fixture.byClass('volume-slider').props.value, 8)
+
+  dispatch(button, 'pointerdown', pointer)
+  fixture.window.dispatch('pointerup', pointer)
+  dispatch(button, 'click', { detail: 1 })
+  dispatch(button, 'click', { detail: 0 })
+  assert.equal(fixture.toggles, 2)
+  fixture.hold()
+  assert.equal(button.capturedPointer, null)
+})
+
+test('focus loss, pointer cancellation, deactivation and unmount release held volume controls', async t => {
+  const fixture = mountControl(t)
+  const button = fixture.byClass('volume-button')
+  const pointer = { pointerId: 5, pointerType: 'mouse', button: 0, buttons: 1, isPrimary: true, clientX: 12, clientY: 100 }
+  for (const end of [
+    () => fixture.window.dispatch('blur'),
+    () => fixture.window.dispatch('pointercancel', pointer),
+    async () => { fixture.state.active = false; await vue.nextTick() },
+    () => fixture.unmount()
+  ]) {
+    fixture.state.active = true
+    await vue.nextTick()
+    dispatch(button, 'pointerdown', pointer)
+    fixture.hold()
+    assert.equal(button.capturedPointer, 5)
+    await end()
+    assert.equal(button.capturedPointer, null)
+    assert.equal(fixture.window.listeners.get('blur')?.size, 0)
+    assert.equal(fixture.window.listeners.get('pointermove')?.size, 0)
+    fixture.window.dispatch('pointermove', { ...pointer, clientY: 50 })
+  }
+  assert.deepEqual(fixture.changes, [])
+})
 
 async function openEditor(fixture, rightClick = true) {
   const event = dispatch(fixture.byClass(rightClick ? 'volume-control' : 'volume-value'), rightClick ? 'contextmenu' : 'click')

@@ -1,7 +1,7 @@
 
 import { logger } from '../../utils/logger.js'
 import { useSettingsStore } from '../../stores/settingsStore.js'
-import { readLyricRomanization } from '../../utils/lyricProcessing.js'
+import { readLyricRomanizationRows } from '../../utils/lyricProcessing.js'
 import { parseDesktopLyrics } from '../../utils/desktopLyrics.js'
 import { getSongSearchKeyword } from '../../utils/songMetadata.js'
 import { backgroundImageUrl } from '../../../electron/backgroundImage.mjs'
@@ -21,7 +21,50 @@ const bridgeAnimationFrames = new WeakMap()
 const backgroundMotionFrames = new WeakMap()
 const lyricAnimationFrames = new WeakMap()
 const lyricCharacters = new WeakMap()
+const lyricWheelObservers = new WeakMap()
+const playbackControlsLayoutObservers = new WeakMap()
 const lyricSegmenter = typeof Intl.Segmenter === 'function' ? new Intl.Segmenter(undefined, { granularity: 'grapheme' }) : null
+const playbackControlsIdleMs = 3000
+const radiansPerDegree = Math.PI / 180
+const wheelPaces = {
+  old: { duration: 0.45, easing: 'cubic-bezier(0.22, 1, 0.36, 1)' },
+  soft: { duration: 0.44, easing: 'cubic-bezier(0.28, 0.1, 0.28, 1)' },
+  brisk: { duration: 0.32, easing: 'cubic-bezier(0.24, 0.22, 0.22, 1)' }
+}
+
+/**
+ * 在固定歌词栏内安排等角度的指针。半径必须让最长一行的内端仍有足够行距，
+ * 同时让最外一句的末端留在可见区。空间不足时先收小角度，再成对减少前后句。
+ */
+function fitLyricWheel(width, height, blockHeight, arc, lineSpacing, spacing) {
+  const available = Math.max(0, (height - blockHeight) / 2 - 6)
+  const clearance = (blockHeight + lineSpacing) * spacing
+  // 把 100%–150% 映射到可用半径区间，保留基础行距及外沿的余量。
+  const spread = 0.25 + (spacing - 1) * 1.4
+  const requested = Math.round(2 + (arc - 36) / 36)
+  for (let count = requested; count >= 1; count--) {
+    if (count * clearance > available) continue
+    const minStep = count > 2 ? 5 : count === 2 ? 3 : 1
+    for (let step = Math.min(18, arc / (2 * count)); step >= minStep; step -= 0.25) {
+      const angle = step * radiansPerDegree
+      const outer = available / Math.sin(count * angle)
+      const inner = width + clearance / (2 * Math.tan(angle / 2))
+      if (inner > outer) continue
+      const radius = inner + (outer - inner) * spread
+      const pitch = Math.min(available / count, (radius - width * 0.45) * angle)
+      return { radius, pitch, step, maxDistance: count }
+    }
+  }
+  // 仅能容纳一行时仍保留两侧的入退场位置，半格浏览不能让整栏空白。
+  const pitch = Math.max(1, Math.min(height, clearance))
+  return { radius: width / 2 + pitch / Math.sin(9 * radiansPerDegree), pitch, step: 9, maxDistance: 0 }
+}
+
+/** 左右开口镜像计算指针相对圆心的角度，靠近圆心时限制拖动灵敏度。 */
+function wheelPointerAngle(event, pivot) {
+  const along = (event.clientX - pivot.x) * pivot.direction
+  return Math.atan2(event.clientY - pivot.y, Math.max(pivot.radius * 0.23, along))
+}
 
 export default {
   name: 'LyricView',
@@ -57,6 +100,7 @@ export default {
       type: Object,
       default: null
     },
+    lyricTiming: Object,
     lyricsInteractive: {
       type: Boolean,
       default: false
@@ -131,6 +175,11 @@ export default {
       previousBodyOverflow: null,
       previousFocus: null,
       seekPreviewTime: null,
+      playbackControlsHidden: false,
+      playbackControlsHideTimer: null,
+      playbackControlsHovered: false,
+      playbackControlPointerId: null,
+      unsubscribePlaybackControlsMenu: null,
       qualityMenuOpen: false,
       qualityMenuPosition: { x: 0, y: 0 },
       translationMessage: '',
@@ -150,6 +199,8 @@ export default {
       copyRequestId: 0,
       lastPlaybackTime: null,
       lineTransitionDuration: 0,
+      wheelViewport: null,
+      wheelContent: null,
       viewportWidth: window.innerWidth,
       viewportHeight: window.innerHeight,
       coverFailed: false,
@@ -198,15 +249,20 @@ export default {
       return items
     },
     bridgeIndicatorStyle() {
-      let offset = 0
+      let relativePosition = 0
       if (this.browsePosition != null && this.bridgeInfo) {
         const anchor = this.bridgeInfo.startLyricIndex
         const position = anchor === this.browseBridgeAnchor ? anchor + 1
           : anchor < 0 ? 0 : this.getBrowseLinePosition(anchor) + 0.5
-        offset = (position - this.browsePosition) * this.lyricLineHeight
+        relativePosition = position - this.browsePosition
       }
       return {
-        transform: `translate(-50%, -50%) translateY(${offset}px)`,
+        ...(this.usesLyricWheel ? {
+          '--bk-lyric-wheel-angle': this.wheelAngle(relativePosition),
+          '--lyric-wheel-y': `${relativePosition * this.lyricLineHeight}px`,
+          '--lyric-wheel-duration': this.lyricPointer?.dragging ? '0s' : `${this.lineTransitionDuration}s`,
+          visibility: this.isWheelPositionVisible(relativePosition) ? 'visible' : 'hidden'
+        } : { transform: `translate(-50%, -50%) translateY(${relativePosition * this.lyricLineHeight}px)` }),
         '--bridge-public-progress': this.bridgeProgress / 100
       }
     },
@@ -233,6 +289,12 @@ export default {
     },
     showPlaybackControls() {
       return this.fullscreenPreferences.showControls !== false
+    },
+    compactPlaybackControls() {
+      return this.fullscreenPreferences.controlsLayout === 'compact'
+    },
+    autoHidePlaybackControls() {
+      return this.showPlaybackControls && this.fullscreenPreferences.autoHideControls === true
     },
     backgroundMode() {
       return this.fullscreenPreferences.backgroundMode ?? 'frosted'
@@ -278,20 +340,57 @@ export default {
       return {
         '--base-font-size': `${this.lyricFontSize}px`,
         '--current-font-size': `${this.lyricFontSize * 1.125}px`,
-        '--fullscreen-lyric-alignment': this.fullscreenPreferences.alignment,
+        '--fullscreen-lyric-alignment': this.lyricWheelGeometry?.alignment ?? this.fullscreenPreferences.alignment,
         '--fullscreen-lyric-font': font ? `${JSON.stringify(font)}, var(--font-family)` : undefined
       }
     },
-    /** 用最大字号预留两行译文和一行音译，浏览、滚动及桥段共用该行距。 */
+    /** 预留两行译文和一行音译，浏览、跟播及桥段共用行距。 */
     lyricLineHeight() {
+      if (this.usesLyricWheel) return this.lyricWheelGeometry.pitch
       const size = this.lyricFontSize * 1.125
       const translation = this.showTranslation && this.hasTranslation ? size * 0.55 * 1.4 * 2 + 4 : 0
-      const romanization = this.romanizationLines.size ? size * 0.48 * 1.45 + 4 : 0
+      const romanization = this.parsedLyrics.some(line => line.romanization) ? size * 0.48 * 1.45 + 4 : 0
       return Math.ceil(size * 1.35 + 20 + translation + romanization + (this.fullscreenPreferences.lineSpacing ?? 12))
     },
-    romanizationLines() {
-      if (this.settingsStore?.settings?.playback?.romanization !== 'on') return new Map()
-      return new Map(readLyricRomanization(this.lyrics, this.lyricData).map(line => [line.time / 1000, line.text]))
+    usesLyricWheel() {
+      return this.fullscreenPreferences.lineAnimation === 'wheel'
+    },
+    wheelPace() {
+      const pace = this.fullscreenPreferences.wheelPace
+      return pace === 'old' || pace === 'soft' ? wheelPaces[pace] : wheelPaces.brisk
+    },
+    /** 让两种开口共用歌词栏的竖直中线。整首歌共用宽度和原文基线，长短句及空译文不移动圆心。 */
+    lyricWheelGeometry() {
+      if (!this.usesLyricWheel) return null
+      const { wheelArcDegrees = 54, wheelOpening, position, lineSpacing = 12, wheelSpacingPercent = 120 } = this.fullscreenPreferences
+      const width = this.wheelViewport?.width ?? this.viewportWidth
+      const height = this.wheelViewport?.height ?? this.viewportHeight
+      const size = this.lyricFontSize
+      const limit = Math.max(1, Math.min(width - 40, Math.max(320, width * 0.76)))
+      const contentWidth = Math.min(limit, this.wheelContent?.width || size * 10)
+      const translation = this.showTranslation && this.hasTranslation
+        ? (this.wheelContent?.translationHeight || size * 0.55 * 1.4 * 2) + 4 : 0
+      const romanization = this.parsedLyrics.some(line => line.romanization) ? size * 0.48 * 1.45 + 4 : 0
+      // 有次行时把原文下方的 7px 内边距一起计入，避免相邻指针的内侧文字重叠。
+      const caption = translation + romanization + (translation || romanization ? 7 : 0)
+      const arc = Math.max(36, Math.min(144, wheelArcDegrees))
+      const spacing = Math.max(1, Math.min(1.5, wheelSpacingPercent / 100))
+      const fit = fitLyricWheel(contentWidth, height, size * 1.35 + caption, arc, lineSpacing, spacing)
+      const direction = (wheelOpening || position) === 'left' ? 1 : -1
+      const pivot = direction * (contentWidth / 2 - fit.radius)
+      return { ...fit, contentWidth, limit, caption, direction, pivot, alignment: direction > 0 ? 'right' : 'left' }
+    },
+    lyricWheelContainerStyle() {
+      const wheel = this.lyricWheelGeometry
+      return wheel ? {
+        '--lyric-wheel-width': `${wheel.contentWidth}px`,
+        '--lyric-wheel-limit': `${wheel.limit}px`,
+        '--lyric-wheel-pivot': `${wheel.pivot}px`,
+        '--lyric-wheel-caption-half': `${wheel.caption / 2}px`,
+        '--lyric-wheel-direction': wheel.direction,
+        '--lyric-wheel-margin': wheel.direction > 0 ? 'auto' : '0px',
+        '--lyric-wheel-easing': this.wheelPace.easing
+      } : undefined
     },
     // 检测所有桥段（句子间隔>20秒）
     bridges() {
@@ -387,6 +486,20 @@ export default {
   watch: {
     qualitySwitchAvailable(value) { if (!value) this.closeQualityMenu() },
     showPlaybackControls(value) { if (!value) this.closeQualityMenu() },
+    compactPlaybackControls(value) { if (value) this.closeQualityMenu() },
+    autoHidePlaybackControls() { this.syncPlaybackControlsAutoHide() },
+    usesLyricWheel() {
+      this.lineTransitionDuration = 0
+      this.observeLyricWheel()
+    },
+    lyricWheelGeometry() {
+      // 视口、文字度量或偏好变化直接重排，不能把上一句的动画带进新轨道。
+      if (this.usesLyricWheel) this.lineTransitionDuration = 0
+    },
+    lyricFontSize() { if (this.usesLyricWheel) this.$nextTick(this.measureWheelContent) },
+    'fullscreenPreferences.fontFamily'() { if (this.usesLyricWheel) this.$nextTick(this.measureWheelContent) },
+    showTranslation() { if (this.usesLyricWheel) this.$nextTick(this.measureWheelContent) },
+    seekPreviewTime() { this.schedulePlaybackControlsHide() },
     karaokeEnabled() {
       this.clearLyricAnimationFrame()
       if (this.visible && !this.pauseUpdates) this.syncDisplayedTime()
@@ -396,6 +509,7 @@ export default {
       // 同一首歌的 ready 层可能复用 DOM；等 Vue 补齐新字节点后再缓存。
       this.$nextTick(() => {
         if (this.isDisposed) return
+        if (this.usesLyricWheel) this.measureWheelContent()
         this.clearLyricAnimationFrame()
         if (this.visible && !this.pauseUpdates) this.syncDisplayedTime()
       })
@@ -407,6 +521,11 @@ export default {
       this.handleLongLyric()
     },
     visible(newVal) {
+      this.syncPlaybackControlsAutoHide()
+      if (this.usesLyricWheel) {
+        if (newVal) this.$nextTick(() => this.observeLyricWheel())
+        else this.observeLyricWheel()
+      }
       if (newVal) {
         this.startUpdateLoop() // 启动RAF循环
         this.lockBodyScroll()
@@ -435,6 +554,12 @@ export default {
           this.parseLyrics(this.lyrics, newData)
         }
       }
+    },
+    lyricTiming() {
+      if (this.lyrics) this.parseLyrics(this.lyrics, this.lyricData)
+    },
+    'settingsStore.settings.playback.romanization'() {
+      if (this.lyrics) this.parseLyrics(this.lyrics, this.lyricData)
     },
     song() {
       this.closeQualityMenu()
@@ -476,6 +601,8 @@ export default {
   },
   beforeUnmount() {
     this.isDisposed = true
+    this.observeLyricWheel()
+    this.syncPlaybackControlsAutoHide()
     this.closeQualityMenu()
     this.resetLyricInteractions()
     this.seekPreviewTime = null
@@ -529,8 +656,101 @@ export default {
     
     // 初始化窗口尺寸适配
     this.onWindowResize()
+    if (this.usesLyricWheel) this.observeLyricWheel()
+    this.syncPlaybackControlsAutoHide()
   },
   methods: {
+    /** 自动隐藏只在配置开启且界面可见时监听；关闭时清理按住状态及等待任务。 */
+    syncPlaybackControlsAutoHide() {
+      if (this.visible && !this.isDisposed && this.autoHidePlaybackControls) {
+        if (!this.unsubscribePlaybackControlsMenu) {
+          this.unsubscribePlaybackControlsMenu = contextMenuManager.onActiveMenuChange(this.schedulePlaybackControlsHide)
+          window.addEventListener('pointerup', this.releasePlaybackControlPointer, true)
+          window.addEventListener('pointercancel', this.releasePlaybackControlPointer, true)
+          window.addEventListener('blur', this.releasePlaybackControlPointer)
+          this.$nextTick(this.observePlaybackControlsLayout)
+        }
+        this.schedulePlaybackControlsHide()
+        return
+      }
+      if (this.unsubscribePlaybackControlsMenu) {
+        this.unsubscribePlaybackControlsMenu()
+        this.unsubscribePlaybackControlsMenu = null
+        window.removeEventListener('pointerup', this.releasePlaybackControlPointer, true)
+        window.removeEventListener('pointercancel', this.releasePlaybackControlPointer, true)
+        window.removeEventListener('blur', this.releasePlaybackControlPointer)
+      }
+      this.playbackControlsHovered = false
+      this.playbackControlPointerId = null
+      this.playbackControlsHidden = false
+      this.clearPlaybackControlsHideTimer()
+      playbackControlsLayoutObservers.get(this)?.disconnect()
+      playbackControlsLayoutObservers.delete(this)
+    },
+    /** 实测控件占位以移动封面信息，避免歌词区域因控件淡出而重新排版。 */
+    observePlaybackControlsLayout() {
+      const { albumSection, playbackPanel } = this.$refs
+      if (!albumSection || !playbackPanel || !this.unsubscribePlaybackControlsMenu) return
+      const updateHeight = () => albumSection.style.setProperty('--lyric-playback-controls-height', `${playbackPanel.offsetHeight}px`)
+      playbackControlsLayoutObservers.get(this)?.disconnect()
+      updateHeight()
+      if (typeof ResizeObserver === 'function') {
+        const observer = new ResizeObserver(updateHeight)
+        observer.observe(playbackPanel)
+        playbackControlsLayoutObservers.set(this, observer)
+      }
+    },
+    clearPlaybackControlsHideTimer() {
+      if (this.playbackControlsHideTimer != null) clearTimeout(this.playbackControlsHideTimer)
+      this.playbackControlsHideTimer = null
+    },
+    canHidePlaybackControls() {
+      return this.autoHidePlaybackControls && this.visible && !this.isDisposed && !this.playbackControlsHidden &&
+        !this.playbackControlsHovered && this.playbackControlPointerId == null && this.seekPreviewTime == null &&
+        !contextMenuManager.activeMenuCloser && !this.$refs.playbackPanel?.contains(document.activeElement)
+    },
+    /** 控件隐藏时保留布局，交互结束后开始完整的闲置倒计时。 */
+    schedulePlaybackControlsHide() {
+      this.clearPlaybackControlsHideTimer()
+      if (!this.canHidePlaybackControls()) return
+      this.playbackControlsHideTimer = setTimeout(() => {
+        this.playbackControlsHideTimer = null
+        if (this.canHidePlaybackControls()) this.playbackControlsHidden = true
+      }, playbackControlsIdleMs)
+    },
+    revealPlaybackControls(event) {
+      if (!this.autoHidePlaybackControls || !this.visible || this.isDisposed ||
+          (event?.type === 'pointermove' && event.pointerType === 'touch')) return
+      this.playbackControlsHidden = false
+      this.schedulePlaybackControlsHide()
+    },
+    revealPlaybackControlsOnTouch(event) {
+      if (event.pointerType === 'touch') this.revealPlaybackControls()
+    },
+    /** 触屏首次点空白处唤回隐藏的控件，后续点按沿用收起歌词的交互。 */
+    handleLyricBackdropClick(event) {
+      if (event?.pointerType === 'touch' && this.playbackControlsHidden) return this.revealPlaybackControls()
+      this.closeLyricView()
+    },
+    setPlaybackControlsHover(event, hovered) {
+      if (!this.autoHidePlaybackControls || event.pointerType === 'touch') return
+      this.playbackControlsHovered = hovered
+      this.schedulePlaybackControlsHide()
+    },
+    handlePlaybackControlsFocusout() {
+      if (this.autoHidePlaybackControls) this.$nextTick(this.schedulePlaybackControlsHide)
+    },
+    lockPlaybackControlPointer(event) {
+      if (!this.autoHidePlaybackControls || event.button !== 0 || this.playbackControlPointerId != null) return
+      this.playbackControlPointerId = event.pointerId
+      this.schedulePlaybackControlsHide()
+    },
+    releasePlaybackControlPointer(event) {
+      if (event.type === 'blur') this.playbackControlsHovered = false
+      else if (event.pointerId !== this.playbackControlPointerId) return
+      this.playbackControlPointerId = null
+      this.schedulePlaybackControlsHide()
+    },
     /** 菜单只修改音质偏好；勾选项与当前有效音源状态独立呈现。 */
     openQualityMenu() {
       if (!this.qualitySwitchAvailable) return
@@ -601,12 +821,22 @@ export default {
       }
       return index - this.currentLyricIndex
     },
+    isWheelPositionVisible(position) {
+      return Math.abs(position) <= Math.max(0.5, this.lyricWheelGeometry.maxDistance) + 0.001
+    },
+    /** 先按相同行距分配角度，再由 CSS 围绕同一原点旋转。弧外多保留一格供淡入淡出。 */
+    wheelAngle(position) {
+      const { maxDistance, step } = this.lyricWheelGeometry
+      const limit = maxDistance + 1
+      return `${Math.max(-limit, Math.min(limit, position)) * step}deg`
+    },
     isCurrentLyricEvent(event, key = this.lyricContentKey) {
       return key === this.lyricContentKey && !event?.target?.closest?.('[inert]')
     },
-    isLyricLineInteractive(index) {
+    isLyricLineInteractive(index, requireWheelVisibility = true) {
       const line = this.parsedLyrics[index]
       return this.canBrowseLyrics && !!line && Number.isFinite(line.time) && line.time >= 0 &&
+        (!this.usesLyricWheel || !requireWheelVisibility || this.isWheelPositionVisible(this.getLyricRelativePosition(index))) &&
         typeof line.text === 'string' && line.text.trim().length > 0
     },
     beginLyricBrowsing() {
@@ -630,6 +860,16 @@ export default {
         this.returnToCurrentLyric()
       }, 5000)
     },
+    /** 中途接手正在旋转的轮盘时，只读取一次当前帧的实际角度，防止拖动起点跳到目标句。 */
+    wheelDragStart() {
+      if (!this.lineTransitionDuration || !window.getComputedStyle) return this.browsePosition
+      const slot = Math.round(this.browsePosition)
+      const index = Math.max(0, slot - (this.browseBridgeAnchor != null && slot > this.browseBridgeAnchor ? 1 : 0))
+      const row = this.lyricLineRefs[index]
+      if (!row) return this.browsePosition
+      const angle = Number.parseFloat(window.getComputedStyle(row).getPropertyValue('--bk-lyric-wheel-angle'))
+      return Number.isFinite(angle) ? this.getBrowseLinePosition(index) - angle / this.lyricWheelGeometry.step : this.browsePosition
+    },
     /** 只在超过 6px 后捕获指针，正常点击仍由实际歌词行接收。 */
     startLyricPointer(event, key) {
       if (!this.canBrowseLyrics || !this.isCurrentLyricEvent(event, key) ||
@@ -637,9 +877,17 @@ export default {
       this.closeLyricMenu()
       this.pauseBrowseReturn()
       this.suppressLyricClick = false
+      const wheel = this.lyricWheelGeometry
+      const rect = wheel && !window.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+        ? event.currentTarget?.getBoundingClientRect?.() : null
+      const pivot = rect ? {
+        x: rect.left + rect.width / 2 + wheel.pivot, y: rect.top + (rect.height - wheel.caption) / 2,
+        direction: wheel.direction, radius: wheel.radius, step: wheel.step * radiansPerDegree
+      } : null
       this.lyricPointer = {
         id: event.pointerId, x: event.clientX, y: event.clientY,
-        host: event.currentTarget, dragging: false, position: null, lineHeight: this.lyricLineHeight
+        host: event.currentTarget, dragging: false, position: null, lineHeight: this.lyricLineHeight,
+        pivot, angle: pivot ? wheelPointerAngle(event, pivot) : 0
       }
       window.addEventListener('pointermove', this.moveLyricPointer, { passive: false })
       window.addEventListener('pointerup', this.endLyricPointer)
@@ -655,14 +903,16 @@ export default {
       if (!pointer.dragging) {
         if (Math.hypot(event.clientX - pointer.x, event.clientY - pointer.y) <= 6) return
         this.beginLyricBrowsing()
-        pointer.position = this.browsePosition
+        pointer.position = pointer.pivot ? this.wheelDragStart() : this.browsePosition
         pointer.dragging = true
         this.suppressLyricClick = true
         this.pendingLyricClick = null
         pointer.host?.setPointerCapture?.(pointer.id)
       }
       event.preventDefault()
-      this.setBrowsePosition(pointer.position - (event.clientY - pointer.y) / pointer.lineHeight)
+      const distance = pointer.pivot ? (wheelPointerAngle(event, pointer.pivot) - pointer.angle) / pointer.pivot.step
+        : (event.clientY - pointer.y) / pointer.lineHeight
+      this.setBrowsePosition(pointer.position - distance)
     },
     releaseLyricPointer() {
       const pointer = this.lyricPointer
@@ -691,15 +941,19 @@ export default {
       this.beginLyricBrowsing()
       const unit = event.deltaMode === 1 ? this.lyricLineHeight
         : event.deltaMode === 2 ? this.$refs.lyricsContainer?.clientHeight || this.viewportHeight : 1
-      this.setBrowsePosition(this.browsePosition + event.deltaY * unit / this.lyricLineHeight)
-      this.lineTransitionDuration = 0.12
+      const delta = event.deltaY * unit / this.lyricLineHeight
+      this.setBrowsePosition(this.browsePosition + delta)
+      this.lineTransitionDuration = this.usesLyricWheel ? (Math.abs(delta) > 1 ? 0 : 0.14) : 0.12
       this.scheduleBrowseReturn()
     },
     returnToCurrentLyric() {
       const restoreLyricFocus = this.$refs.lyricsContainer?.contains?.(document.activeElement)
+      const target = this.isBridgeActive && this.bridgeInfo ? this.bridgeInfo.startLyricIndex + 1 : this.currentLyricIndex
+      const distance = this.usesLyricWheel && this.browsePosition != null ? Math.abs(target - this.browsePosition) : Infinity
       this.returnToCurrentLyricWithoutSync()
       if (!this.isDisposed) {
         this.syncDisplayedTime(true)
+        if (distance <= 1.5) this.lineTransitionDuration = this.wheelPace.duration
         if (restoreLyricFocus) this.$nextTick(() => {
           if (!this.isDisposed && this.browsePosition == null) this.lyricLineRefs[this.currentLyricIndex]?.focus({ preventScroll: true })
         })
@@ -762,10 +1016,30 @@ export default {
     focusLyricLine(index, key) {
       if (this.lyricPointer || key !== this.lyricContentKey || !this.isLyricLineInteractive(index)) return
       if (index === this.currentLyricIndex && this.browsePosition == null) return
+      const distance = Math.abs(this.getLyricRelativePosition(index))
       this.beginLyricBrowsing()
       this.setBrowsePosition(this.getBrowseLinePosition(index))
-      this.lineTransitionDuration = 0.24
+      this.lineTransitionDuration = this.usesLyricWheel && distance > 1 ? 0 : 0.24
       this.scheduleBrowseReturn()
+    },
+    /** Keep neighboring lines reachable by keyboard even when the column only fits the center row. */
+    browseLyricWheelByKey(index, direction, event, key) {
+      if (!this.usesLyricWheel || this.lyricPointer || !this.canBrowseLyrics || !this.isCurrentLyricEvent(event, key)) return
+      let target = index + direction
+      while (target >= 0 && target < this.parsedLyrics.length && !this.isLyricLineInteractive(target, false)) target += direction
+      if (target < 0 || target >= this.parsedLyrics.length) return
+      event.preventDefault()
+      event.stopPropagation()
+      this.beginLyricBrowsing()
+      const position = this.getBrowseLinePosition(target)
+      this.lineTransitionDuration = Math.abs(position - this.browsePosition) <= 1 ? 0.24 : 0
+      this.setBrowsePosition(position)
+      this.scheduleBrowseReturn()
+      this.$nextTick(() => {
+        if (!this.isDisposed && key === this.lyricContentKey && this.browsePosition === position) {
+          this.lyricLineRefs[target]?.focus({ preventScroll: true })
+        }
+      })
     },
     /** 菜单保存纯文本快照，空格和翻译不经过逐字 DOM 或后续歌曲状态。 */
     showLyricMenu(event, index, key) {
@@ -894,8 +1168,17 @@ export default {
         previousBridgeAnchor !== this.bridgeInfo?.startLyricIndex
       // 同目标的 prop 回传与 RAF 只同步高亮，保留已经启动的 seek 位移时长。
       if (isInitialPosition && !isSeek) this.lineTransitionDuration = 0
-      else if (isSeek || delta < -0.25 || delta > 1) this.lineTransitionDuration = 0.24
-      else if (layoutChanged) this.lineTransitionDuration = 0.45
+      else if (isSeek || delta < -0.25 || delta > 1) this.lineTransitionDuration = this.usesLyricWheel ? 0 : 0.24
+      else if (layoutChanged) {
+        if (!this.usesLyricWheel) this.lineTransitionDuration = 0.45
+        else if (Math.abs(this.currentLyricIndex - previousIndex) > 1) this.lineTransitionDuration = 0
+        else {
+          // 密集短句在下一次换行前收稳，逐字高亮仍然只认音频时间。
+          const end = this.bridgeInfo?.endTime ?? this.parsedLyrics[this.currentLyricIndex + 1]?.time ?? this.duration
+          const remaining = end > nextTime ? end - nextTime : Infinity
+          this.lineTransitionDuration = Math.min(this.wheelPace.duration, remaining * 0.62)
+        }
+      }
       this.syncLongLyric()
       this.updateBridgeAnimation()
     },
@@ -1054,6 +1337,7 @@ export default {
     getLyricLineStyle(index) {
       const relativeIndex = this.getLyricRelativePosition(index)
       const distance = Math.abs(relativeIndex)
+      const wheel = this.usesLyricWheel
       const maxVisibleDistance = 8 // 最大可见距离
       const viewportWidth = this.viewportWidth
       const translateY = Math.max(-maxVisibleDistance - 1, Math.min(maxVisibleDistance + 1, relativeIndex)) * this.lyricLineHeight
@@ -1065,7 +1349,15 @@ export default {
       let scale = 1
       let fontWeight = 400
       
-      if (isCurrent) {
+      if (wheel) {
+        // 只按离浏览中心的连续距离衰减，拖到半格和弧线边缘时也不会突然消失。
+        const { maxDistance } = this.lyricWheelGeometry
+        const portion = Math.min(1, distance / Math.max(2.6, maxDistance))
+        const edge = Math.max(0, Math.min(1, (maxDistance + 1 - distance) / (maxDistance ? 0.85 : 0.5)))
+        const fade = edge * edge * (3 - 2 * edge)
+        opacity = (1 - 0.44 * portion - 0.26 * portion * portion) * fade * (1 - 0.08 * Math.min(1, Math.max(0, -relativeIndex)))
+        blur = isCurrent ? 0 : 0.14 * distance + 0.9 * portion * portion
+      } else if (isCurrent) {
         fontWeight = 600
       } else if (relativeIndex < 0) {
         // 已播放 - 从近到远模糊
@@ -1089,22 +1381,27 @@ export default {
 
       const blurPercent = this.fullscreenPreferences.blurPercent ?? 25
       const blurEnabled = this.fullscreenPreferences.blurEnabled !== false && blurPercent > 0
+      const visible = wheel ? this.isWheelPositionVisible(relativeIndex) : distance <= maxVisibleDistance
+      const paints = wheel ? distance <= this.lyricWheelGeometry.maxDistance + 1 : visible
+      const timing = `${this.lineTransitionDuration}s ${wheel ? this.wheelPace.easing : 'cubic-bezier(0.22, 1, 0.36, 1)'}`
+      const transition = wheel ? `--bk-lyric-wheel-angle ${timing}, opacity ${timing}, filter ${timing}`
+        : `transform ${timing}, opacity 0.3s ease, filter 0.22s ease`
       return {
         position: 'absolute',
         top: '50%',
         left: '50%',
-        width: '100%',
-        transform: `translate(-50%, -50%) translateY(${translateY}px) scale(${scale})`,
-        opacity: distance > maxVisibleDistance ? 0 : opacity,
-        visibility: distance > maxVisibleDistance ? 'hidden' : 'visible',
+        width: wheel ? undefined : '100%',
+        ...(wheel ? { '--bk-lyric-wheel-angle': this.wheelAngle(relativeIndex), '--lyric-wheel-y': `${translateY}px` }
+          : { transform: `translate(-50%, -50%) translateY(${translateY}px) scale(${scale})` }),
+        opacity: paints ? opacity : 0,
+        visibility: paints ? 'visible' : 'hidden',
         '--lyric-line-filter': blurEnabled && blur > 0 ? `blur(${blur * blurPercent / 25}px)` : 'none',
-        fontSize: isCurrent ? 'var(--current-font-size)' : 'var(--base-font-size)',
+        fontSize: !wheel && isCurrent ? 'var(--current-font-size)' : 'var(--base-font-size)',
         fontWeight: fontWeight,
-        zIndex: isCurrent ? 10 : 1,
-        transition: this.lyricPointer?.dragging ? 'none' : this.lineTransitionDuration > 0
-          ? `transform ${this.lineTransitionDuration}s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.3s ease, filter 0.22s ease`
-          : 'filter 0.22s ease',
-        pointerEvents: distance <= maxVisibleDistance && this.isLyricLineInteractive(index) ? 'auto' : 'none'
+        zIndex: isCurrent ? 10 : wheel ? Math.max(1, 8 - Math.ceil(distance)) : 1,
+        transition: this.lyricPointer?.dragging || (wheel && !paints) ? 'none'
+          : this.lineTransitionDuration > 0 ? transition : 'filter 0.22s ease',
+        pointerEvents: visible && this.isLyricLineInteractive(index) ? 'auto' : 'none'
       }
     },
     
@@ -1284,7 +1581,10 @@ export default {
       this.resetLyricInteractions()
       this.translationData = null
       this.isNonChinese = this.detectNonChineseSong(this.song, lrcContent)
-      const lines = parseDesktopLyrics(lrcContent, rawLyricData).filter(line => line.text.trim())
+      const romanizationRows = this.settingsStore?.settings?.playback?.romanization === 'on'
+        ? readLyricRomanizationRows(lrcContent, rawLyricData) : []
+      const lines = parseDesktopLyrics(lrcContent, rawLyricData, { timing: this.lyricTiming, romanizationRows })
+        .filter(line => line.text.trim())
       this.parsedLyrics = lines.map(line => ({
         ...line,
         time: line.time / 1000,
@@ -1789,9 +2089,57 @@ export default {
       this.closeQualityMenu()
       this.viewportWidth = window.innerWidth
       this.viewportHeight = window.innerHeight
+      if (this.usesLyricWheel) this.measureLyricWheel()
       this.styleCache.clear()
       this.lastProgressValues.clear()
       this.handleLongLyric()
+    },
+
+    /** 原文保留固有宽度，注音与翻译按列宽封顶。仅在内容或排版变化后批量读取，与逐字帧更新隔离。 */
+    measureWheelContent() {
+      const container = this.$refs.lyricsContainer
+      if (this.isDisposed || !this.visible || !this.usesLyricWheel || !container?.querySelectorAll) return
+      let width = 0
+      let translationHeight = 0
+      const selector = this.showTranslation ? '.lyric-text, .romanization-lyric, .translation-lyric' : '.lyric-text, .romanization-lyric'
+      for (const element of container.querySelectorAll(selector)) {
+        width = Math.max(width, element.offsetWidth)
+        if (element.classList.contains('translation-lyric')) translationHeight = Math.max(translationHeight, element.offsetHeight)
+      }
+      if (this.wheelContent?.width === width && this.wheelContent?.translationHeight === translationHeight) return
+      this.wheelContent = { width, translationHeight }
+      this.handleLongLyric()
+    },
+    measureLyricWheel() {
+      const area = this.$refs.lyricsSection
+      if (!area || !Number.isFinite(area.clientWidth) || !Number.isFinite(area.clientHeight)) return
+      const { clientWidth: width, clientHeight: height } = area
+      if (this.wheelViewport?.width !== width || this.wheelViewport?.height !== height) {
+        this.wheelViewport = { width, height }
+        this.$nextTick(this.measureWheelContent)
+      }
+    },
+
+    /** Watch the stable column so switching tracks cannot measure an outgoing lyric layer. */
+    observeLyricWheel() {
+      lyricWheelObservers.get(this)?.disconnect()
+      lyricWheelObservers.delete(this)
+      document.fonts?.removeEventListener?.('loadingdone', this.measureWheelContent)
+      if (this.isDisposed || !this.visible || !this.usesLyricWheel) {
+        this.wheelViewport = null
+        this.wheelContent = null
+        return
+      }
+      document.fonts?.addEventListener?.('loadingdone', this.measureWheelContent)
+      this.measureLyricWheel()
+      const area = this.$refs.lyricsSection
+      if (area && typeof ResizeObserver === 'function') {
+        const observer = new ResizeObserver(() => {
+          if (lyricWheelObservers.get(this) === observer) this.measureLyricWheel()
+        })
+        lyricWheelObservers.set(this, observer)
+        observer.observe(area)
+      }
     },
 
     // 防抖函数

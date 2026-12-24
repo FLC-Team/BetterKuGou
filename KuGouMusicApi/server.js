@@ -13,6 +13,10 @@ const BOUNDED_READ_ROUTES = new Set([
   '/playlist/track/all', '/playlist/track/all/new',
 ]);
 const UPSTREAM_READ_TIMEOUT_MS = 7500;
+const DIAGNOSTIC_ERROR_CODES = new Set([
+  'UPSTREAM_TIMEOUT', 'UPSTREAM_CONNECTION_RESET', 'UPSTREAM_NETWORK_ERROR', 'UPSTREAM_RATE_LIMITED',
+  'ECONNABORTED', 'ECONNREFUSED', 'ECONNRESET', 'EAI_AGAIN', 'ENOTFOUND', 'ETIMEDOUT',
+]);
 
 /** 日志仅保留路由及非敏感查询参数，直接解析原始 URL 以免预解码改变参数边界。 */
 function getSafeRequestUrl(originalUrl) {
@@ -46,8 +50,30 @@ function getSafeErrorDetails(error, depth = 0) {
   };
 }
 
+/** 将固定路由及有界状态交给桌面端，保留独立服务的控制台诊断。 */
+function reportRequestFailure(onDiagnostic, req, { level, route, status, code, startedAt, error }) {
+  if (!onDiagnostic) {
+    const details = { status, code };
+    if (error) {
+      details.name = error.name;
+      details.exception = getSafeErrorDetails(error) || getSafeErrorDetails(error.cause) || getSafeErrorDetails(error.body?.msg);
+    }
+    console[level]('[ERR]', getSafeRequestUrl(req.originalUrl), details);
+    return;
+  }
+
+  const numericCode = typeof code === 'string' && /^-?\d{1,8}$/.test(code) ? Number(code) : code;
+  const safeCode = (Number.isSafeInteger(numericCode) && Math.abs(numericCode) <= 99_999_999) || DIAGNOSTIC_ERROR_CODES.has(code)
+    ? numericCode : undefined;
+  try {
+    onDiagnostic({ type: 'backend:diagnostic', level, route, status, code: safeCode, elapsedMs: Math.round(performance.now() - startedAt) });
+  } catch {
+    // 父进程消息通道关闭时也要正常完成 HTTP 响应。
+  }
+}
+
 /** Bind a known read to the client response and enforce a full-request deadline, even during a partial upstream response. */
-function trackUpstreamRead(req, res, playbackRead) {
+function trackUpstreamRead(res, playbackRead, reportTimeout) {
   const controller = new AbortController();
   const onClose = () => {
     if (!res.writableEnded) controller.abort();
@@ -57,7 +83,7 @@ function trackUpstreamRead(req, res, playbackRead) {
     if (res.destroyed || res.writableEnded) return;
     controller.abort();
     const { status, code, message } = UPSTREAM_TIMEOUT;
-    console.warn('[ERR]', getSafeRequestUrl(req.originalUrl), { status, code });
+    reportTimeout(status, code);
     const body = { error_code: code, msg: message };
     if (!playbackRead) body.status = 0;
     res.status(status).send(body);
@@ -155,7 +181,7 @@ async function getModulesDefinitions(modulesPath, specificRoute, doRequire = tru
  * @param {ModuleDefinition[]} moduleDefs
  * @return {Promise<import('express').Express>}
  */
-async function constructServer(moduleDefs) {
+async function constructServer(moduleDefs, { onDiagnostic } = {}) {
   const app = express();
   const { CORS_ALLOW_ORIGIN } = process.env;
   const deviceCookies = getDeviceCookies();
@@ -223,10 +249,13 @@ async function constructServer(moduleDefs) {
 
   for (const moduleDef of moduleDefinitions) {
     app.use(moduleDef.route, async (req, res) => {
+      const startedAt = onDiagnostic ? performance.now() : undefined;
       const playbackRead = req.path === '/' && moduleDef.route === '/song/url' && req.method === 'GET';
       const catalogRead = req.path === '/' && BOUNDED_READ_ROUTES.has(moduleDef.route)
         && (req.method === 'GET' || req.method === 'POST');
-      const read = playbackRead || catalogRead ? trackUpstreamRead(req, res, playbackRead) : null;
+      const read = playbackRead || catalogRead ? trackUpstreamRead(res, playbackRead, (status, code) => {
+        reportRequestFailure(onDiagnostic, req, { level: 'warn', route: moduleDef.route, status, code, startedAt });
+      }) : null;
       // 请求体映射到模块顶层，查询参数保留既有优先级，同时兼容直接读取 body 的调用。
       try {
         const body = Buffer.isBuffer(req.body) ? { data: req.body } : req.body;
@@ -248,7 +277,7 @@ async function constructServer(moduleDefs) {
         });
         if (read?.signal.aborted) return;
 
-        if (process.env.DEBUG) console.debug('[OK]', getSafeRequestUrl(req.originalUrl));
+        if (process.env.DEBUG && !onDiagnostic) console.debug('[OK]', getSafeRequestUrl(req.originalUrl));
 
         const cookies = moduleResponse.cookie;
         if (cookies?.length || moduleResponse.headers?.['ssa-code']) res.locals.skipPublicCache = true;
@@ -277,15 +306,18 @@ async function constructServer(moduleDefs) {
       } catch (e) {
         if (read?.signal.aborted) return;
         const moduleResponse = e || {};
-        console.error('[ERR]', getSafeRequestUrl(req.originalUrl), {
-          status: moduleResponse.status,
-          code: moduleResponse.body?.error_code ?? moduleResponse.body?.code,
-          name: moduleResponse.name,
-          exception: getSafeErrorDetails(moduleResponse) || getSafeErrorDetails(moduleResponse.cause) || getSafeErrorDetails(moduleResponse.body?.msg),
+        const upstreamStatus = moduleResponse.status;
+        const validUpstreamStatus = Number.isInteger(upstreamStatus) && upstreamStatus >= 400 && upstreamStatus <= 599;
+        let status = validUpstreamStatus ? upstreamStatus : 502;
+        if (!moduleResponse.body) status = 404;
+        const code = moduleResponse.body?.error_code ?? moduleResponse.body?.code ?? moduleResponse.code;
+        const level = onDiagnostic && moduleResponse.body && status < 500 ? 'warn' : 'error';
+        reportRequestFailure(onDiagnostic, req, {
+          level, route: moduleDef.route, status: onDiagnostic ? status : upstreamStatus, code, startedAt, error: moduleResponse,
         });
 
         if (!moduleResponse.body) {
-          res.status(404).send({
+          res.status(status).send({
             code: 404,
             data: null,
             msg: 'Not Found',
@@ -293,8 +325,6 @@ async function constructServer(moduleDefs) {
           return;
         }
 
-        const status = Number.isInteger(moduleResponse.status) && moduleResponse.status >= 400 && moduleResponse.status <= 599
-          ? moduleResponse.status : 502;
         if (read && status === 429) res.append('Access-Control-Expose-Headers', 'Retry-After');
         res.header(moduleResponse.headers).status(status).send(moduleResponse.body);
       } finally {
@@ -310,11 +340,11 @@ async function constructServer(moduleDefs) {
  * 启动 HTTP 服务。桌面重启时短暂等待旧监听退出，独立 API 仍立即报告绑定错误。
  * @returns {Promise<import('express').Express & ExpressExtension>}
  */
-async function startService({ retryBind = false, onBindConflict } = {}) {
+async function startService({ retryBind = false, onBindConflict, onDiagnostic } = {}) {
   const port = Number(process.env.PORT || '6500');
   const host = process.env.HOST || '';
 
-  const app = await constructServer();
+  const app = await constructServer(undefined, { onDiagnostic });
 
   /** @type {import('express').Express & ExpressExtension} */
   const appExt = app;

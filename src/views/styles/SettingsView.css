@@ -53,29 +53,31 @@
 .settings-view :deep(.settings-disclosure[open] > summary::after) { content: '−'; }
 .settings-view :deep(.settings-disclosure > summary::-webkit-details-marker) { display: none; }
 .settings-view :deep(.settings-disclosure .animated-details-content) { padding-bottom: 14px; }
-.setting-item { display: flex; justify-content: space-between; align-items: center; gap: 25px; padding: 19px 0; min-width: 0; }
-.setting-item + .setting-item { border-top: 1px solid color-mix(in srgb, var(--color-border) 55%, transparent); }
-.setting-info { flex: 1; min-width: 0; }
-.setting-label { display: block; color: var(--color-text); font-size: var(--font-size-sm); font-weight: 500; line-height: 1.7; }
-.setting-desc { color: var(--color-text-secondary); font-size: calc(var(--font-size-xs) - 1px); margin-top: 5px; line-height: 1.8; overflow-wrap: anywhere; }
+.setting-item, .audio-output-settings :deep(.setting-item) { display: flex; justify-content: space-between; align-items: center; gap: 25px; padding: 19px 0; min-width: 0; }
+.setting-item + .setting-item,
+.setting-item + .audio-output-settings,
+.audio-output-settings + .setting-item,
+.audio-output-settings :deep(.setting-item + .setting-item) { border-top: 1px solid color-mix(in srgb, var(--color-border) 55%, transparent); }
+.setting-info, .audio-output-settings :deep(.setting-info) { flex: 1; min-width: 0; }
+.setting-label, .audio-output-settings :deep(.setting-label) { display: block; color: var(--color-text); font-size: var(--font-size-sm); font-weight: 500; line-height: 1.7; }
+.setting-desc, .audio-output-settings :deep(.setting-desc) { color: var(--color-text-secondary); font-size: calc(var(--font-size-xs) - 1px); margin-top: 5px; line-height: 1.8; overflow-wrap: anywhere; }
 .setting-group { margin-top: 21px; padding-top: 23px; border-top: 1px solid var(--color-border); }
 .setting-group h3, .group-heading h3 { font-size: var(--font-size-sm); font-weight: 600; margin-bottom: 13px; }
 .group-heading { display: flex; justify-content: space-between; align-items: center; gap: 18px; }
 .group-heading h3 { margin-bottom: 0; }
-.setting-switch { display: block; position: relative; width: 37px; height: 22px; flex: 0 0 37px; cursor: pointer; }
-.setting-switch input { opacity: 0; width: 100%; height: 100%; position: absolute; inset: 0; cursor: pointer; }
-.slider { display: block; width: 100%; height: 100%; border-radius: 20px; background: var(--color-background-lighter); border: 1px solid var(--color-border); pointer-events: none; transition: background .18s; }
-.slider::before { content: ''; position: absolute; height: 14px; width: 14px; left: 4px; top: 4px; border-radius: 50%; background: var(--color-text-secondary); transition: transform .18s; }
-.setting-switch input:checked + .slider { background: var(--color-primary-fill, var(--color-primary)); border-color: transparent; }
-.setting-switch input:checked + .slider::before { transform: translateX(15px); background: var(--color-on-primary); }
-.setting-switch input:focus-visible + .slider { outline: 2px solid var(--color-primary); outline-offset: 3px; }
-.settings-view :deep(.setting-select), .path-input, .number-input, .setting-font-input { max-width: 100%; min-height: 36px; padding: 8px 11px; color: var(--color-text); background: var(--color-background-light); border: 1px solid var(--color-border); border-radius: var(--radius-sm); font-size: var(--font-size-xs); }
+.setting-switch, :is(.audio-output-settings, #audioEffects-section) :deep(.setting-switch) { display: block; position: relative; width: 37px; height: 22px; flex: 0 0 37px; cursor: pointer; }
+.setting-switch input, :is(.audio-output-settings, #audioEffects-section) :deep(.setting-switch input) { opacity: 0; width: 100%; height: 100%; position: absolute; inset: 0; cursor: pointer; }
+.slider, :is(.audio-output-settings, #audioEffects-section) :deep(.slider) { display: block; width: 100%; height: 100%; border-radius: 20px; background: var(--color-background-lighter); border: 1px solid var(--color-border); pointer-events: none; transition: background .18s; }
+.slider::before, :is(.audio-output-settings, #audioEffects-section) :deep(.slider::before) { content: ''; position: absolute; height: 14px; width: 14px; left: 4px; top: 4px; border-radius: 50%; background: var(--color-text-secondary); transition: transform .18s; }
+.setting-switch input:checked + .slider, :is(.audio-output-settings, #audioEffects-section) :deep(.setting-switch input:checked + .slider) { background: var(--color-primary-fill, var(--color-primary)); border-color: transparent; }
+.setting-switch input:checked + .slider::before, :is(.audio-output-settings, #audioEffects-section) :deep(.setting-switch input:checked + .slider::before) { transform: translateX(15px); background: var(--color-on-primary); }
+.setting-switch input:focus-visible + .slider, :is(.audio-output-settings, #audioEffects-section) :deep(.setting-switch input:focus-visible + .slider) { outline: 2px solid var(--color-primary); outline-offset: 3px; }
+.settings-view :deep(.setting-select), .path-input, .number-input { max-width: 100%; min-height: 36px; padding: 8px 11px; color: var(--color-text); background: var(--color-background-light); border: 1px solid var(--color-border); border-radius: var(--radius-sm); font-size: var(--font-size-xs); }
 .settings-view :deep(.setting-select) { min-width: 140px; max-width: 230px; }
 .setting-range { display: flex; align-items: center; gap: 10px; width: min(190px, 48%); }
 .setting-range-slider { flex: 1; min-width: 0; }
 .setting-range output { min-width: 4ch; text-align: right; white-space: nowrap; color: var(--color-text-secondary); font-size: var(--font-size-xs); font-variant-numeric: tabular-nums; }
 .setting-range-disabled .setting-range output { opacity: .5; }
-.setting-font-input { width: min(190px, 48%); min-width: 0; }
 .path-input { width: 50%; text-overflow: ellipsis; }
 .number-input { width: 75px; }
 .setting-item--column { display: block; border: 0; padding: 15px 0; min-width: 0; }
@@ -86,9 +88,9 @@
 .radio-option__display > span { color: var(--color-text-secondary); font-size: 10px; }
 .radio-option input:checked + .radio-option__display { border-color: var(--color-primary); background: color-mix(in srgb, var(--color-primary) 5%, transparent); }
 .radio-option input:focus-visible + .radio-option__display { outline: 2px solid var(--color-primary); outline-offset: 3px; }
-.outline-btn { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; min-height: 34px; padding: 7px 14px; border: 1px solid var(--color-border); border-radius: 40px; color: var(--color-text); font-size: 11px; }
-.outline-btn:hover:not(:disabled) { border-color: var(--color-primary); color: var(--color-primary); }
-.settings-view button:disabled { opacity: .45; cursor: default; }
+.outline-btn, .audio-output-settings :deep(.outline-btn) { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; min-height: 34px; padding: 7px 14px; border: 1px solid var(--color-border); border-radius: 40px; color: var(--color-text); font-size: 11px; }
+.outline-btn:hover:not(:disabled), .audio-output-settings :deep(.outline-btn:hover:not(:disabled)) { border-color: var(--color-primary); color: var(--color-primary); }
+.settings-view button:disabled, .audio-output-settings :deep(button:disabled) { opacity: .45; cursor: default; }
 
 .settings-sidebar,
 .settings-view :deep(.settings-disclosure) { backdrop-filter: var(--background-component-filter, none); }
@@ -103,6 +105,7 @@ html:is([data-background-palette], [data-background-component-opacity]) .setting
   background: color-mix(in srgb, var(--color-background-light) var(--background-component-opacity, 100%), transparent);
 }
 html[data-background-palette] .radio-option__display,
+html[data-background-palette] .audio-output-settings :deep(.outline-btn),
 html[data-background-palette] .outline-btn { background: var(--color-background-light); }
 html[data-background-palette] .radio-option input:checked + .radio-option__display {
   background: linear-gradient(var(--bg-focus), var(--bg-focus)), var(--color-background-lighter);
@@ -150,5 +153,24 @@ html[data-background-palette] .radio-option input:checked + .radio-option__displ
 @keyframes settings-panel-in { from { opacity: 0; transform: translateY(7px); } to { opacity: 1; transform: translateY(0); } }
 @container (max-width: 920px) { .settings-body { gap: 26px; } .settings-sidebar { flex-basis: 150px; } .sidebar-item { gap: 9px; font-size: 11px; } .group-heading { align-items: flex-start; flex-wrap: wrap; } .settings-toolbar { gap: 18px; flex-wrap: wrap; } .settings-search { width: min(330px, 45%); } .save-status { margin-left: auto; } }
 @container (max-width: 720px) { .settings-body { flex-direction: column; padding-top: 12px; gap: 18px; } .settings-toolbar { padding-top: 18px; padding-bottom: 16px; gap: 14px; } .settings-title p { display: none; } .settings-title h1 { font-size: 23px; } .settings-search { order: 3; width: 100%; } .settings-sidebar { flex: 0 0 auto; gap: 0; } .sidebar-logo, .nav-group-label { display: none; } .sidebar-nav { flex-direction: row; gap: 15px; overflow-x: auto; padding: 3px 2px 7px; } .nav-group { display: flex; gap: 5px; } .nav-group + .nav-group { border-left: 1px solid var(--color-border); padding-left: 15px; } .sidebar-item { white-space: nowrap; flex-shrink: 0; width: auto; padding: 9px 12px; } .sidebar-item.active::before { display: none; } .settings-main { width: 100%; padding-right: 6px; } .section-header h2 { font-size: 23px; } }
-@container (max-width: 430px) { .settings-body { padding-inline: 17px; } .setting-item { gap: 18px; } .setting-label { font-size: 12px; } .settings-view :deep(.setting-select) { min-width: 105px; width: 120px; } .setting-desc { font-size: 10px; } .section-header { gap: 12px; } .section-header h2 { font-size: 21px; } .custom-color-panel { grid-template-columns: minmax(0, 1fr); } .radio-option__display { padding: 17px 12px; font-size: 12px; } .shortcut-info { max-width: 56%; } .shortcut-desc { display: none; } .shortcut-key { min-width: 85px; } .shortcut-key-wrapper { gap: 3px; } .settings-view :deep(.settings-disclosure) { padding-inline: 12px; } }
-@media (prefers-reduced-motion: reduce) { .settings-main { scroll-behavior: auto; } .settings-view *, .settings-view *::before { transition: none !important; animation: none !important; } }
+@container (max-width: 430px) {
+  .settings-body { padding-inline: 17px; }
+  .setting-item, .audio-output-settings :deep(.setting-item) { gap: 18px; }
+  .setting-label, .audio-output-settings :deep(.setting-label) { font-size: 12px; }
+  .settings-view :deep(.setting-select) { min-width: 105px; width: 120px; }
+  .setting-desc, .audio-output-settings :deep(.setting-desc) { font-size: 10px; }
+  .section-header { gap: 12px; }
+  .section-header h2 { font-size: 21px; }
+  .custom-color-panel { grid-template-columns: minmax(0, 1fr); }
+  .radio-option__display { padding: 17px 12px; font-size: 12px; }
+  .shortcut-info { max-width: 56%; }
+  .shortcut-desc { display: none; }
+  .shortcut-key { min-width: 85px; }
+  .shortcut-key-wrapper { gap: 3px; }
+  .settings-view :deep(.settings-disclosure) { padding-inline: 12px; }
+}
+@media (prefers-reduced-motion: reduce) {
+  .settings-main { scroll-behavior: auto; }
+  .settings-view *, .settings-view *::before,
+  .audio-output-settings :deep(.slider), .audio-output-settings :deep(.slider::before) { transition: none !important; animation: none !important; }
+}

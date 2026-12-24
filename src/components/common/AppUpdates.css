@@ -90,6 +90,10 @@
 .updates-routing { margin-top: 7px; color: var(--color-text-secondary); font-size: 10px; line-height: 1.9; }
 .updates-routing summary { display: inline list-item; list-style-position: inside; cursor: pointer; }
 .updates-routing p { margin-top: 6px; overflow-wrap: anywhere; }
+.update-mirror { margin-top: 14px; }
+.update-mirror label { display: block; margin-bottom: 6px; color: var(--color-text); font-size: 11px; }
+.update-mirror input { width: min(100%, 390px); padding: 9px 11px; border: 1px solid var(--color-border); border-radius: 7px; background: var(--color-background-light); color: var(--color-text); font: inherit; }
+.update-mirror .updates-actions { margin-top: 12px; }
 .updates-switch input:focus-visible + span, .app-updates button:focus-visible, .app-updates summary:focus-visible, .release-notes-body:focus-visible { outline: 2px solid var(--color-primary); outline-offset: 4px; }
 .app-updates button:disabled { opacity: .45; cursor: default; }
 @container app-updates (max-width: 520px) { .updates-result { padding: 21px; } .updates-overview { grid-template-columns: minmax(0, .9fr) minmax(0, 1.25fr); gap: 19px; } .current-version { padding-right: 18px; } .updates-version { font-size: 24px; } .current-version strong { font-size: 17px; } .updates-channel { padding-inline: 6px; } .updates-actions { gap: 8px; } .update-button { padding-inline: 14px; } .progress-details { gap: 4px; } }

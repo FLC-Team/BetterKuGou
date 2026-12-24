@@ -60,7 +60,7 @@ export default {
     scrollContainerSelector: { type: String, default: '.list-page' }
   },
   data() {
-    return { heights: new Map(), estimate: initialHeight, windowStart: 0, windowEnd: 24, focusedKey: null, keyboardKey: null }
+    return { heights: new Map(), estimate: initialHeight, windowStart: 0, windowEnd: 24, focusedKey: null, keyboardKey: null, navigationKey: null }
   },
   computed: {
     windowed() { return this.items.length > this.threshold },
@@ -78,7 +78,7 @@ export default {
     renderEntries() {
       return getRenderEntries(this.keys, this.offsets, this.windowed ? this.windowStart : 0,
         this.windowed ? this.windowEnd : this.items.length,
-        [this.keys.indexOf(this.focusedKey), this.keys.indexOf(this.keyboardKey)])
+        [this.keys.indexOf(this.focusedKey), this.keys.indexOf(this.keyboardKey), this.keys.indexOf(this.navigationKey)])
     }
   },
   watch: {
@@ -98,7 +98,7 @@ export default {
   },
   created() {
     runtimes.set(this, { active: false, disposed: false, frame: null, observed: new Set(), boxHeights: new WeakMap(), anchor: null,
-      invalidate: false, seeded: false, width: null, signature: '', generation: 0, tabDirection: 0 })
+      invalidate: false, seeded: false, width: null, signature: '', generation: 0, navigationVersion: 0, tabDirection: 0 })
   },
   mounted() { this.resumeWindow() },
   activated() { this.resumeWindow() },
@@ -197,6 +197,7 @@ export default {
       doc?.fonts?.removeEventListener?.('loadingdone', state.onResize)
       state.tabDirection = 0
       this.keyboardKey = null
+      this.navigationKey = null
     },
     observeRows() {
       const state = runtimes.get(this)
@@ -331,6 +332,33 @@ export default {
       }
       this.keyboardKey = null
       this.scheduleMeasure()
+    },
+    /** Mount an offscreen target by key, then center its actual row in the current scroll container. */
+    async scrollToIndex(index, { focus = false } = {}) {
+      const state = runtimes.get(this)
+      const scroller = state?.scroller
+      const key = this.keys[index]
+      if (!state?.active || !scroller?.isConnected || scroller.inert || !key) return false
+      const generation = state.generation
+      const request = ++state.navigationVersion
+      const items = this.items
+      this.navigationKey = key
+      await this.$nextTick()
+      if (generation !== state.generation || request !== state.navigationVersion) return false
+
+      const row = scroller.isConnected && !scroller.inert && this.items === items && this.keys[index] === key
+        ? this.rowFor(index) : null
+      if (row) {
+        if (focus) this.focusables(row)[0]?.focus({ preventScroll: true })
+        // Use layout offsets so a row's running hover or list animation cannot move the scroll target.
+        const rowTop = this.$el.getBoundingClientRect().top + row.offsetTop - scroller.getBoundingClientRect().top
+        const centeredTop = scroller.scrollTop + rowTop - scroller.clientTop - (scroller.clientHeight - row.offsetHeight) / 2
+        state.anchor = null
+        scroller.scrollTo({ top: Math.max(0, centeredTop), behavior: 'instant' })
+        this.measureWindow()
+      }
+      this.navigationKey = null
+      return Boolean(row)
     },
     handleFocusIn(event) {
       const state = runtimes.get(this)

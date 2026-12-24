@@ -25,7 +25,7 @@ const CryptoJS = require('crypto-js');
 const { signKey, signatureAndroidParams, signatureRegisterParams, signatureWebParams } = require('./helper');
 const { parseCookieString } = require('./util');
 const { appid, clientver, liteAppid, liteClientver } = require('./config.json');
-const { resolveProxy } = require('./runtime');
+const { getProxyRequestOptions } = require('./runtime');
 const { getDeviceCookies } = require('./device');
 const { generateSimulate } = require('./generate_simulate');
 const { cryptoMd5, rsaEncrypt2, publicLiteRasKey, publicRasKey } = require('./crypto');
@@ -63,7 +63,7 @@ async function requestPlaybackSource(options) {
     return await axios(options);
   } catch (error) {
     if (options.signal.aborted || performance.now() >= retryBefore || !getPlaybackConnectionFailure(error)) throw error;
-    return axios({ ...options, httpAgent: false, httpsAgent: false });
+    return axios({ ...options, httpAgent: options.httpAgent || false, httpsAgent: options.httpsAgent || false });
   }
 }
 
@@ -226,11 +226,7 @@ const createRequest = (options, { signal, playbackRead = false } = {}) => {
     if (signal) requestOptions.signal = signal;
 
     // ========== 代理配置 ==========
-    // 如果设置了 KUGOU_API_PROXY 环境变量，使用代理发送请求
-    const proxyConfig = resolveProxy();
-    if (proxyConfig) {
-      requestOptions.proxy = proxyConfig;
-    }
+    Object.assign(requestOptions, getProxyRequestOptions());
 
     if (options.data) requestOptions.data = options.data;
     if (params) requestOptions.params = params;
@@ -428,10 +424,7 @@ const createCloudRequest = (options) => {
       responseType: 'arraybuffer',
     };
 
-    const proxyConfig = resolveProxy();
-    if (proxyConfig) {
-      requestOptions.proxy = proxyConfig;
-    }
+    Object.assign(requestOptions, getProxyRequestOptions());
 
     const answer = { status: 500, body: {}, cookie: [], headers: {} };
     try {

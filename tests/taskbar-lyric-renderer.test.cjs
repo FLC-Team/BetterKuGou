@@ -321,7 +321,7 @@ test('taskbar theme follows native state while explicit colors override it and l
   assert.equal(view.node('taskbar').classList.contains('light'), false)
   const style = view.node('taskbar').style
   assert.ok(parseFloat(style['--line-height']) + parseFloat(style['--secondary-height']) + parseFloat(style['--line-gap']) <= 44)
-  assert.equal(view.node('currentLyric').style.fontFamily, '"Name\\"\\\\Sans"')
+  assert.equal(view.node('currentLyric').style.fontFamily, `"Name\\"\\\\Sans", 'Segoe UI', 'Microsoft YaHei', sans-serif`)
   view.emit('onSettingsUpdate', { colorMode: 'light' })
   view.emit('onState', { dark: true })
   assert.equal(view.node('taskbar').classList.contains('light'), true)

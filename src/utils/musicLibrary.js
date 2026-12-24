@@ -73,16 +73,21 @@ export function createMusicLibrary({ api, getDirectory, getIdentity, isOnline = 
     state.revision++
     onFavorites(songs, resource)
   }
+  /** A collected playlist can have a local listId while belonging to another account. */
+  function canBindFavorite(resource, userId) {
+    return resource.listId != null && (resource.ownerId == null || String(resource.ownerId) === userId)
+  }
   async function readFavorites(scope, { retryDirectory = false } = {}) {
-    const resources = await getDirectory({ signal: scope.signal, retryDirectory })
+    const directory = await getDirectory({ signal: scope.signal, retryDirectory })
     requireCurrent(scope)
-    const explicit = resources.filter(item => item.isFavorite === true && item.listId != null)
+    const resources = directory.filter(item => canBindFavorite(item, scope.userId))
+    const explicit = resources.filter(item => item.isFavorite === true)
     const binding = getFavoriteBinding(scope.userId)
-    const bound = binding == null ? [] : resources.filter(item => item.listId != null && String(item.listId) === String(binding))
+    const bound = binding == null ? [] : resources.filter(item => String(item.listId) === String(binding))
     const favorites = explicit.length === 1 ? explicit : bound
-    state.favoriteCandidates = resources.filter(item => item.listId != null && (item.isFavorite || item.favoriteCandidate))
+    state.favoriteCandidates = favorites.length === 1 ? [] : resources.filter(item => item.isFavorite || item.favoriteCandidate)
     if (favorites.length !== 1) throw new Error('请在“我喜欢”页面确认账号的收藏歌单，再进行云端修改')
-    const resource = { ...favorites[0], isFavorite: true }
+    const resource = { ...favorites[0], name: '我喜欢', isFavorite: true }
     const songs = await api.getAllPlaylistTracks(resource, { signal: scope.signal })
     requireCurrent(scope)
     publish(songs, resource, scope)
@@ -184,10 +189,8 @@ export function createMusicLibrary({ api, getDirectory, getIdentity, isOnline = 
   function editSongs(resource, songs, remove = false) {
     const id = resource?.listId
     if (id == null || !(resource.isOwned || resource.isFavorite)) return Promise.reject(new Error('此歌单不可编辑，请选择本人歌单'))
-    const boundId = getFavoriteBinding(identity().userId)
-    const favoriteTarget = resource.isFavorite ||
-      (state.resource?.listId != null && String(state.resource.listId) === String(id)) ||
-      (boundId != null && String(boundId) === String(id))
+    const favoriteId = state.resource?.listId ?? getFavoriteBinding(identity().userId)
+    const favoriteTarget = resource.isFavorite || (favoriteId != null && String(favoriteId) === String(id))
     const edit = async scope => {
       requireCurrent(scope)
       if (resource.ownerId != null && String(resource.ownerId) !== scope.userId) {
@@ -259,7 +262,7 @@ export function createMusicLibrary({ api, getDirectory, getIdentity, isOnline = 
         requireCurrent(scope)
         const resources = await getDirectory({ signal: scope.signal, retryDirectory: true })
         requireCurrent(scope)
-        const candidate = resources.find(item => item.listId != null && String(item.listId) === String(resource?.listId) &&
+        const candidate = resources.find(item => canBindFavorite(item, scope.userId) && String(item.listId) === String(resource?.listId) &&
           (item.isFavorite || item.favoriteCandidate))
         if (!candidate) throw new Error('收藏候选已改变，请刷新后重新选择')
         saveFavoriteBinding(scope.userId, candidate.listId)

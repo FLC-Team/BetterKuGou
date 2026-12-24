@@ -34,6 +34,9 @@ function loadFavorites({ props = {}, api = {}, cache = {}, reactiveView = false,
   const logger = { trace() {}, info() {}, warn() {}, error() {} }
   const metadata = vm.createContext({})
   vm.runInContext(fs.readFileSync(path.join(__dirname, '../src/utils/songMetadata.js'), 'utf8').replace(/^export /gm, ''), metadata)
+  const librarySource = fs.readFileSync(path.join(__dirname, '../src/utils/libraryMetadata.js'), 'utf8')
+    .replace(/^import\b[^\n]+$/gm, '').replace(/^export /gm, '')
+  const findQueueSongIndex = vm.runInContext(`${librarySource}\nfindQueueSongIndex`, vm.createContext({}))
   const source = fs.readFileSync(path.join(__dirname, '../src/views/logic/FavoriteView.js'), 'utf8')
     .replace(/^import\b[^\n]+$/gm, '')
     .replace('export default', 'module.exports =')
@@ -47,6 +50,7 @@ function loadFavorites({ props = {}, api = {}, cache = {}, reactiveView = false,
     getSongArtists: metadata.getSongArtists,
     filterSongs: metadata.filterSongs,
     getSongSearchKeyword: metadata.getSongSearchKeyword,
+    findQueueSongIndex,
     nextplayIcon: 'nextplay.svg',
     contextMenuManager: menuManager,
     logger,
@@ -113,6 +117,7 @@ function mountFavoriteActions(t, ordinaryPlaylist) {
   const songs = Array.from({ length: 3 }, (_, index) => ({ hash: `fixture-${index}`, name: `Fixture song ${index}`,
     index: index + 1, fileid: index + 10 }))
   const refreshes = []
+  const songJumps = []
   const library = { canWrite: true, state: { loaded: true, favorites: songs, favoriteCandidates: [],
     resource: { id: 23, listId: 23 }, playlistRevisions: {} },
     isFavorite: () => true,
@@ -129,7 +134,7 @@ function mountFavoriteActions(t, ordinaryPlaylist) {
     return this.visible ? vue.h('div', (this.items || []).filter(item => item.label).map(item =>
       vue.h('button', { onClick: item.action }, item.label))) : null
   } }
-  const windowedList = { props: ['items'], render() { return vue.h('div', [this.$slots.header?.(),
+  const windowedList = { props: ['items'], methods: { scrollToIndex: (...args) => songJumps.push(args) }, render() { return vue.h('div', [this.$slots.header?.(),
     ...(this.items || []).flatMap((item, index) => this.$slots.default?.({ item, index }) || [])]) } }
   const render = new Function('Vue', template.code)({ ...vue, vModelText: {}, vModelCheckbox: {},
     Transition: { setup(_props, { slots }) { return () => slots.default?.()[0] } } })
@@ -179,11 +184,49 @@ function mountFavoriteActions(t, ordinaryPlaylist) {
   t.after(() => app.unmount())
   const allNodes = item => [item, ...item.children.flatMap(allNodes)]
   const nodeText = item => item.type === 'comment' ? '' : item.text + item.children.map(nodeText).join('')
-  return { ...f, root, emitted, refreshes, instance: componentRef.value,
+  return { ...f, root, emitted, refreshes, songJumps, instance: componentRef.value,
     rows: () => allNodes(root).filter(item => String(item.props.class || '').split(' ').includes('song-item')),
     buttons: () => allNodes(root).filter(item => item.type === 'button'),
     checkboxes: () => allNodes(root).filter(item => item.type === 'input' && item.props.type === 'checkbox'), nodeText }
 }
+
+test('playlist scroll actions follow the visible confirmed song and the page scroll position', async t => {
+  const f = mountFavoriteActions(t, true)
+  const { instance } = f
+  const button = label => f.buttons().find(element => f.nodeText(element) === label)
+  assert.equal(button('定位当前歌曲'), undefined)
+  assert.equal(button('返回顶部'), undefined)
+
+  const duplicate = { ...instance.favoriteList[0], index: 4, fileid: 40 }
+  instance.favoriteList = [...instance.favoriteList, duplicate]
+  instance.currentSong = instance.favoriteList[3]
+  await vue.nextTick()
+  assert.deepEqual(f.rows().map(row => row.props['aria-current']), [undefined, undefined, undefined, 'true'])
+  instance.sortOrder = 'desc'
+  await vue.nextTick()
+  button('定位当前歌曲').props.onClick({ detail: 0 })
+  assert.equal(f.songJumps[0][0], 0)
+  assert.equal(f.songJumps[0][1].focus, true)
+  instance.searchQuery = 'Fixture song 1'
+  await vue.nextTick()
+  assert.equal(button('定位当前歌曲'), undefined)
+
+  const page = instance.$el
+  page.scrollTop = 601
+  page.props.onScrollPassive()
+  await vue.nextTick()
+  const scrolls = []
+  page.scrollTo = options => { scrolls.push(options); page.scrollTop = 0; page.props.onScrollPassive() }
+  page.ownerDocument.defaultView.matchMedia = () => ({ matches: true })
+  let headingFocused = false
+  instance.$refs.playlistHeading.focus = () => { headingFocused = true }
+  button('返回顶部').props.onClick({ detail: 0 })
+  assert.equal(scrolls[0].top, 0)
+  assert.equal(scrolls[0].behavior, 'instant')
+  assert.equal(headingFocused, true)
+  await vue.nextTick()
+  assert.equal(button('返回顶部'), undefined)
+})
 
 /** Deliver the press to the rendered row and the subsequent events to its window. */
 function pressFavoriteRow(f, index, pointer = {}) {
@@ -482,7 +525,7 @@ test('favorites reuse the supplied directory, wait for readiness, and share an i
   assert.equal(favorites.calls.directory.length, 0)
   assert.equal(favorites.calls.tracks.length, 0)
   assert.equal(favorites.view.loading, true)
-  const request = favorites.ready([{ id: 42, name: '我喜欢的音乐' }])
+  const request = favorites.ready([{ id: 41, name: '喜欢的民谣' }, { id: 42, name: '我喜欢' }])
   assert.equal(favorites.view.loadFavorites(), request)
   assert.equal(favorites.activate(), request)
   assert.equal(favorites.calls.tracks.length, 1)
@@ -675,7 +718,7 @@ function attachCloudLibrary(favorites, waitForWrite) {
   return { library, remoteWrites }
 }
 
-test('playlist confirmations act only on the account and resource that opened them', async () => {
+test('binding uses one selection while removal confirmation respects the original account and resource', async () => {
   const playlist = { id: 23, name: 'Fixture playlist' }
   const songs = [{ hash: 'song-a' }]
   const changes = []
@@ -685,18 +728,17 @@ test('playlist confirmations act only on the account and resource that opened th
     bindFavorites: resource => changes.push(['bind', resource]),
     removeSongs: (resource, selection) => changes.push(['remove', resource, selection])
   }
-  let answer = deferred()
+  let answer
   const { view, storage } = loadFavorites({ props: {
     musicLibrary: library,
     askAppDialog(options) { requests.push(options); return answer.promise }
   } })
   view.requestScope = { ...view.readIdentity(), playlistKey: view.playlistKey }
 
-  const binding = view.bindFavoritePlaylist(playlist)
-  assert.equal(requests.at(-1).defaultAction, 'cancel')
-  assert.deepEqual(changes, [])
-  answer.resolve({ action: 'bind' })
-  await binding
+  assert.equal(view.pageTitle, '我喜欢')
+  await view.bindFavoritePlaylist(playlist)
+  assert.equal(requests.length, 0)
+  assert.deepEqual(changes, [['bind', playlist]])
 
   answer = deferred()
   const canceled = view.removeSelectedSongs(songs)
@@ -719,10 +761,11 @@ test('playlist confirmations act only on the account and resource that opened th
   assert.deepEqual(changes, [['bind', playlist], ['remove', library.state.resource, songs]])
 
   answer = deferred()
-  const staleAccount = view.bindFavoritePlaylist(playlist)
+  const staleAccount = view.removeSelectedSongs(songs)
   storage.set('kugou_userid', 'account-b')
-  answer.resolve({ action: 'bind' })
+  answer.resolve({ action: 'remove' })
   await staleAccount
+  await view.bindFavoritePlaylist(playlist)
   assert.equal(changes.length, 2)
 })
 

@@ -68,6 +68,7 @@ async function fixture(t, { etag = '"new"', ignoreRange = false } = {}) {
     require(name) {
       if (name === 'node:http') return http
       if (name === 'node:fs/promises') return filesystem
+      if (name === './mediaProxy.cjs') return require('../electron/services/mediaProxy.cjs')
       return require(name)
     }
   })

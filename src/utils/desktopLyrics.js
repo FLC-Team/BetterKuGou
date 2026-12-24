@@ -20,13 +20,19 @@ function readTranslations(content, rawData) {
   }
 }
 
-/** Preserve literal text, including spaces and angle brackets, between actual KRC timing tokens. */
-function readKrcWords(content, lineStart, lineDuration, offset) {
+/** Validate stored and interactive timing values in milliseconds and thousandths of normal speed. */
+export function normalizeLyricTiming(timing) {
+  const offsetMs = Number.isFinite(timing?.offsetMs) ? Math.min(5000, Math.max(-5000, Math.round(timing.offsetMs))) : 0
+  const rate = Number.isFinite(timing?.rate) ? Math.min(1050, Math.max(950, Math.round(timing.rate))) : 1000
+  return { offsetMs, rate }
+}
+
+/** Preserve literal text and transform both ends of every word before clipping at track start. */
+function readKrcWords(content, lineStart, lineDuration, lineTime, toPlaybackTime) {
   const tokens = Array.from(content.matchAll(/<(\d+),(\d+)(?:,\d+)?>/g))
-  const lineTime = Math.max(0, lineStart - offset)
   const word = (text, start, duration) => {
-    const startTime = Math.max(0, lineStart + start - offset) - lineTime
-    const endTime = Math.max(0, lineStart + start + duration - offset) - lineTime
+    const startTime = toPlaybackTime(lineStart + start) - lineTime
+    const endTime = toPlaybackTime(lineStart + start + duration) - lineTime
     return { word: text, startTime, endTime, duration: Math.max(0, endTime - startTime) }
   }
   if (!tokens.length) return content ? [word(content, 0, lineDuration)] : []
@@ -41,14 +47,17 @@ function readKrcWords(content, lineStart, lineDuration, offset) {
 
 /**
  * Parse the desktop timeline in milliseconds. Positive LRC/KRC offset advances
- * lyrics; translations follow source rows before sorting or expanding repeat tags.
+ * lyrics. Optional user calibration maps to real audio time before clipping at zero.
+ * Translations and readings follow source rows before sorting or expanding repeat tags.
  * No HTML decoding, whitespace trimming or Unicode character splitting is applied.
  */
-export function parseDesktopLyrics(content, rawData = null) {
+export function parseDesktopLyrics(content, rawData = null, { timing, romanizationRows = [] } = {}) {
   if (typeof content !== 'string' || !content) return []
   content = content.replace(/^\ufeff/, '')
   const offsetMatches = Array.from(content.matchAll(/^\s*\[offset:\s*([+-]?\d+)\s*\]\s*$/gim))
   const offset = offsetMatches.length ? Number(offsetMatches.at(-1)[1]) : 0
+  const { offsetMs, rate } = normalizeLyricTiming(timing)
+  const toPlaybackTime = time => Math.max(0, (time - offset - offsetMs) * 1000 / rate)
   const translations = readTranslations(content, rawData)
   const result = []
   let sourceIndex = 0
@@ -58,22 +67,24 @@ export function parseDesktopLyrics(content, rawData = null) {
     const leadingTags = line.match(/^(?:\[\d{1,3}:\d{2}(?:\.\d{1,3})?\])+/)?.[0] || ''
     const timestamps = krc ? [] : Array.from(leadingTags.matchAll(/\[(\d{1,3}):(\d{2})(?:\.(\d{1,3}))?\]/g))
     if (!krc && (!timestamps.length || timestamps[0].index !== 0)) continue
-    const rawTranslation = translations[sourceIndex++] || ''
+    const rawTranslation = translations[sourceIndex] || ''
     const translation = rawTranslation.trim() ? rawTranslation : ''
+    const romanization = romanizationRows[sourceIndex++] || ''
+    const annotations = { ...(translation ? { translation } : {}), ...(romanization ? { romanization } : {}) }
     if (krc) {
       const start = Number(krc[1])
       const duration = Number(krc[2])
-      const words = readKrcWords(krc[3], start, duration, offset)
-      const time = Math.max(0, start - offset)
-      result.push({ time, duration: Math.max(0, start + duration - offset) - time,
-        text: words.map(word => word.word).join(''), words, isKrc: true, ...(translation ? { translation } : {}) })
+      const time = toPlaybackTime(start)
+      const words = readKrcWords(krc[3], start, duration, time, toPlaybackTime)
+      result.push({ time, duration: toPlaybackTime(start + duration) - time,
+        text: words.map(word => word.word).join(''), words, isKrc: true, ...annotations })
       continue
     }
     const text = line.slice(leadingTags.length)
     for (const timestamp of timestamps) {
       if (Number(timestamp[2]) >= 60) continue
       const time = Number(timestamp[1]) * 60000 + Number(timestamp[2]) * 1000 + Number((timestamp[3] || '').padEnd(3, '0'))
-      result.push({ time: Math.max(0, time - offset), text, ...(translation ? { translation } : {}) })
+      result.push({ time: toPlaybackTime(time), text, ...annotations })
     }
   }
   return result.sort((left, right) => left.time - right.time)

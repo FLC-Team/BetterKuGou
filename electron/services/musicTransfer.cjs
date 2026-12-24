@@ -5,6 +5,7 @@ const https = require('node:https')
 const dns = require('node:dns')
 const net = require('node:net')
 const crypto = require('node:crypto')
+const { mediaRequestRoute } = require('./mediaProxy.cjs')
 
 function transferError(code, message) { return Object.assign(new Error(message), { code }) }
 function normalizeHash(value) { return typeof value === 'string' && /^[a-z\d_-]{1,128}$/i.test(value) && !['__proto__', 'constructor', 'prototype'].includes(value.toLowerCase()) ? value.toLowerCase() : null }
@@ -32,22 +33,48 @@ function isPreview(value) {
 }
 
 /** Requests expose no credentials to media hosts; DNS and every redirect are checked. */
-function requestStream(raw, {signal, localApi=false, artwork=false, allowLocalTestUrls=false, headers={}, redirects=0, method='GET'}={}) {
-  return new Promise((resolve,reject) => {
-    let u; try { u=new URL(raw) } catch { reject(transferError('INVALID_URL','下载来源无效')); return }
-    const test=allowLocalTestUrls && ['127.0.0.1','localhost','[::1]'].includes(u.hostname)
-    if (!['http:','https:'].includes(u.protocol) || u.username || u.password || redirects>5 || (artwork && !test && !allowedArtworkUrl(raw)) || (!localApi && !test && (net.isIP(u.hostname) || (u.port && !['80','443'].includes(u.port))))) { reject(transferError('INVALID_URL','下载来源无效')); return }
-    if (!['GET', 'HEAD'].includes(method)) { reject(transferError('INVALID_METHOD','媒体请求方式无效')); return }
-    const opts={signal,method,headers:{'User-Agent':'BetterKuGou/Download','Accept-Encoding':'identity',...headers}}
-    if (!localApi && !test) opts.lookup=(host,options,cb) => dns.lookup(host,{...options,all:true},(e,a) => { if(e) return cb(e); if(!a.length || a.some(x=>privateAddress(x.address))) return cb(transferError('INVALID_URL','下载来源地址无效')); return options?.all ? cb(null,a) : cb(null,a[0].address,a[0].family) })
-    const req=(u.protocol==='https:'?https:http).get(u,opts,res=>{
-      if ([301,302,303,307,308].includes(res.statusCode)) { res.resume(); if(localApi || !res.headers.location) return reject(transferError('INVALID_REDIRECT','下载来源重定向无效')); requestStream(new URL(res.headers.location,u).href,{signal,artwork,allowLocalTestUrls,headers,redirects:redirects+1,method}).then(resolve,reject); return }
-      res.on('error',()=>{}) // Consumers attach their own stream error handler; prevent an early unhandled event.
-      resolve(res)
+async function requestStream(raw, { signal, localApi = false, artwork = false, allowLocalTestUrls = false, headers = {}, redirects = 0, method = 'GET' } = {}) {
+  let original
+  try { original = new URL(raw) } catch { throw transferError('INVALID_URL', '下载来源无效') }
+  const test = allowLocalTestUrls && ['127.0.0.1', 'localhost', '[::1]'].includes(original.hostname)
+  const restricted = !localApi && !test
+  const invalidMediaEndpoint = net.isIP(original.hostname) || (original.port && !['80', '443'].includes(original.port))
+  if (!['http:', 'https:'].includes(original.protocol) || original.username || original.password || redirects > 5
+    || (artwork && !test && !allowedArtworkUrl(raw)) || (restricted && invalidMediaEndpoint)) {
+    throw transferError('INVALID_URL', '下载来源无效')
+  }
+  if (!['GET', 'HEAD'].includes(method)) throw transferError('INVALID_METHOD', '媒体请求方式无效')
+  const options = { signal, method, headers: { 'User-Agent': 'BetterKuGou/Download', 'Accept-Encoding': 'identity', ...headers } }
+  if (restricted) {
+    options.lookup = (host, lookupOptions, callback) => dns.lookup(host, { ...lookupOptions, all: true }, (error, addresses) => {
+      if (error) return callback(error)
+      if (!addresses.length || addresses.some(item => privateAddress(item.address))) return callback(transferError('INVALID_URL', '下载来源地址无效'))
+      return lookupOptions?.all ? callback(null, addresses) : callback(null, addresses[0].address, addresses[0].family)
     })
-    req.setTimeout(15000,()=>req.destroy(transferError('NETWORK','下载连接超时')))
-    req.on('error',e=>reject(e.name==='AbortError'?transferError('CANCELLED','任务已暂停'):transferError(e.code==='INVALID_URL'?'INVALID_URL':'NETWORK','下载网络请求失败')))
-  })
+  }
+  try {
+    const route = await mediaRequestRoute(original, options, localApi || test)
+    return await new Promise((resolve, reject) => {
+      const request = (original.protocol === 'https:' ? https : http).get(route.url, route.options, response => {
+        if ([301, 302, 303, 307, 308].includes(response.statusCode)) {
+          response.resume()
+          let next
+          try { if (!localApi && response.headers.location) next = new URL(response.headers.location, original) } catch { /* reject below */ }
+          if (!next) return reject(transferError('INVALID_REDIRECT', '下载来源重定向无效'))
+          requestStream(next.href, { signal, artwork, allowLocalTestUrls, headers, redirects: redirects + 1, method }).then(resolve, reject)
+          return
+        }
+        response.on('error', () => {}) // Consumers attach their own stream error handler.
+        resolve(response)
+      })
+      request.setTimeout(15_000, () => request.destroy(transferError('NETWORK', '下载连接超时')))
+      request.on('error', reject)
+    })
+  } catch (error) {
+    if (error.name === 'AbortError') throw transferError('CANCELLED', '任务已暂停')
+    if (['INVALID_URL', 'INVALID_REDIRECT', 'INVALID_METHOD', 'CANCELLED', 'NETWORK'].includes(error.code)) throw error
+    throw transferError('NETWORK', '下载网络请求失败')
+  }
 }
 async function readBody(response, limit=4*1024*1024) { const chunks=[]; let length=0; for await(const chunk of response) { length+=chunk.length; if(length>limit) { response.destroy(); throw transferError('TOO_LARGE','响应超出允许大小') } chunks.push(chunk) } return Buffer.concat(chunks) }
 

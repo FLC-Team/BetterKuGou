@@ -17,6 +17,9 @@
 .favorite-view .clear-search { flex: 0 0 26px; height: 28px; border-radius: var(--radius-sm); color: var(--color-text-secondary); font-size: 20px; }
 .favorite-view .clear-search:hover { color: var(--color-primary); }
 .favorite-view .playlist-search-count { color: var(--color-text-secondary); font-size: calc(var(--font-size-xs) - 1px); }
+.favorite-view .playlist-scroll-actions { position: sticky; top: 8px; z-index: 3; display: flex; align-items: flex-start; justify-content: flex-end; gap: 8px; width: min(100%, 1320px); height: 0; margin-inline: auto; padding-inline: clamp(17px, 4cqi, 56px); pointer-events: none; }
+.favorite-view .playlist-scroll-actions .action-btn { background: var(--color-background-light); pointer-events: auto; white-space: nowrap; }
+.favorite-view.has-playlist-scroll-actions .selection-actions { top: 54px; }
 @media (prefers-reduced-motion: reduce) { .favorite-view .collection-art { transform: none; } }
 .selection-actions { flex-wrap:wrap; margin:16px 0; color:var(--color-text-secondary); font-size:12px; }
 .selection-actions label { display:flex; align-items:center; gap:8px; }

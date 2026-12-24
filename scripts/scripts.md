@@ -6,8 +6,8 @@
 
 - `check.cjs`：从项目根目录扫描 `src/`、`electron/`、`scripts/`、`tests/`，并检查 Vite 配置和本地 API 的应用/服务入口。
 - `build-fue-vendor.mjs`：读取指定 Fue 0.1.0 源码，用现有 Vite 构建本地分发；仅扩展 Message 的函数式内容及声明以支持动作，完整保留原气泡与进度/动画。外部源码只读，暂存产物放 `.agent/tools/fue-package`，打包步骤见 `vendor/vendor.md`。
-- `build-audio-effects.cjs`：获取并核对固定提交的 VST3 SDK、KISS FFT 与 JSON 依赖，使用 CMake 编译目标平台/架构宿主并生成第三方许可；本机架构构建后运行原生自检。依赖及编译缓存位于 `.cache/audio-effects/`，支持 `CMAKE` 与 `BK_NATIVE_GENERATOR` 指定现有工具链。
-- `prepare-audio-effects.cjs`：electron-builder beforePack 钩子，构建目标架构并只将对应宿主/许可放入分发暂存目录；二进制及 Worker 通过 extraResources 放在 ASAR 外。
+- `build-audio-effects.cjs`：获取并核对固定提交的 VST3 SDK、KISS FFT 与 JSON 依赖，使用 CMake 编译目标平台/架构宿主，Windows 同时编译 WASAPI 输出程序，并生成第三方许可；本机架构构建后运行原生自检。依赖及编译缓存位于 `.cache/audio-effects/`，支持 `CMAKE` 与 `BK_NATIVE_GENERATOR` 指定现有工具链。
+- `prepare-audio-effects.cjs`：electron-builder beforePack 钩子，构建目标架构并只将对应宿主、Windows 输出程序和许可放入分发暂存目录；二进制及 utility 入口通过 extraResources 放在 ASAR 外。
 - `prepare-linux-dependencies.cjs`：electron-builder afterPack 钩子，使用 `readelf` 检查已打包 Electron 主程序、原生宿主与顶层内置动态库，补充实际 FPM target 的运行版本约束并保留 GTK/NSS 等基础依赖。DEB 通过 `dpkg-shlibdeps` 推导包版本，临时 `shlibs.local` 标明内置库归属；RPM 只从这些 ELF 的 NEEDED 和版本需求生成 ABI capability，过滤实际自带的 SONAME，不启用全包自动扫描以免把 backend 内的脚本解释器当作运行依赖。缺工具、缺库或缺版本结果阻止打包。临时文件只写 `.agent/tools/` 后清理，不臆造最低版本；DEB 构建需 `dpkg-dev`、`binutils` 及应用的系统运行库，RPM 只需 `binutils`。
 - `prepare-windows-nsis.cjs` 为 Windows 安装打包下载并校验官方 NSIS 3.12 工具包，缓存到 `.cache/nsis/3.12/`，同时兼容锁定版 electron-builder 的目录约定。
 - `build-distribution.cjs` 按目标架构逐次启动打包器，默认仅生成本地产物。Windows 和 macOS 安装包可一次请求多个架构，Linux 使用匹配的本机架构。Linux ARM64 使用本机的 FPM、RPM 和 mksquashfs 工具，安装包文件名统一标明目标架构。

@@ -62,7 +62,8 @@ function mount(t, options = {}) {
     const defaults = () => ({
       playback: { lyricLibrary: { enabled: true }, fullscreenLyrics: false },
       download: {}, custom: {}, shortcuts: { keys: {} }, software: {},
-      fullscreenLyrics: { blurEnabled: true, blurPercent: 25, position: 'right', alignment: 'center', backgroundMode: 'frosted', backgroundImage: '' },
+      fullscreenLyrics: { blurEnabled: true, blurPercent: 25, position: 'right', alignment: 'center', backgroundMode: 'frosted', backgroundImage: '',
+        lineAnimation: 'scroll', wheelOpening: null, wheelArcDegrees: 54, wheelPace: 'brisk', wheelSpacingPercent: 120 },
       desktopLyrics: {}, islandLyrics: {}, taskbarLyrics: {}
     })
     settings = vue.reactive(defaults())
@@ -83,11 +84,14 @@ function mount(t, options = {}) {
       }
     }
     Object.assign(globals, { packageInfo: { version: '0.0.0' }, applyTheme() {}, ThemePackages: emptyComponent,
-      ThemeAdjustments: emptyComponent, AppUpdates: emptyComponent, PlaylistCacheSettings: emptyComponent, MusicDownloadSettings: emptyComponent, AudioEffectsSettings: emptyComponent,
+      ThemeAdjustments: emptyComponent, AppUpdates: emptyComponent, PlaylistCacheSettings: emptyComponent, MusicDownloadSettings: emptyComponent,
+      LocalFontPicker: emptyComponent, NetworkProxySettings: emptyComponent,
+      AudioEffectsSettings: emptyComponent, AudioOutputSettings: emptyComponent, AudioVisualizerSettings: emptyComponent,
       DesktopLyricSettings: emptyComponent, IslandLyricSettings: emptyComponent, TaskbarLyricSettings: emptyComponent, BackgroundImageSetting,
       AnimatedSlider: loadAnimatedSlider() })
     globals.LyricLibrary = compile('components/common/LyricLibrary.vue', globals)
     globals.LyricSettings = compile('components/common/LyricSettings.vue', globals)
+    globals.LyricTimingControl = compile('components/player/LyricTimingControl.vue', globals)
   }
   const Component = compile(options.settingsViewMode ? 'views/SettingsView.vue'
     : `components/common/${options.settingsMode ? 'LyricSettings' : 'LyricLibrary'}.vue`, globals)
@@ -109,10 +113,16 @@ function mount(t, options = {}) {
   })
   const root = node('root')
   const componentRef = vue.ref(null)
+  const lyricTiming = vue.shallowRef(null)
   const preferences = vue.ref({ quality: 'flac', fullscreenLyrics: true, showTranslation: false, lyricLibrary: { enabled: true, autoSave: true, minMatch: 'high', autoUpdate: true }, romanization: 'off', preferSimplifiedChinese: true, segmentLyrics: false, showProfanity: false })
   const app = renderer.createApp({ render: () => vue.h(Component, {
     ref: componentRef,
     ...(options.settingsMode ? { modelValue: preferences.value, 'onUpdate:modelValue': value => { preferences.value = value } } : {}),
+    ...(options.settingsViewMode ? {
+      lyricTiming: lyricTiming.value,
+      onChangeLyricTiming: value => calls.push(['changeLyricTiming', value]),
+      onRetryLyricTiming: key => calls.push(['retryLyricTiming', key])
+    } : {}),
     beforeAction: async () => { calls.push(['saveSettings']); return options.beforeAction ? options.beforeAction() : true },
     onClose: () => { closed++ }, 'onProtected-state': value => protection.push(value)
   }) })
@@ -124,10 +134,14 @@ function mount(t, options = {}) {
   const nodes = item => [item, ...item.children.flatMap(nodes)]
   const text = item => item.text + item.children.map(text).join('')
   const find = predicate => nodes(root).find(predicate)
-  return { calls, protection, preferences, settings, unmount, prepareLeave: () => componentRef.value.prepareLeave(), publish: event => listener(event), closed: () => closed, unsubscribed: () => unsubscribed,
+  return { calls, protection, preferences, settings, lyricTiming, unmount, prepareLeave: () => componentRef.value.prepareLeave(), publish: event => listener(event), closed: () => closed, unsubscribed: () => unsubscribed,
     flushSettings: () => componentRef.value.flushEditableSettings(),
     text: () => text(root), button: label => find(item => item.type === 'button' && text(item).includes(label)),
     field: type => find(item => item.type === type), byId: id => find(item => item.props.id === id),
+    inputFor: label => {
+      const id = find(item => item.type === 'label' && text(item) === label)?.props.for
+      return id ? find(item => item.type === 'input' && item.props.id === id) : undefined
+    },
     lyricSettings: () => find(item => item.type === 'div' && String(item.props.class).split(' ').includes('lyric-settings')),
     async openSong() { await flush(); await find(item => item.type === 'button' && text(item).includes('测试曲目')).props.onClick(); await flush() },
     async edit(content) { find(item => item.type === 'textarea').props['onUpdate:modelValue'](content); await flush() }
@@ -205,16 +219,108 @@ test('late telemetry previews cannot restore reports after consent changes or le
   assert.equal(ui.button('查看待发送数据').props.disabled, false)
 })
 
+test('current song timing controls in lyric settings forward changes and retry with the confirmed version key', async t => {
+  const ui = mount(t, { settingsViewMode: true })
+  ui.button('歌词内容').props.onClick()
+  await flush()
+  assert.match(ui.text(), /当前歌曲歌词同步/)
+  assert.match(ui.text(), /播放有同步歌词的歌曲后可调整/)
+  const unavailableOffset = ui.inputFor('整体偏移')
+  assert.equal(unavailableOffset.props.disabled, true)
+  assert.equal(ui.inputFor('歌词速度').props.disabled, true)
+  assert.equal(ui.button('恢复默认').props.disabled, true)
+  unavailableOffset.props.onInput({ target: { value: '150' } })
+  assert.equal(ui.calls.some(([event]) => event === 'changeLyricTiming'), false)
+
+  const snapshot = { key: 'track-a-version-1', songName: '正在播放的测试曲目', timing: { offsetMs: 100, rate: 1000 } }
+  ui.lyricTiming.value = snapshot
+  await flush()
+  assert.match(ui.text(), /正在播放的测试曲目/)
+  const offset = ui.inputFor('整体偏移')
+  const rate = ui.inputFor('歌词速度')
+  assert.equal(offset.props['aria-valuetext'], '提前 100 ms')
+  assert.equal(rate.props['aria-valuetext'], '100.0%')
+  assert.equal(offset.props.disabled, false)
+  offset.props.onInput({ target: { value: '-150' } })
+  assert.deepEqual(ui.calls.at(-1), ['changeLyricTiming', { key: snapshot.key, timing: { offsetMs: -150, rate: 1000 } }])
+  ui.lyricTiming.value = { ...snapshot, timing: { offsetMs: -150, rate: 1000 } }
+  await flush()
+  assert.equal(offset.props['aria-valuetext'], '延后 150 ms')
+  rate.props.onInput({ target: { value: '1001' } })
+  assert.deepEqual(ui.calls.at(-1), ['changeLyricTiming', { key: snapshot.key, timing: { offsetMs: -150, rate: 1001 } }])
+  ui.button('恢复默认').props.onClick()
+  assert.deepEqual(ui.calls.at(-1), ['changeLyricTiming', { key: snapshot.key, timing: { offsetMs: 0, rate: 1000 } }])
+
+  ui.lyricTiming.value = { ...snapshot, error: '歌词同步设置保存失败，请重试。' }
+  await flush()
+  await ui.button('重试').props.onClick()
+  assert.deepEqual(ui.calls.at(-1), ['retryLyricTiming', snapshot.key])
+  ui.lyricTiming.value = { ...snapshot, key: 'track-b-version-1' }
+  await flush()
+  assert.notEqual(ui.inputFor('整体偏移'), offset)
+  offset.props.onInput({ target: { value: '300' } })
+  assert.deepEqual(ui.calls.at(-1), ['retryLyricTiming', snapshot.key])
+  assert.doesNotMatch(ui.text(), /歌词同步设置保存失败/)
+})
+
 test('fullscreen lyric options save separately from playback auto-open and retain disabled blur strength', async t => {
   const ui = mount(t, { settingsViewMode: true })
   ui.button('全屏歌词').props.onClick()
   await flush()
   assert.equal(ui.byId('fullscreen-section').props.hidden, false)
+  const animation = ui.byId('fullscreen-line-animation')
+  assert.deepEqual(animation.props.options.map(option => option.value), ['scroll', 'wheel'])
+  assert.equal(animation.props.modelValue, 'scroll')
+  assert.equal(ui.byId('fullscreen-wheel-arc'), undefined)
+  assert.equal(ui.byId('fullscreen-wheel-opening'), undefined)
+  assert.equal(ui.byId('fullscreen-wheel-pace'), undefined)
+  assert.equal(ui.byId('fullscreen-wheel-spacing'), undefined)
   const alignment = ui.byId('fullscreen-alignment')
   assert.equal(alignment.parent.parent.props.id, 'fullscreen-section')
   assert.deepEqual(alignment.props.options.map(option => option.value), ['left', 'center', 'right'])
   assert.equal(alignment.props.modelValue, 'center')
   alignment.props['onUpdate:modelValue']('right')
+  animation.props['onUpdate:modelValue']('wheel')
+  await flush()
+  assert.equal(ui.byId('fullscreen-alignment'), undefined)
+  const arc = ui.byId('fullscreen-wheel-arc')
+  assert.equal(arc.props.value, 54)
+  assert.deepEqual([arc.props.min, arc.props.max, arc.props.step], ['36', '144', '6'])
+  arc.props.onInput({ target: { value: '108', valueAsNumber: 108 } })
+  const pace = ui.byId('fullscreen-wheel-pace')
+  assert.equal(pace.props.modelValue, 'brisk')
+  assert.deepEqual(pace.props.options.map(option => option.value), ['old', 'soft', 'brisk'])
+  pace.props['onUpdate:modelValue']('soft')
+  const spacing = ui.byId('fullscreen-wheel-spacing')
+  assert.equal(spacing.props.value, 120)
+  assert.deepEqual([spacing.props.min, spacing.props.max, spacing.props.step], ['100', '150', '5'])
+  spacing.props.onInput({ target: { value: '135', valueAsNumber: 135 } })
+  const opening = ui.byId('fullscreen-wheel-opening')
+  const position = ui.byId('fullscreen-position')
+  assert.deepEqual(opening.props.options.map(option => option.value), ['left', 'right'])
+  assert.equal(opening.props.modelValue, 'right')
+  position.props['onUpdate:modelValue']('left')
+  await flush()
+  assert.equal(opening.props.modelValue, 'left')
+  opening.props['onUpdate:modelValue']('left')
+  position.props['onUpdate:modelValue']('right')
+  await flush()
+  assert.equal(opening.props.modelValue, 'left')
+
+  animation.props['onUpdate:modelValue']('scroll')
+  await flush()
+  assert.equal(ui.byId('fullscreen-wheel-arc'), undefined)
+  assert.equal(ui.byId('fullscreen-wheel-opening'), undefined)
+  assert.equal(ui.byId('fullscreen-wheel-pace'), undefined)
+  assert.equal(ui.byId('fullscreen-wheel-spacing'), undefined)
+  assert.equal(ui.byId('fullscreen-alignment').props.modelValue, 'right')
+  animation.props['onUpdate:modelValue']('wheel')
+  await flush()
+  assert.equal(ui.byId('fullscreen-wheel-arc').props.value, 108)
+  assert.equal(ui.byId('fullscreen-wheel-opening').props.modelValue, 'left')
+  assert.equal(ui.byId('fullscreen-wheel-pace').props.modelValue, 'soft')
+  assert.equal(ui.byId('fullscreen-wheel-spacing').props.value, 135)
+  assert.equal(ui.byId('fullscreen-wheel-spacing').props['aria-valuetext'], '135%')
 
   const slider = ui.byId('fullscreen-blur-percent')
   slider.props.onInput({ target: { value: '65', valueAsNumber: 65 } })
@@ -226,7 +332,8 @@ test('fullscreen lyric options save separately from playback auto-open and retai
   assert.equal(await ui.flushSettings(), true)
   assert.equal(ui.settings.playback.fullscreenLyrics, false)
   assert.deepEqual(ui.settings.fullscreenLyrics, {
-    blurEnabled: false, blurPercent: 65, position: 'right', alignment: 'right', backgroundMode: 'custom', backgroundImage: 'placeholder-managed-image'
+    blurEnabled: false, blurPercent: 65, position: 'right', alignment: 'right', backgroundMode: 'custom', backgroundImage: 'placeholder-managed-image',
+    lineAnimation: 'wheel', wheelOpening: 'left', wheelArcDegrees: 108, wheelPace: 'soft', wheelSpacingPercent: 135
   })
 })
 

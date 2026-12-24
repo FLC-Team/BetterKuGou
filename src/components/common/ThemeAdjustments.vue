@@ -7,14 +7,15 @@
     <AnimatedDetails v-for="group in groups" :key="group" class="token-group" :open="Boolean(query)">
       <template #summary>{{ group }} <small>{{ matching(group).length }} 项</small><button type="button" @click.prevent="resetGroup(group)">恢复本组</button></template>
       <TransitionGroup name="ui-list" tag="div" class="token-grid ui-list-container" @before-leave="freezeGridLeave" @before-enter="clearGridLeave" @leave-cancelled="clearGridLeave">
-        <label v-for="field in matching(group)" :key="field.token" class="token-field"><span>{{ field.label }}<code>{{ field.token }}</code></span>
-          <span class="token-value">
+        <div v-for="field in matching(group)" :key="field.token" class="token-field"><span>{{ field.label }}<code>{{ field.token }}</code></span>
+          <div class="token-value">
             <input v-if="field.kind === 'color' && /^#[\da-f]{6}$/i.test(snapshot.tokens[field.token])" type="color" :value="snapshot.tokens[field.token]" :aria-label="field.label + '色板'" @change="update(field.token, $event)">
-            <input v-if="field.kind === 'size'" type="number" :value="sizeValue(field.token)" :min="field.token.includes('font-size') ? 8 : 0" :max="field.token === '--radius-full' ? 9999 : field.token.includes('font-size') ? 64 : 120" step="1" :aria-label="field.label + '（像素）'" @change="updateSize(field.token, $event)">
+            <LocalFontPicker v-if="field.token === '--font-family'" css-value :model-value="snapshot.tokens[field.token]" :default-value="defaultFont" :label="field.label" :max-length="128" @update:model-value="updateFont" />
+            <input v-else-if="field.kind === 'size'" type="number" :value="sizeValue(field.token)" :min="field.token.includes('font-size') ? 8 : 0" :max="field.token === '--radius-full' ? 9999 : field.token.includes('font-size') ? 64 : 120" step="1" :aria-label="field.label + '（像素）'" @change="updateSize(field.token, $event)">
             <input v-else type="text" :value="snapshot.tokens[field.token]" :aria-label="field.label" spellcheck="false" @change="update(field.token, $event)">
             <small v-if="field.kind === 'size'">px</small>
-          </span>
-        </label>
+          </div>
+        </div>
       </TransitionGroup>
     </AnimatedDetails>
     </TransitionGroup>
@@ -25,6 +26,7 @@
 <script setup>
 import { computed, ref } from 'vue'
 import AnimatedDetails from './AnimatedDetails.vue'
+import LocalFontPicker from './LocalFontPicker.vue'
 import { freezeGridLeave, clearGridLeave } from './motionLayout.js'
 import { createThemePackage } from '../../utils/themeManager.js'
 import { BUILTIN_THEMES } from '../../themes/themePackages.js'
@@ -34,6 +36,7 @@ const emit = defineEmits(['update:modelValue', 'open-studio'])
 const fields = TOKEN_FIELDS
 const query = ref('')
 const snapshot = computed(() => createThemePackage({ custom: props.modelValue }))
+const defaultFont = computed(() => BUILTIN_THEMES.find(theme => theme.id === snapshot.value.base).tokens['--font-family'])
 const filtered = computed(() => fields.filter(field => `${field.label} ${field.token} ${field.group}`.toLowerCase().includes(query.value.trim().toLowerCase())))
 const groups = computed(() => [...new Set(filtered.value.map(field => field.group))])
 const matching = group => filtered.value.filter(field => field.group === group)
@@ -53,6 +56,9 @@ function apply(patch) {
 }
 function update(token, event) {
   try { apply({ [token]: event.target.value }) } catch (reason) { reportError(reason); event.target.value = snapshot.value.tokens[token] }
+}
+function updateFont(value) {
+  try { apply({ '--font-family': value }) } catch (reason) { reportError(reason) }
 }
 function updateSize(token, event) {
   try { apply({ [token]: `${event.target.value}px` }) } catch (reason) { reportError(reason); event.target.value = sizeValue(token) }

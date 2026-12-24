@@ -10,7 +10,19 @@
         <label>界面区域<AnimatedSelect v-model="region" class="studio-select" label="界面区域" :options="regionOptions" :disabled="saving" safety @change="selectRegion" /></label>
         <label>选择器<input v-model="selector" spellcheck="false" @change="readProperties" aria-label="要自定义的元素选择器"></label>
         <small>拾取按页面与元素类型生成选择器，同类型曲目共享样式；可添加 :hover、:focus-visible 或 ::before。当前匹配 {{ matchCount }} 个元素。</small>
-        <AnimatedDetails open><template #summary>可视化样式 · 留空恢复继承</template><div class="region-fields"><label v-for="field in properties" :key="field.property">{{ field.label }}<span class="property-input"><input v-if="field.kind === 'color'" type="color" :value="/^#[\da-f]{6}$/i.test(values[field.property] || '') ? values[field.property] : '#ffffff'" :aria-label="field.label + '色板'" @change="changeProperty(field.property, $event.target.value)"><input :value="values[field.property] || ''" :type="field.kind === 'number' ? 'number' : 'text'" :min="field.kind === 'number' ? 0 : undefined" :max="field.kind === 'number' ? 1 : undefined" :step="field.kind === 'number' ? 0.05 : undefined" :placeholder="field.kind === 'length' ? '例：24px / 50%' : '留空使用原样式'" :aria-label="field.label" spellcheck="false" @change="changeProperty(field.property, $event.target.value)"></span></label></div></AnimatedDetails>
+        <AnimatedDetails open>
+          <template #summary>可视化样式 · 留空恢复继承</template>
+          <div class="region-fields">
+            <template v-for="field in properties" :key="field.property">
+              <div v-if="field.property === 'font-family'" class="font-property">
+                <span>{{ field.label }}</span>
+                <LocalFontPicker css-value :model-value="values[field.property] || ''" default-label="继承原来字体"
+                  :label="field.label" :max-length="128" @update:model-value="changeProperty(field.property, $event)" />
+              </div>
+              <label v-else>{{ field.label }}<span class="property-input"><input v-if="field.kind === 'color'" type="color" :value="/^#[\da-f]{6}$/i.test(values[field.property] || '') ? values[field.property] : '#ffffff'" :aria-label="field.label + '色板'" @change="changeProperty(field.property, $event.target.value)"><input :value="values[field.property] || ''" :type="field.kind === 'number' ? 'number' : 'text'" :min="field.kind === 'number' ? 0 : undefined" :max="field.kind === 'number' ? 1 : undefined" :step="field.kind === 'number' ? 0.05 : undefined" :placeholder="field.kind === 'length' ? '例：24px / 50%' : '留空使用原样式'" :aria-label="field.label" spellcheck="false" @change="changeProperty(field.property, $event.target.value)"></span></label>
+            </template>
+          </div>
+        </AnimatedDetails>
         <AnimatedDetails><template #summary>高级 CSS · {{ target === 'main' ? '主窗口' : '桌面歌词' }}</template><p>支持视觉与布局属性、状态选择器、伪元素及 @media / @supports；字体使用本机字体。资源 URL、@import、脚本和外部字体会被拒绝。规则自动限定到所选窗口，优先于组件默认样式。</p><textarea v-model="activeCss" rows="13" spellcheck="false" aria-label="高级 CSS 编辑器" placeholder=".music-player .song-name { font-size: 18px; color: #feca57; }"></textarea><div class="studio-actions"><button type="button" @click="clearCss">清空本窗口 CSS 草稿</button></div></AnimatedDetails>
         <Transition name="ui-fade"><iframe v-if="target === 'desktop'" :srcdoc="desktopPreview" sandbox title="桌面歌词样式预览" class="desktop-preview"></iframe></Transition>
         <p v-if="target === 'desktop'">此预览显示示例歌词；应用后会更新真实桌面歌词窗口。小 / 中 / 大与经典 / 渐变 / 简约模式继续保留，CSS 按你的规则覆盖。</p>
@@ -29,6 +41,7 @@
 import { computed, onBeforeUnmount, onMounted, reactive, ref } from 'vue'
 import AnimatedDetails from './AnimatedDetails.vue'
 import AnimatedSelect from './AnimatedSelect.vue'
+import LocalFontPicker from './LocalFontPicker.vue'
 import { useSettingsStore } from '../../stores/settingsStore.js'
 import { createThemePackage, previewThemePackage, cancelThemePreview } from '../../utils/themeManager.js'
 import { compileThemeCss, getThemeCssRule, updateThemeCssRule, normalizeThemePackage } from '../../themes/themePackages.js'
@@ -69,7 +82,8 @@ const desktopPreview = computed(() => {
   try {
     const sheet = compileThemeCss(desktopCss.value, 'desktop')
     const tokens = Object.entries(snapshot.value.tokens).map(([name, value]) => `${name}:${value}`).join(';')
-    return `<!doctype html><html><head><style>:root{${tokens}}body{margin:0;background:#151921;color:white;font:14px system-ui}.lyric-container{padding:22px;text-align:center}.song-info{font-size:12px;opacity:.7}.current-lyric{font-size:24px;margin:12px 0}.karaoke-char.sung{color:#feca57}.next-lyric{opacity:.65}${sheet}</style></head><body data-bk-theme-root="desktop"><div class="lyric-container"><div class="song-info">示例歌曲 · BetterKuGou</div><div class="current-lyric"><span class="karaoke-char sung">让音乐，</span><span class="karaoke-char">更合你意。</span></div><div class="next-lyric">下一句歌词与翻译</div><button class="menu-btn">♫</button></div></body></html>`
+    const pointer = settings.custom.disableDynamicCursor ? 'html,html *,html *::before,html *::after{cursor:default!important}' : ''
+    return `<!doctype html><html><head><style>:root{${tokens}}body{margin:0;background:#151921;color:white;font:14px system-ui}.lyric-container{padding:22px;text-align:center}.song-info{font-size:12px;opacity:.7}.current-lyric{font-size:24px;margin:12px 0}.karaoke-char.sung{color:#feca57}.next-lyric{opacity:.65}${sheet}${pointer}</style></head><body data-bk-theme-root="desktop"><div class="lyric-container"><div class="song-info">示例歌曲 · BetterKuGou</div><div class="current-lyric"><span class="karaoke-char sung">让音乐，</span><span class="karaoke-char">更合你意。</span></div><div class="next-lyric">下一句歌词与翻译</div><button class="menu-btn">♫</button></div></body></html>`
   } catch { return '<p>CSS 尚未通过校验，请修正后预览。</p>' }
 })
 function fail(reason) { error.value = true; message.value = reason.message || '无法应用样式，请检查输入。'; messageId.value++ }
@@ -185,6 +199,7 @@ button, input, textarea { transition: border-color .16s ease, background-color .
 button:hover:not(:disabled) { background: #31445f; border-color: #9ccaff; }
 button:active:not(:disabled) { scale: .96; }
 button:focus-visible, input:focus-visible, textarea:focus-visible, summary:focus-visible { outline: 2px solid #9ccaff; outline-offset: 3px; }
+.font-property { display: grid; align-content: start; gap: 4px; min-width: 0; }
 @media (max-width: 600px) { .region-fields { grid-template-columns: 1fr; } }
 @media (prefers-reduced-motion: reduce) { .bk-theme-studio, .studio-body, .bk-picker-highlight, button, input, textarea { transition-duration: .001ms !important; } }
 </style>

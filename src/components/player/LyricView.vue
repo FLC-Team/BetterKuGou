@@ -1,7 +1,8 @@
 <template>
   <div class="lyric-view" v-if="visible" :class="{ 'lyrics-on-left': fullscreenPreferences.position === 'left', 'whole-line-highlight': !karaokeEnabled, 'is-playing': isPlaying }"
        :style="lyricTypography" :data-background-mode="backgroundMode" :data-background-motion="backgroundMotion"
-       @click="closeLyricView" @keydown.esc.stop="handleLyricEscape" role="dialog" aria-label="歌曲歌词">
+       @pointermove="revealPlaybackControls" @focusin="revealPlaybackControls" @keydown.capture="revealPlaybackControls"
+       @click="handleLyricBackdropClick" @keydown.esc.stop="handleLyricEscape" role="dialog" aria-label="歌曲歌词">
     <div ref="backgroundLayer" class="lyric-background" aria-hidden="true">
       <div class="background-motion">
         <Transition name="track-background">
@@ -23,48 +24,52 @@
     </div>
 
     <!-- 主要内容 -->
-    <div class="lyric-container" @click.stop>
+    <div class="lyric-container" @click.stop @pointerdown.capture="revealPlaybackControlsOnTouch">
       <!-- 左侧专辑信息 -->
-      <div class="album-section">
-        <!-- 专辑封面 -->
-        <div class="album-cover-wrapper">
-          <Transition :name="trackTransitionName" @before-leave="retireTrackLayer">
-            <div :key="song?.hash || 'empty'" class="track-piece track-cover">
-              <ArtworkCover v-if="coverUrl" image-only loading="eager"
-                   :src="coverUrl"
-                   :data-track-key="song?.hash"
-                   label="专辑封面"
-                   @error="handleCoverError"
-                   class="album-cover" />
-              <div v-else class="album-cover-placeholder">
-                <svg viewBox="0 0 1024 1024" width="120" height="120" fill="currentColor">
-                  <path d="M512 64C264.6 64 64 264.6 64 512s200.6 448 448 448 448-200.6 448-448S759.4 64 512 64z"/>
-                </svg>
+      <div ref="albumSection" class="album-section" :class="{ 'are-controls-hidden': playbackControlsHidden }">
+        <div class="album-media">
+          <!-- 专辑封面 -->
+          <div class="album-cover-wrapper">
+            <Transition :name="trackTransitionName" @before-leave="retireTrackLayer">
+              <div :key="song?.hash || 'empty'" class="track-piece track-cover">
+                <ArtworkCover v-if="coverUrl" image-only loading="eager"
+                     :src="coverUrl"
+                     :data-track-key="song?.hash"
+                     label="专辑封面"
+                     @error="handleCoverError"
+                     class="album-cover" />
+                <div v-else class="album-cover-placeholder">
+                  <svg viewBox="0 0 1024 1024" width="120" height="120" fill="currentColor">
+                    <path d="M512 64C264.6 64 64 264.6 64 512s200.6 448 448 448 448-200.6 448-448S759.4 64 512 64z"/>
+                  </svg>
+                </div>
               </div>
+            </Transition>
+          </div>
+          <!-- 歌曲信息 -->
+          <div class="song-info">
+            <div class="track-text-stage">
+              <Transition :name="trackTransitionName" @before-leave="retireTrackLayer">
+                <h2 :key="song?.hash || 'empty'" class="song-title track-piece track-title"><button type="button" class="song-title-search" @click="searchSong" :aria-label="`搜索歌曲 ${getSongName(song)}`" title="搜索这首歌">{{ getSongName(song) }}</button></h2>
+              </Transition>
             </div>
-          </Transition>
-        </div>
-
-        <!-- 歌曲信息 -->
-        <div class="song-info">
-          <div class="track-text-stage">
-            <Transition :name="trackTransitionName" @before-leave="retireTrackLayer">
-              <h2 :key="song?.hash || 'empty'" class="song-title track-piece track-title"><button type="button" class="song-title-search" @click="searchSong" :aria-label="`搜索歌曲 ${getSongName(song)}`" title="搜索这首歌">{{ getSongName(song) }}</button></h2>
-            </Transition>
-          </div>
-          <div class="track-text-stage">
-            <Transition :name="trackTransitionName" @before-leave="retireTrackLayer">
-              <div :key="song?.hash || 'empty'" class="song-artist track-piece track-artist"><ArtistLinks :song="song" @select="$emit('artist', $event)" /></div>
-            </Transition>
-          </div>
-          <div class="track-switch-status-stage" role="status" aria-live="polite" aria-atomic="true">
-            <Transition name="track-switch-status" @before-leave="retireTrackLayer">
-              <p v-if="switchingTrackName" :key="switchingTrackName" class="track-switch-status" :title="`正在切换到 ${switchingTrackName}…`">正在切换到 {{ switchingTrackName }}…</p>
-            </Transition>
+            <div class="track-text-stage">
+              <Transition :name="trackTransitionName" @before-leave="retireTrackLayer">
+                <div :key="song?.hash || 'empty'" class="song-artist track-piece track-artist"><ArtistLinks :song="song" @select="$emit('artist', $event)" /></div>
+              </Transition>
+            </div>
+            <div class="track-switch-status-stage" role="status" aria-live="polite" aria-atomic="true">
+              <Transition name="track-switch-status" @before-leave="retireTrackLayer">
+                <p v-if="switchingTrackName" :key="switchingTrackName" class="track-switch-status" :title="`正在切换到 ${switchingTrackName}…`">正在切换到 {{ switchingTrackName }}…</p>
+              </Transition>
+            </div>
           </div>
         </div>
-
-        <div v-if="showPlaybackControls" class="playback-panel">
+        <div v-if="showPlaybackControls" ref="playbackPanel" class="playback-panel"
+             :class="{ 'is-auto-hidden': playbackControlsHidden, 'is-compact': compactPlaybackControls }"
+             :inert="playbackControlsHidden" :aria-hidden="playbackControlsHidden || null"
+             @pointerenter="setPlaybackControlsHover($event, true)" @pointerleave="setPlaybackControlsHover($event, false)"
+             @pointerdown.capture="lockPlaybackControlPointer" @focusout="handlePlaybackControlsFocusout">
           <AnimatedSlider
             class="lyric-progress"
             variant="seek"
@@ -89,7 +94,7 @@
           <!-- 播放控制按钮 -->
           <div class="playback-controls">
             <!-- 收藏按钮 -->
-            <button type="button" class="control-btn favorite-btn" :class="{ active: isFavorite }" :disabled="favoritePending" :aria-busy="favoritePending" :aria-pressed="isFavorite" @click="toggleFavorite" :title="isFavorite ? '取消收藏' : '收藏'" :aria-label="isFavorite ? '取消收藏' : '收藏'">
+            <button v-if="!compactPlaybackControls" type="button" class="control-btn favorite-btn" :class="{ active: isFavorite }" :disabled="favoritePending" :aria-busy="favoritePending" :aria-pressed="isFavorite" @click="toggleFavorite" :title="isFavorite ? '取消收藏' : '收藏'" :aria-label="isFavorite ? '取消收藏' : '收藏'">
               <svg viewBox="0 0 1024 1024" width="20" height="20" fill="currentColor">
                 <path d="M923 283.6a260.04 260.04 0 00-56.9-82.8 264.4 264.4 0 00-84-55.5A265.34 265.34 0 00679.7 125c-49.3 0-97.4 13.5-139.2 39-10 6.1-19.5 12.8-28.5 20.1-9-7.3-18.5-14-28.5-20.1-41.8-25.5-89.9-39-139.2-39-35.5 0-69.9 6.8-102.4 20.3-31.4 13-59.7 31.7-84 55.5a258.44 258.44 0 00-56.9 82.8c-13.9 32.3-21 66.6-21 101.9 0 33.3 6.8 68 20.3 103.3 11.3 29.5 27.5 60.1 48.2 91 32.8 48.9 77.9 99.9 133.9 151.6 92.8 85.7 184.7 144.9 188.6 147.3l23.7 15.2c10.5 6.7 24 6.7 34.5 0l23.7-15.2c3.9-2.5 95.7-61.6 188.6-147.3 56-51.7 101.1-102.7 133.9-151.6 20.7-30.9 37-61.5 48.2-91 13.5-35.3 20.3-70 20.3-103.3.1-35.3-7-69.6-20.9-101.9z"/>
               </svg>
@@ -120,11 +125,11 @@
             </button>
 
             <!-- 播放模式按钮 -->
-            <button type="button" class="control-btn mode-btn" @click="togglePlayMode" :title="playModeText" :aria-label="playModeText">
+            <button v-if="!compactPlaybackControls" type="button" class="control-btn mode-btn" @click="togglePlayMode" :title="playModeText" :aria-label="playModeText">
               <span class="control-state-stage" aria-hidden="true"><Transition name="control-state"><span :key="playMode" class="mode-icon control-state-icon" :style="playModeIconStyle" aria-hidden="true"></span></Transition></span>
             </button>
           </div>
-          <div class="lyric-tools">
+          <div v-if="!compactPlaybackControls" class="lyric-tools">
             <VolumeControl variant="lyric" :volume="volume" :is-muted="isMuted" :active="visible"
                            @change="$emit('change-volume', $event)" @toggle-mute="$emit('toggle-mute')" />
             <LibraryActions :song="song" more-only />
@@ -179,9 +184,10 @@
       </div>
 
       <!-- 右侧歌词 -->
-      <div class="lyrics-section">
+      <div class="lyrics-section" ref="lyricsSection">
         <Transition :name="trackTransitionName" @before-leave="retireTrackLayer">
-        <div :key="lyricContentKey" class="lyrics-container track-piece track-lyrics" :class="{ 'is-interactive': canBrowseLyrics, 'is-dragging': lyricPointer?.dragging }" ref="lyricsContainer"
+        <div :key="lyricContentKey" class="lyrics-container track-piece track-lyrics" :class="{ 'is-interactive': canBrowseLyrics, 'is-dragging': lyricPointer?.dragging, 'is-wheel': usesLyricWheel }"
+             :style="lyricWheelContainerStyle" ref="lyricsContainer"
              @pointerdown="startLyricPointer($event, lyricContentKey)" @lostpointercapture="cancelLyricPointer"
              @wheel="handleLyricWheel($event, lyricContentKey)">
           <div v-if="!lyrics" class="lyric-loading" role="status">正在加载歌词…</div>
@@ -201,11 +207,14 @@
             :ref="createLyricLineRef(index, lyricContentKey)"
             :role="isLyricLineInteractive(index) ? 'button' : undefined"
             :tabindex="isLyricLineInteractive(index) ? 0 : undefined"
+            :aria-hidden="usesLyricWheel && !isWheelPositionVisible(getLyricRelativePosition(index)) ? true : undefined"
             :aria-label="isLyricLineInteractive(index) ? `跳转至 ${formatTime(line.time)}，${line.text}` : undefined"
             @click.stop="recordLyricClick(index, $event, lyricContentKey)"
             @dblclick.stop="activateLyricLine(index, $event, lyricContentKey)"
             @keydown.enter.stop.prevent="activateLyricLine(index, $event, lyricContentKey)"
             @keydown.space.stop.prevent="activateLyricLine(index, $event, lyricContentKey)"
+            @keydown.up="browseLyricWheelByKey(index, -1, $event, lyricContentKey)"
+            @keydown.down="browseLyricWheelByKey(index, 1, $event, lyricContentKey)"
             @focus="focusLyricLine(index, lyricContentKey)"
             @contextmenu.prevent.stop="showLyricMenu($event, index, lyricContentKey)"
           >
@@ -224,7 +233,7 @@
               </div>
             </div>
             
-            <div v-if="romanizationLines.get(line.time)" class="romanization-lyric" lang="ja-Latn">{{ romanizationLines.get(line.time) }}</div>
+            <div v-if="line.romanization" class="romanization-lyric" lang="ja-Latn">{{ line.romanization }}</div>
             <!-- 翻译歌词 -->
             <div v-if="line.translation" class="translation-stage" :class="{ 'is-visible': showTranslation }" :aria-hidden="!showTranslation"><div class="translation-clip"><div class="translation-lyric">{{ line.translation }}</div></div></div>
           </div>

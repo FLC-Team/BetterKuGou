@@ -16,7 +16,8 @@
 }
 
 @media (hover: hover) {
-  :where(button, a[href], [role="button"], summary):not(:disabled, [aria-disabled="true"], [hidden], [inert], [inert] *, [aria-hidden="true"], [aria-hidden="true"] *):hover {
+  /* These text links sit in clipped columns or fixed-height player viewports. */
+  :where(button, a[href], [role="button"], summary):not(:disabled, [aria-disabled="true"], [hidden], [inert], [inert] *, [aria-hidden="true"], [aria-hidden="true"] *):not(:where(.song-name, .song-title-search, .fm-song-title, .artist-name, .album-link)):hover {
     scale: 1.025;
   }
 }

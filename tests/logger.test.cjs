@@ -1,13 +1,17 @@
 const test = require('node:test')
 const assert = require('node:assert/strict')
 const fs = require('node:fs')
+const files = require('node:fs/promises')
+const os = require('node:os')
 const path = require('node:path')
 const vm = require('node:vm')
+const mainLogger = require('../electron/logger')
+const { createLogJournal, formatLogSnapshot } = require('../electron/logJournal')
 
-function loadLogger(electronAPI) {
+function loadLogger(electronAPI, href) {
   const outputs = []
   const context = vm.createContext({
-    window: { electronAPI },
+    window: { electronAPI, location: href ? { href } : undefined }, URL,
     console: Object.fromEntries(['debug', 'info', 'warn', 'error'].map(method => [method, (...args) => outputs.push(args)]))
   })
   const source = fs.readFileSync(path.join(__dirname, '../src/utils/logger.js'), 'utf8')
@@ -59,4 +63,115 @@ test('rejected log IPC is handled once and does not reject a business operation'
   assert.doesNotThrow(() => logger.warn('api', 'recoverable again'))
   await new Promise(resolve => setImmediate(resolve))
   assert.equal(outputs.filter(args => args[1] === '日志桥接不可用，继续使用控制台').length, 1)
+})
+
+test('renderer error frames retain same-document application locations only', () => {
+  const forwarded = []
+  const { context } = loadLogger({ writeLog: entry => forwarded.push(entry) }, 'file:///C:/personal-directory/BetterKuGou/dist/index.html')
+  vm.runInContext(`
+    const error = new Error('playback failed')
+    error.stack += '\\n    at play (file:///C:/personal-directory/BetterKuGou/dist/assets/index-Rx.js:7:8)'
+    error.stack += '\\n    at external (https://example.test/assets/external-name.js:5:2)'
+    error.stack += '\\n    at outside (file:///C:/other/dist/assets/local-name.js:2:9)'
+    logger.error('MusicPlayer', 'playback failed', error)
+  `, context)
+  assert.match(forwarded[0].data.stack, /at \/assets\/index-Rx\.js:7:8/)
+  assert.doesNotMatch(forwarded[0].data.stack, /personal-directory|external-name|local-name|example\.test/)
+})
+
+async function journalFixture(t) {
+  const root = await files.mkdtemp(path.join(os.tmpdir(), 'bk-logs-'))
+  t.after(() => files.rm(root, { recursive: true, force: true }))
+  const directory = path.join(root, 'diagnostic-logs')
+  const metadata = { version: '1.0.0', platform: 'win32', arch: 'x64', startedAt: new Date().toISOString() }
+  const journal = options => createLogJournal({ directory, metadata, writeDelay: 60_000, onError: assert.fail, ...options })
+  const event = (code = 'ECONNRESET') => ({ timestamp: new Date().toISOString(), source: 'backend',
+    level: 'error', module: 'kugou-api', event: 'request.failed', fields: { code } })
+  return { root, directory, metadata, journal, event }
+}
+
+test('export uses a fixed snapshot and rejects arbitrary text, paths and credentials from all sources', async t => {
+  const { root, directory, metadata } = await journalFixture(t)
+  await mainLogger.startSession(directory, metadata)
+  try {
+    const location = path.resolve(__dirname, '../electron/main.js')
+    mainLogger.diagnostic('main', 'error', 'main', 'app.startup-failed', { reason: 'settings', error: {
+      name: 'Error', code: 'EACCES', message: 'secret-settings-path',
+      stack: `Error: private message\n    at boot (${location}:220:7)\n    at other (https://example.net/assets/private-script.js:1:1)`
+    } })
+    mainLogger.writeRenderer({ type: 'error', module: 'MusicPlayer', event: 'playback.failed', fields: {
+      source: 'online', reason: 'decode', token: 'secret-token', route: '/secret-lyrics',
+      error: { name: 'MediaError', code: 3, stack: 'MediaError: secret-title\n    at /src/components/player/MusicPlayer.js:2:4\n    at C:\\Users\\me\\src\\secret-file.js:1:2' }
+    } })
+    assert.equal(mainLogger.writeRenderer({ type: { toString: '' }, module: 'MusicPlayer' }), false)
+    mainLogger.writeRenderer({ type: 'warn', module: 'settingsStore', data: { code: 'EACCES', path: 'secret-directory' } })
+    mainLogger.diagnostic('backend', 'error', 'kugou-api', 'request.failed', {
+      route: '/song/url', code: 'UPSTREAM_CONNECTION_RESET', status: 502, elapsedMs: 121, cookie: 'secret-cookie'
+    })
+    const snapshot = mainLogger.snapshot('current')
+    mainLogger.diagnostic('main', 'info', 'main', 'app.ready')
+    const file = path.join(root, '开发排查.log')
+    assert.equal(await mainLogger.exportSnapshot(file, snapshot, () => true), true)
+    const text = await files.readFile(file, 'utf8')
+    assert.match(text, /Version: 1\.0\.0/)
+    assert.match(text, /electron\/main\.js:220:7/)
+    assert.match(text, /src\/components\/player\/MusicPlayer\.js:2:4/)
+    assert.match(text, /settingsStore\] log\.warn.*EACCES/)
+    assert.match(text, /request\.failed.*UPSTREAM_CONNECTION_RESET.*\/song\/url/)
+    assert.doesNotMatch(text, /secret|private-script|example\.net|app\.ready/)
+    await assert.rejects(mainLogger.exportSnapshot(path.join(directory, 'current.jsonl'), snapshot, () => true), { code: 'ERR_LOG_DESTINATION' })
+    assert.equal(await mainLogger.exportSnapshot(file, snapshot, () => false), false)
+    assert.equal(await files.readFile(file, 'utf8'), text)
+  } finally {
+    await mainLogger.stopSession()
+  }
+})
+
+test('the journal rotates within the byte limit and recovers complete records after restart', async t => {
+  const { directory, journal, event } = await journalFixture(t)
+  const maxBytes = 1800
+  const first = journal({ maxBytes })
+  for (let number = 0; number < 45; number += 1) first.append(event(number))
+  assert.equal(first.snapshot('current').records.at(-1).fields.code, 44)
+  await first.close()
+  const current = path.join(directory, 'current.jsonl')
+  assert.ok((await files.stat(current)).size < maxBytes - 16)
+  await files.appendFile(current, 'null\n{"partial":')
+  await files.writeFile(path.join(directory, '.current.jsonl.tmp'), 'abandoned')
+
+  const second = journal({ maxBytes })
+  await second.ready
+  assert.equal(second.hasPrevious(), true)
+  const previous = await second.snapshot('previous')
+  assert.equal(previous.records.at(-1).fields.code, 44)
+  assert.ok(previous.records.length < 45)
+  assert.doesNotMatch(formatLogSnapshot(previous), /partial|abandoned/)
+  await assert.rejects(files.stat(path.join(directory, '.current.jsonl.tmp')), { code: 'ENOENT' })
+  await second.close()
+
+  await files.writeFile(current, 'null\n{"broken":true}\n')
+  const third = journal({ maxBytes })
+  await third.ready
+  assert.equal((await third.snapshot('previous')).records.at(-1).fields.code, 44)
+  await third.close()
+  const old = new Date(Date.now() - 8 * 24 * 60 * 60 * 1000)
+  await files.utimes(path.join(directory, 'previous.jsonl'), old, old)
+  const expired = journal({ maxBytes })
+  await expired.ready
+  assert.equal(await expired.snapshot('previous'), null)
+  await expired.close()
+})
+
+test('a journal directory failure leaves current export usable without disk history', async t => {
+  const { root, directory, journal, event } = await journalFixture(t)
+  await files.writeFile(directory, 'not a directory')
+  const errors = []
+  const session = journal({ onError: error => errors.push(error.code) })
+  session.append(event())
+  await session.ready
+  assert.equal(errors.length, 1)
+  const destination = path.join(root, 'diagnostic.log')
+  assert.equal(await session.exportTo(destination, session.snapshot('current'), () => true), true)
+  assert.match(await files.readFile(destination, 'utf8'), /ECONNRESET/)
+  await session.close()
 })

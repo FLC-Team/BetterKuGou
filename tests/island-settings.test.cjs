@@ -37,7 +37,7 @@ function loadMainSchema() {
     require(name) {
       if (name === './logger') return logger
       if (name === './autoLaunch') return {}
-      if (name === './audioEffectsConfig.cjs') return require('../electron/audioEffectsConfig.cjs')
+      if (name.startsWith('./')) return require(path.join(root, 'electron', name))
       return require(name)
     }
   })
@@ -108,8 +108,15 @@ function mountControls(t, options = {}) {
   const manager = new Function(managerCode)()
   const DropdownMenu = new Function('Vue', 'contextMenuManager', 'window', 'document', 'ResizeObserver', compiledMenu)(motionVue, manager, window, document, Observer)
   const AnimatedSelect = new Function('Vue', 'DropdownMenu', 'window', 'MutationObserver', compiledSelect)(motionVue, DropdownMenu, window, Observer)
-  const Component = new Function('Vue', 'window', 'logger', 'AnimatedSelect', 'AnimatedDetails', 'AnimatedSlider', compiledComponent)(
-    motionVue, window, logger, AnimatedSelect, AnimatedDetails, loadAnimatedSlider())
+  const LocalFontPicker = {
+    inheritAttrs: false, props: ['modelValue'], emits: ['update:modelValue'],
+    setup(props, { attrs, emit }) {
+      return () => vue.h('font-picker-stub', { ...attrs, modelValue: props.modelValue,
+        'onUpdate:modelValue': value => emit('update:modelValue', value) })
+    }
+  }
+  const Component = new Function('Vue', 'window', 'logger', 'AnimatedSelect', 'AnimatedDetails', 'AnimatedSlider', 'LocalFontPicker', compiledComponent)(
+    motionVue, window, logger, AnimatedSelect, AnimatedDetails, loadAnimatedSlider(), LocalFontPicker)
   const nodes = item => [item, ...item.children.flatMap(nodes)]
   const text = item => item.text + item.children.map(text).join('')
   const invoke = (item, name, value = {}) => {
@@ -383,7 +390,7 @@ test('every visible setting edits its intended model field and preserves unrelat
   await vue.nextTick()
   assert.equal(ui.preferences.value.displayId, '101')
   assert.equal(ui.preferences.value.position, null)
-  ui.byId('island-font-family').props.onInput({ target: { value: '思源黑体' } })
+  ui.byId('island-font-family').props['onUpdate:modelValue']('思源黑体')
   await vue.nextTick()
   ui.byId('island-font-size').props.onInput({ target: { value: '30' } })
   await vue.nextTick()
@@ -404,7 +411,7 @@ test('every visible setting edits its intended model field and preserves unrelat
   }
   ui.all().find(node => node.props['aria-label'] === '重置歌词颜色').props.onClick()
   await vue.nextTick()
-  ui.button('恢复默认').props.onClick()
+  ui.byId('island-font-family').props['onUpdate:modelValue']('')
   await vue.nextTick()
   assert.equal(ui.preferences.value.colors.text, '#ffffff')
   assert.equal(ui.preferences.value.colors.inactive, '#123456')

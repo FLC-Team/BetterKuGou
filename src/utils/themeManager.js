@@ -14,6 +14,29 @@ let systemListener = null
 let previewTheme = null
 let previewHidesBackground = false
 let mainBackgroundVisible = false
+let lastVisualizerTheme = ''
+
+/** Mirror only the displayed palette. CSS variables can reference tokens the overlay does not expose. */
+function syncVisualizerTheme(root, theme) {
+  const api = globalThis.window?.electronAPI?.audioVisualizer
+  if (!api?.publishTheme) return
+  const names = ['--color-primary', '--color-text', '--color-text-secondary', '--color-background-light',
+    '--color-border', '--color-error', '--font-family', '--radius-lg']
+  const tokens = {}
+  let computed
+  for (const name of names) {
+    const value = theme.tokens[name]
+    if (name !== '--font-family' && /var\(/i.test(value)) {
+      computed ??= window.getComputedStyle(root)
+      tokens[name] = computed.getPropertyValue(name).trim()
+    } else tokens[name] = value
+  }
+  const palette = { base: theme.base, tokens }
+  const signature = JSON.stringify(palette)
+  if (signature === lastVisualizerTheme) return
+  api.publishTheme(palette)
+  lastVisualizerTheme = signature
+}
 
 function clamp(number, min, max) {
   return Math.min(Math.max(number, min), max)
@@ -157,6 +180,7 @@ function applyPalette(theme) {
   root.style.colorScheme = theme.base
   root.dataset.theme = theme.id
   root.dataset.themeBase = theme.base
+  syncVisualizerTheme(root, theme)
   if (document.body) document.body.dataset.bkThemeRoot = 'main'
   // One replaceable sheet ensures switching/removing a package also removes every previous CSS rule.
   if (document.getElementById && document.createElement) {

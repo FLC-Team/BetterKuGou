@@ -13,6 +13,8 @@ function createPlaylistCacheService({ workerPath, cacheRoot, onState = () => {},
   let generation = 0
   let nextId = 0
   let settings = {}
+  let proxyServer = ''
+  let proxyModules = null
   let configuredKey = null
   let stopped = false
   let stopPromise = null
@@ -79,7 +81,8 @@ function createPlaylistCacheService({ workerPath, cacheRoot, onState = () => {},
 
   function ensureWorker() {
     if (worker) return worker
-    const instance = new Worker(workerPath, { workerData: { cacheRoot, taglibPath: require.resolve('node-taglib-sharp'), protectedFiles: [...resources.values()].map(item => item.resource) } })
+    const instance = new Worker(workerPath, { workerData: { cacheRoot, taglibPath: require.resolve('node-taglib-sharp'), protectedFiles: [...resources.values()].map(item => item.resource),
+      proxyServer, proxyModules } })
     worker = instance
     instance.on('message', message => {
       if (instance !== worker || stopped) return
@@ -449,6 +452,11 @@ function createPlaylistCacheService({ workerPath, cacheRoot, onState = () => {},
 
   return {
     configure, setSession, getState, stop, handleRequest, releaseSource, changeDirectory, acquireDownloadSource,
+    configureProxy(server, modules) {
+      proxyServer = server
+      proxyModules = modules
+      if (!closing && !stopped) worker?.postMessage({ type: 'networkProxy', server, modules })
+    },
     canCapturePlayback: identity => Boolean(session && !closing && !migrationGate && settings.download?.offlinePlaylistCacheEnabled !== false &&
       typeof identity === 'string' && identity.startsWith(session.userId + ':')),
     touchPlaylist: id => call('touchPlaylist', { id }),

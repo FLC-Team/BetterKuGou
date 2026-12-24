@@ -168,6 +168,10 @@ function sameInstallSession(saved, current, capturedAt) {
       copy.playbackState = { ...copy.playbackState }
       delete copy.playbackState.currentTime
       delete copy.playbackState.duration
+      if (copy.playbackState.shuffle) {
+        copy.playbackState.shuffle = { ...copy.playbackState.shuffle }
+        delete copy.playbackState.shuffle.listening
+      }
     }
     return copy
   }
@@ -314,6 +318,7 @@ const removedPlaylistIds = new Set()
 
 /** 账户改变后释放私有页面缓存；仅打开登录页面不影响已有页面。 */
 const resetPageSession = () => {
+  musicPlayerRef.value?.resetShuffleAccount?.()
   profileEditorOpen.value = false
   resetAccountMusicReads()
   musicLibrary.reset()
@@ -345,12 +350,15 @@ const resetPageSession = () => {
 
 /** 保留当前账号最近打开歌单的离线入口，在线目录仍提供最新名称和顺序。 */
 function mergeCachedPlaylistDirectory(lists) {
-  const result = [...lists]
+  const marked = lists.filter(item => item.isFavorite && item.listId != null)
+  const favorite = marked.length === 1 ? marked[0] : musicLibrary.state.resource
+  const result = lists.map(item => favorite?.listId != null && String(item.listId) === String(favorite.listId)
+    ? { ...item, name: '我喜欢', isFavorite: true } : item)
   const known = new Set(result.map(item => String(item.id)))
   for (const item of playlistCacheState.value?.playlists || []) {
     if (item?.id == null || known.has(String(item.id))) continue
     known.add(String(item.id))
-    result.push({ id: item.id, name: item.name || '歌单', count: item.total || 0 })
+    result.push({ id: item.id, name: item.isFavorite ? '我喜欢' : item.name || '歌单', count: item.total || 0, isFavorite: item.isFavorite === true })
   }
   return result
 }
@@ -463,7 +471,6 @@ const musicLibrary = createMusicLibrary({
   },
   saveFavoriteBinding: (userId, listId) => localStorage.setItem(`favorite_playlist_binding:${userId}`, String(listId)),
   onFavorites: (songs, resource) => {
-    onlineUserPlaylists = onlineUserPlaylists.map(item => String(item.listId) === String(resource.listId) ? { ...item, isFavorite: true } : item)
     userPlaylists.value = mergeCachedPlaylistDirectory(onlineUserPlaylists)
     try {
       localStorage.removeItem('favorite_songs_userid')
@@ -474,7 +481,7 @@ const musicLibrary = createMusicLibrary({
     }
     favoritesRevision.value++
     if (window.electronAPI?.playlistCache) callPlaylistCache('putPlaylist', {
-      id: resource.id, name: resource.name || '我喜欢', isFavorite: true, songs: cloneDeep(songs)
+      id: resource.id, name: resource.name, isFavorite: true, songs: cloneDeep(songs)
     }).catch(error => logger.warn('App', '保存云端收藏快照失败', { name: error?.name }))
   }
 })
@@ -882,6 +889,7 @@ const handlePlayAll = async (songs, startIndex = 0) => {
     playlistIntentVersion++
     restoredPlaybackState.value = null
     musicPlayerRef.value?.clearPlayNextQueue?.()
+    musicPlayerRef.value?.replaceShuffleQueue?.()
     playlist.value = [...songs]
     const index = Number.isInteger(startIndex) && startIndex >= 0 && startIndex < songs.length ? startIndex : 0
     startQueueSelection(playlist.value[index], index)
@@ -974,6 +982,7 @@ const handlePlaylistUpdated = (songs) => {
 
 // MusicPlayer组件的ref
 const musicPlayerRef = ref(null)
+const confirmedPlaylistSong = computed(() => hasPlayer.value ? musicPlayerRef.value?.presentedSong ?? null : null)
 
 const {
   settings,
@@ -1465,6 +1474,8 @@ function collectSessionSnapshot() {
 
   if (settings.software?.restorePlaybackState) {
     snapshot.playbackState = cloneDeep(confirmed?.playbackState || defaultSessionTemplate.playbackState)
+    // Row indexes have meaning only when this same queue is being persisted.
+    if (!settings.software?.restorePlaylist || !confirmed) snapshot.playbackState.shuffle = null
   }
 
   return snapshot
@@ -1615,6 +1626,7 @@ watch(
       void saveSessionSnapshot({
         playlist: [],
         playlistIndex: 0,
+        playbackState: { shuffle: null },
         currentSong: null
       }).catch(error => {
         logger.error('App', '清除播放队列快照失败:', error)
@@ -1632,7 +1644,7 @@ watch(
     if (!settingsReady.value) return
     if (!enabled) {
       void saveSessionSnapshot({
-        playbackState: cloneDeep(defaultSessionTemplate.playbackState)
+        playbackState: { ...cloneDeep(defaultSessionTemplate.playbackState), shuffle: null }
       }).catch(error => {
         logger.error('App', '清除播放状态快照失败:', error)
       })
@@ -1747,8 +1759,11 @@ provide('songActions', songActionEvents)
               <SettingsView
                 ref="settingsViewRef"
                 v-else-if="currentView === 'settings'" key="settings" class="page-view view-settings"
+                :lyric-timing="musicPlayerRef?.lyricTimingSettings"
                 @close="handleCloseSettings" @settings-changed="handleSettingsChanged" @play="handlePlay($event, true)"
                 @open-theme-studio="themeStudioOpen = true"
+                @change-lyric-timing="musicPlayerRef?.setLyricTiming($event.timing, $event.key)"
+                @retry-lyric-timing="musicPlayerRef?.retryLyricTiming($event)"
               />
               <HomeView
                 v-else-if="currentView === 'home'" key="home" class="page-view view-home"
@@ -1765,7 +1780,7 @@ provide('songActions', songActionEvents)
                 v-else-if="(userLoggedIn && currentView === 'favorite') || currentView === 'playlist'"
                 :key="getPageKey(currentView, selectedPlaylistData)"
                 class="page-view view-favorite"
-                :current-song="currentSong"
+                :current-song="confirmedPlaylistSong"
                 :playlist-id="currentView === 'playlist' ? selectedPlaylistId : null"
                 :playlist-name="selectedPlaylistData?.name || '歌单'"
                 :playlist-resource="currentView === 'playlist' ? selectedPlaylistData : null"

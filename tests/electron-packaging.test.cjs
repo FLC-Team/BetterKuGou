@@ -48,7 +48,7 @@ async function packageRuntime(t) {
   PlatformPackager.prototype.copyAppFiles.call(packager, tasks, {}, resources, path.join(resources, 'app'),
     { outDir: options.globalOutDir }, config.linux, linuxExclusions, expand)
   await tasks.awaitTasks()
-  await copyFiles(extra.filter(matcher => matcher.from === path.join(appDir, 'electron/services')))
+  await copyFiles(extra.filter(matcher => matcher.from.startsWith(path.join(appDir, 'electron/services'))))
   const archive = path.join(resources, 'app.asar')
   const extracted = path.join(directory, 'extracted')
   asar.extractAll(archive, extracted)
@@ -61,6 +61,21 @@ test('Linux ASAR retains the shared transfer module and registers playback media
   const inside = path.join(extracted, 'electron/services/musicTransfer.cjs')
   const outside = path.join(resources, 'music-download/musicTransfer.cjs')
   assert.deepEqual(fs.readFileSync(inside), fs.readFileSync(outside))
+  const proxy = fs.readFileSync(path.join(extracted, 'electron/services/mediaProxy.cjs'))
+  assert.deepEqual(proxy, fs.readFileSync(path.join(resources, 'music-download/mediaProxy.cjs')))
+  assert.deepEqual(proxy, fs.readFileSync(path.join(resources, 'playlist-cache/mediaProxy.cjs')))
+  for (const filename of ['updateWorker.cjs', 'updateAssets.cjs']) {
+    assert.deepEqual(fs.readFileSync(path.join(extracted, 'electron/services', filename)),
+      fs.readFileSync(path.join(resources, 'updater', filename)))
+  }
+  const insideUpdater = require(path.join(extracted, 'electron/services/updateWorker.cjs'))
+  const outsideUpdater = require(path.join(resources, 'updater/updateWorker.cjs'))
+  const asset = { name: `BetterKuGou-v${manifest.version}-linux-x64.deb` }
+  const options = { platform: 'linux', arch: 'x64', releaseVersion: manifest.version, preferredFormat: 'deb' }
+  for (const updater of [insideUpdater, outsideUpdater]) {
+    assert.equal(updater.normalizeMirrorUrl('https://example.com/'), 'https://example.com/')
+    assert.deepEqual(updater.selectAssets([asset], options), [{ ...asset, platform: 'linux', arch: 'x64', format: 'deb' }])
+  }
   assert.ok(fs.existsSync(path.join(resources, 'music-download/musicDownloadWorker.cjs')))
   assert.ok(fs.existsSync(path.join(resources, 'audio-effects/audioEffectsWorker.cjs')))
   assert.ok(fs.existsSync(path.join(resources, 'audio-effects/audioEffectsProtocol.cjs')))

@@ -5,7 +5,7 @@ const path = require('node:path')
 const vm = require('node:vm')
 const { EventEmitter } = require('node:events')
 
-function loadMain({ uninitialized = false, failInitialization = false, platform = 'linux', packaged = false, toolbarResult = true, missingIcon = false, minimizeToTray = true, promptBeforeClose = false, legacyCloseSettings = false, ownsAppInstance = true, loginStart = false } = {}) {
+function loadMain({ uninitialized = false, failInitialization = false, platform = 'linux', packaged = false, toolbarResult = true, missingIcon = false, minimizeToTray = true, promptBeforeClose = false, legacyCloseSettings = false, ownsAppInstance = true, loginStart = false, logIO = {} } = {}) {
   const globalBindings = new Map()
   const windows = []
   const timers = new Map()
@@ -92,7 +92,7 @@ function loadMain({ uninitialized = false, failInitialization = false, platform 
     setFullScreen(value) { this.fullScreen = value }
     isMinimized() { return this.minimized }
     restore() { this.minimized = false }
-    loadURL() { return Promise.resolve() }
+    loadURL(url) { this.webContents.mainFrame.url = url; return Promise.resolve() }
     loadFile() { return Promise.resolve() }
     hide() { this.hidden = true }
     show() { this.hidden = false; this.showCalls += 1; this.emit('show') }
@@ -131,6 +131,7 @@ function loadMain({ uninitialized = false, failInitialization = false, platform 
       unregisterAll: () => globalBindings.clear()
     }, dialog: {
       showMessageBox(...args) { errors.push(args); throw new Error('unexpected native message box') },
+      showSaveDialog: logIO.select,
       showErrorBox(title, message) { errors.push({ title, message }) }
     }, shell: {},
     nativeImage: { createFromPath: filename => {
@@ -145,10 +146,11 @@ function loadMain({ uninitialized = false, failInitialization = false, platform 
   silent.warn = (...args) => warnings.push(args)
   const context = vm.createContext({
     require(name) {
+      if (name === './services/audioVisualizerService') return require('../electron/services/audioVisualizerService')
       if (name === './services/desktopLyricPolicy') return require('../electron/services/desktopLyricPolicy')
       if (name === './services/windowsForeground') return require('../electron/services/windowsForeground')
       if (name === 'electron') return electron
-      if (name === './logger') return silent
+      if (name === './logger') return { ...silent, ...logIO.logger }
       if (name === './autoLaunch') return { wasOpenedAtLogin: () => loginStart, isLoginLaunchCommand: argv => argv.includes('--bk-login-start') }
       if (name === './services/telemetryEnvironment') return { getTelemetryEnvironment: () => ({}) }
       if (name === './services/telemetryService') return { createTelemetryService: () => ({
@@ -929,6 +931,60 @@ test('failed initialization shows only the unified-notice shell and exits throug
   assert.equal(main.destroyed, true)
 })
 
+test('log export binds its save dialog and snapshot to the trusted document even during failed startup', async () => {
+  let finishDialog
+  const selected = [], snapshots = [], writes = []
+  const logIO = {
+    select(window, options) {
+      selected.push({ window, options })
+      return new Promise(resolve => { finishDialog = resolve })
+    },
+    logger: {
+      previousAvailable: async () => true,
+      snapshot(scope) {
+        snapshots.push(scope)
+        return { scope, exportedAt: '2026-12-08T10:00:00.000Z' }
+      },
+      async exportSnapshot(file, snapshot, canPublish) {
+        assert.equal(canPublish(), true)
+        writes.push({ file, scope: snapshot.scope })
+        return true
+      }
+    }
+  }
+  const fixture = loadMain({ failInitialization: true, logIO })
+  fixture.releaseReady()
+  await settleCloseRequest()
+  const window = fixture.windows.at(-1)
+  const event = mainEvent(window)
+  const exportLogs = fixture.handlers.get('logger:export')
+  const status = fixture.handlers.get('logger:status')
+  assert.equal((await status(event)).hasPrevious, true)
+  assert.equal((await status({ ...event, senderFrame: {} })).hasPrevious, false)
+  assert.equal((await exportLogs(event, '/untrusted/path')).status, 'unavailable')
+  assert.equal((await exportLogs({ ...event, senderFrame: {} }, 'current')).status, 'unavailable')
+  const appUrl = window.webContents.mainFrame.url
+  window.webContents.mainFrame.url = 'https://example.test/'
+  assert.equal((await exportLogs(event, 'current')).status, 'unavailable')
+  window.webContents.mainFrame.url = appUrl
+
+  const first = exportLogs(event, 'current')
+  assert.equal((await exportLogs(event, 'previous')).status, 'busy')
+  assert.equal(selected[0].window, window)
+  assert.match(selected[0].options.defaultPath, /^BetterKuGou-current-.*\.log$/)
+  assert.deepEqual(snapshots, ['current'])
+  window.webContents.emit('did-start-navigation', {}, appUrl, false, true)
+  finishDialog({ canceled: false, filePath: '/stale.log' })
+  assert.equal((await first).status, 'canceled')
+  assert.equal(writes.length, 0)
+
+  const second = exportLogs(event, 'previous')
+  await settleCloseRequest()
+  finishDialog({ canceled: false, filePath: '/chosen.log' })
+  assert.equal((await second).status, 'saved')
+  assert.deepEqual(writes, [{ file: '/chosen.log', scope: 'previous' }])
+})
+
 test('fatal-notice shell that never mounts times out and releases its startup timer', async () => {
   const fixture = loadMain({ failInitialization: true, uninitialized: true })
   fixture.releaseReady()
@@ -977,6 +1033,27 @@ test('Windows thumbnail controls wait for renderer readiness and reuse the exist
   assert.deepEqual(playerActions(main), [], 'disabled startup clicks must not be replayed after mount')
   latestTaskbar(main).forEach(button => button.click())
   assert.deepEqual(playerActions(main), ['prev', 'play', 'next'])
+})
+
+test('only the main frame changes visualizer colors and an empty track invalidates its last frame', async () => {
+  const fixture = loadMain()
+  fixture.releaseReady()
+  await settleCloseRequest()
+  const [loading, main] = fixture.windows
+  const event = mainEvent(main)
+  const state = () => fixture.handlers.get('audio-visualizer:get-state')(event)
+  const light = require('../src/themes/default-light.json')
+  for (const invalid of [mainEvent(loading), { ...event, senderFrame: {} }]) {
+    fixture.ipcMain.emit('audio-visualizer:theme', invalid, light)
+  }
+  assert.equal(state().theme, null)
+  fixture.ipcMain.emit('audio-visualizer:theme', event, light)
+  assert.equal(state().theme.base, 'light')
+  fixture.ipcMain.emit('audio-visualizer:preview', event, true)
+  const revision = state().revision
+  fixture.ipcMain.emit('player:track-update', event, null)
+  assert.ok(state().revision > revision)
+  assert.equal(state().previewActive, true)
 })
 
 test('audio scheduling remains responsive in the background and restores throttling on pause, clear and reload', () => {

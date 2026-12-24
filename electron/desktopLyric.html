@@ -7,7 +7,7 @@
   <style>
     * { margin: 0; padding: 0; box-sizing: border-box; user-select: none; -webkit-user-select: none; }
     html, body { width: 100%; height: 100%; }
-    body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft YaHei', sans-serif; background: transparent; color: #fff; overflow: hidden; -webkit-app-region: drag; }
+    body { --desktop-default-font: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'Microsoft YaHei', sans-serif; font-family: var(--desktop-default-font); background: transparent; color: #fff; overflow: hidden; -webkit-app-region: drag; }
     .lyric-container {
       --desktop-accent: #feca57;
       --desktop-text: #fff;
@@ -425,7 +425,7 @@
         if (displayOptions[field]) container.style.setProperty(name, displayOptions[field])
         else container.style.removeProperty(name)
       }
-      if (displayOptions.fontFamily) container.style.setProperty('--desktop-font', `"${displayOptions.fontFamily.replace(/[\\"\n\r\f]/g, character => /[\n\r\f]/.test(character) ? ' ' : '\\' + character)}"`)
+      if (displayOptions.fontFamily) container.style.setProperty('--desktop-font', `${JSON.stringify(displayOptions.fontFamily)}, var(--desktop-default-font)`)
       else container.style.removeProperty('--desktop-font')
       lyricStage.hidden = currentViewport.hidden = displayOptions.songInfoOnly
       nextViewport.hidden = displayOptions.songInfoOnly || !displayOptions.doubleLine

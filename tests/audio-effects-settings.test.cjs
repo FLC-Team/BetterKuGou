@@ -65,8 +65,9 @@ function mount(t, options = {}) {
   const select = { props: ['modelValue', 'options', 'disabled', 'busy'], emits: ['update:modelValue'],
     setup(props, { emit }) { return () => vue.h('select', { value: props.modelValue, disabled: props.disabled, busy: props.busy,
       onChange: event => emit('update:modelValue', Number(event.target.value)) }, props.options.map(option => vue.h('option', { value: option.value }, option.label))) } }
-  const component = new Function('Vue', 'window', 'logger', 'AnimatedSelect', compiled)(motionVue,
-    { electronAPI: options.browser ? undefined : { audioEffects: api } }, { warn() {} }, select)
+  const details = { setup(_props, { slots }) { return () => vue.h('details', {}, [vue.h('summary', {}, slots.summary?.()), slots.default?.()]) } }
+  const component = new Function('Vue', 'window', 'logger', 'AnimatedSelect', 'AnimatedDetails', compiled)(motionVue,
+    { electronAPI: options.browser ? undefined : { audioEffects: api } }, { warn() {} }, select, details)
   const node = (type, text = '') => ({ type, text, props: {}, children: [], parent: null,
     setAttribute(name, value) { this.props[name] = value }, removeAttribute(name) { delete this.props[name] } })
   const renderer = vue.createRenderer({
@@ -84,7 +85,8 @@ function mount(t, options = {}) {
     parentNode: item => item.parent, nextSibling: item => item.parent?.children[item.parent.children.indexOf(item) + 1]
   })
   const root = node('root')
-  const app = renderer.createApp({ render: () => vue.h(component, { beforeAction: async () => {
+  const panel = vue.ref(null)
+  const app = renderer.createApp({ render: () => vue.h(component, { ref: panel, beforeAction: async () => {
     order.push('save'); return options.beforeAction ? options.beforeAction() : true
   } }) })
   registerAppNotice(app)
@@ -96,7 +98,7 @@ function mount(t, options = {}) {
   const text = item => item.text + item.children.map(text).join('')
   const all = () => nodes(root)
   const find = predicate => all().find(predicate)
-  return { calls, order, unmount, unsubscribed: () => unsubscribed,
+  return { calls, order, unmount, unsubscribed: () => unsubscribed, flushPending: () => panel.value.flushPending(),
     publish(value) { snapshot = value; listener(value) }, text: () => text(root), all,
     byId: id => find(item => item.props.id === id),
     button: label => find(item => item.type === 'button' && text(item) === label),
@@ -206,6 +208,19 @@ test('all mutations wait for parent persistence, failed actions remain retryable
   await ui.byId('audio-effects-enabled').props.onChange({ target: { checked: true } })
   await flush()
   assert.equal(ui.byId('audio-effects-enabled').props.checked, true)
+})
+
+test('rejected parent saves restore browser toggles even if the service never publishes another snapshot', async t => {
+  const ui = mount(t, { beforeAction: async () => false })
+  await flush()
+  const toggles = ui.all().filter(item => item.type === 'input' && item.props.type === 'checkbox')
+  assert.equal(toggles.length, 5)
+  for (const input of toggles) {
+    const target = { checked: !input.props.checked }
+    await input.props.onChange({ target })
+    assert.equal(target.checked, input.props.checked)
+  }
+  assert.deepEqual(ui.calls, [])
 })
 
 test('failed initial reads retry without duplicate subscriptions or concurrent snapshots', async t => {
@@ -398,6 +413,20 @@ test('browser mode disables native operations and save failures expose the dedic
   assert.doesNotMatch(ui.text(), /尚未保存/)
 })
 
+test('private write errors retain their retry and block leaving, while old snapshot read errors do not', async t => {
+  const ui = mount(t, { snapshot: { ...initialState(), readError: '旧快照读取失败' } })
+  await flush()
+  assert.match(ui.text(), /旧快照读取失败/)
+  assert.equal(await ui.flushPending(), true)
+  ui.publish({ ...initialState(), revision: 2, savePending: true, configPending: false, saveError: '歌曲速度写入失败' })
+  await flush()
+  assert.equal(await ui.flushPending(), false)
+  await ui.button('重试保存').props.onClick()
+  await flush()
+  assert.equal(await ui.flushPending(), true)
+  assert.deepEqual(ui.calls, [['retrySave']])
+})
+
 test('drag reordering accepts only an in-component instance and ignores external drag data', async t => {
   const ui = mount(t)
   await flush()
@@ -407,4 +436,42 @@ test('drag reordering accepts only an in-component instance and ignores external
   await ui.card('Test Delay').props.onDrop({ preventDefault() {} })
   await flush()
   assert.deepEqual(ui.calls, [['movePlugin', { instanceId: 'instance-a', index: 1 }]])
+})
+
+test('an inserted instance is never appended again by retry after persistence or activation failed', async t => {
+  for (const saveFailure of [true, false]) {
+    const snapshot = initialState()
+    const ui = mount(t, { snapshot, addPlugin: async id => {
+      ui.publish({ ...snapshot, revision: 2, configPending: saveFailure, pendingChanges: true,
+        error: saveFailure ? '' : '插件初始化失败', saveError: saveFailure ? '存储失败' : '',
+        chain: [...snapshot.chain, { instanceId: 'third', pluginId: id }] })
+      throw new Error('添加失败')
+    } })
+    await flush()
+    await ui.labelled('添加 Test Delay').props.onClick()
+    await flush()
+    if (saveFailure) assert.equal(ui.button('重试'), undefined)
+    await ui.button(saveFailure ? '重试保存' : '重试').props.onClick()
+    await flush()
+    assert.deepEqual(ui.calls.map(([method]) => method), ['addPlugin', saveFailure ? 'retrySave' : 'retry'])
+  }
+})
+
+test('idle, empty and bypassed chains do not claim buffer latency, analysis or processing', async t => {
+  const snapshot = initialState()
+  const ui = mount(t, { snapshot: { ...snapshot, tempo: { trackId: 'a', bpm: 120, status: 'analyzing' } } })
+  await flush()
+  assert.match(ui.text(), /启用音频效果后自动分析/)
+  assert.doesNotMatch(ui.text(), /正在分析歌曲速度|参与处理/)
+  ui.publish({ ...snapshot, revision: 2, enabled: true, running: true, appliedChain: [] })
+  await flush()
+  assert.match(ui.text(), /效果链为空/)
+  assert.doesNotMatch(ui.text(), /插件延迟|参与处理/)
+  ui.publish({ ...snapshot, revision: 3, enabled: true, running: true, chain: snapshot.chain.map(item => ({ ...item, bypassed: true })) })
+  await flush()
+  assert.match(ui.text(), /全部旁路/)
+  assert.doesNotMatch(ui.text(), /插件延迟|约 128 ms 音频缓冲/)
+  ui.publish({ ...snapshot, revision: 4, scanErrors: [{ name: 'example.vst3', error: '扫描超时' }] })
+  await flush()
+  assert.match(ui.text(), /example.vst3.*扫描超时/)
 })

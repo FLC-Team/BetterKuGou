@@ -2,7 +2,7 @@
   "name": "betterkugou",
   "desktopName": "betterkugou.desktop",
   "private": true,
-  "version": "1.0.5-pre-1",
+  "version": "1.0.5-pre-2",
   "description": "BetterKuGou",
   "author": "鸢夏 <1925019494@qq.com>",
   "main": "electron/main.js",
@@ -40,7 +40,10 @@
         "from": "electron/services",
         "to": "electron/services",
         "filter": [
-          "musicTransfer.cjs"
+          "musicTransfer.cjs",
+          "mediaProxy.cjs",
+          "updateWorker.cjs",
+          "updateAssets.cjs"
         ]
       }
     ],
@@ -54,7 +57,8 @@
         "to": "audio-effects",
         "filter": [
           "audioEffectsWorker.cjs",
-          "audioEffectsProtocol.cjs"
+          "audioEffectsProtocol.cjs",
+          "audioOutputWorker.cjs"
         ]
       },
       {
@@ -62,12 +66,17 @@
         "to": "music-download",
         "filter": [
           "musicDownloadWorker.cjs",
+          "mediaProxy.cjs",
           "musicTransfer.cjs"
         ]
       },
       {
         "from": "electron/services/playlistCacheWorker.cjs",
         "to": "playlist-cache/playlistCacheWorker.cjs"
+      },
+      {
+        "from": "electron/services/mediaProxy.cjs",
+        "to": "playlist-cache/mediaProxy.cjs"
       },
       {
         "from": "electron/services",
@@ -206,6 +215,8 @@
   "dependencies": {
     "@fue/ui": "file:vendor/fue-ui-0.1.0-bk.1.tgz",
     "axios": "^1.7.9",
+    "http-proxy-agent": "^7.0.2",
+    "https-proxy-agent": "^7.0.6",
     "node-taglib-sharp": "6.0.3",
     "opencc-js": "1.4.2",
     "postcss": "8.5.6",

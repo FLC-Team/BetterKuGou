@@ -10,6 +10,19 @@ const STARTUP_TIMEOUT = 10_000
 const HEALTH_RETRY_DELAY = 100
 const STOP_TIMEOUT = 5000
 
+/** 只转交当前 API 子进程提供的有界请求失败字段。 */
+function recordRequestFailure(message) {
+  const { level, route, status, code, elapsedMs } = message
+  if (!['warn', 'error'].includes(level) || typeof route !== 'string' || route.length > 96 ||
+      !/^\/[a-z0-9_-]+(?:\/[a-z0-9_-]+)*$/.test(route) || !Number.isInteger(status) || status < 400 || status > 599 ||
+      !Number.isSafeInteger(elapsedMs) || elapsedMs < 0 || elapsedMs > 3_600_000) return
+
+  const fields = { route, status, elapsedMs }
+  if ((Number.isSafeInteger(code) && Math.abs(code) <= 99_999_999) ||
+      (typeof code === 'string' && /^[A-Z][A-Z0-9_]{0,47}$/.test(code))) fields.code = code
+  logger.diagnostic('backend', level, 'kugou-api', 'request.failed', fields)
+}
+
 /** 管理单个本地 API 进程，启动、健康检查和停止共享同一生命周期。 */
 function createBackendService({
   isDev,
@@ -28,6 +41,8 @@ function createBackendService({
   let readinessPromise = Promise.resolve(false)
   let resolveReadiness = null
   let lastStartupError = null
+  let proxyServer = null
+  let proxyModules = null
 
   function resolveBackend() {
     const directory = isDev
@@ -108,6 +123,7 @@ function createBackendService({
           handleFailure(new Error(`Backend HTTP ${response.statusCode}`))
           return
         }
+        if (resolveReadiness) logger.diagnostic('backend', 'info', 'kugou-api', 'backend.started', { status: response.statusCode })
         completeReadiness(true)
         logger.trace('backendService', '✅ 后端连接测试成功，状态码:', response.statusCode)
         onProgress(70, '后端服务就绪', 'backend')
@@ -141,13 +157,11 @@ function createBackendService({
     const { directory, entry } = resolveBackend()
 
     logger.trace('backendService', '🚀 启动后端服务器...')
-    logger.trace('backendService', '📁 后端文件路径:', entry)
-    logger.trace('backendService', '📁 工作目录:', directory)
     logger.trace('backendService', '🔧 环境:', isDev ? '开发环境' : '生产环境')
 
     if (!fs.existsSync(entry) || !fs.existsSync(directory)) {
       const error = new Error(`后端文件不存在: ${entry}`)
-      logger.error('backendService', '❌', error.message)
+      logger.diagnostic('backend', 'error', 'kugou-api', 'backend.startup-failed', { code: 'ENOENT' })
       onProgress(30, '后端启动失败', 'backend')
       onStatus({ status: 'error', error: error.message })
       completeReadiness(false)
@@ -155,6 +169,11 @@ function createBackendService({
     }
 
     const env = { ...process.env, PORT: String(BACKEND_PORT), HOST: 'localhost', BK_BACKEND_PARENT_PID: String(process.pid) }
+    if (proxyServer !== null) env.BK_BACKEND_PROXY = proxyServer
+    if (proxyModules) {
+      env.BK_HTTP_PROXY_AGENT = proxyModules.http
+      env.BK_HTTPS_PROXY_AGENT = proxyModules.https
+    }
     let launchedProcess
     try {
       launchedProcess = utilityProcess.fork(path.resolve(entry), [], {
@@ -164,7 +183,7 @@ function createBackendService({
         serviceName: 'BetterKuGou API'
       })
     } catch (error) {
-      logger.error('backendService', '❌ 启动后端进程失败:', error)
+      logger.diagnostic('backend', 'error', 'kugou-api', 'backend.startup-failed', { code: error.code || 'BACKEND_PROCESS_START_FAILED', error })
       onProgress(30, '后端启动失败', 'backend')
       onStatus({ status: 'error', error: error.message })
       completeReadiness(false)
@@ -173,24 +192,23 @@ function createBackendService({
     backendProcess = launchedProcess
     let waitingForPort = false
     const reportPortConflict = () => {
+      logger.diagnostic('backend', 'warn', 'kugou-api', 'backend.port-conflict', { code: 'EADDRINUSE' })
       completeReadiness(false)
       onProgress(30, '后端端口仍被占用', 'backend')
       onStatus({ status: 'error', code: 'EADDRINUSE', port: BACKEND_PORT, error: `Backend port ${BACKEND_PORT} is still in use` })
     }
 
-    launchedProcess.stdout.on('data', (data) => {
-      if (backendProcess !== launchedProcess || stopPromise) return
-      const message = data.toString().trim()
-      logger.trace('backendService', `📤 [后端输出] ${message}`)
-    })
-
-    launchedProcess.stderr.on('data', (data) => {
-      const message = data.toString().trim()
-      logger.error('backendService', `📥 [后端错误] ${message}`)
-    })
+    // 持续排空管道，仅接收显式诊断消息中的字段。
+    launchedProcess.stdout.on('data', () => {})
+    launchedProcess.stderr.on('data', () => {})
 
     launchedProcess.on('message', message => {
-      if (backendProcess !== launchedProcess || stopPromise || !resolveReadiness) return
+      if (backendProcess !== launchedProcess || stopPromise) return
+      if (message?.type === 'backend:diagnostic') {
+        recordRequestFailure(message)
+        return
+      }
+      if (!resolveReadiness) return
       if (message === 'backend:listening' && listeningProcess !== launchedProcess) {
         listeningProcess = launchedProcess
         onProgress(40, '后端服务已启动', 'backend')
@@ -205,16 +223,16 @@ function createBackendService({
 
     launchedProcess.on('error', (error) => {
       if (backendProcess !== launchedProcess || stopPromise) return
-      logger.error('backendService', '❌ 启动后端进程失败:', error)
+      logger.diagnostic('backend', 'error', 'kugou-api', 'backend.startup-failed', { code: error.code || 'BACKEND_PROCESS_START_FAILED', error })
       completeReadiness(false)
       onStatus({ status: 'error', error: error.message })
     })
 
     launchedProcess.once('exit', (code) => {
-      logger.trace('backendService', `🔚 后端进程退出，退出代码: ${code}`)
-      if (code !== 0 && !isQuitting()) logger.error('backendService', '❌ 后端异常退出')
       if (listeningProcess === launchedProcess) listeningProcess = null
       if (backendProcess === launchedProcess) {
+        const level = code !== 0 && !stopPromise && !isQuitting() ? 'error' : 'info'
+        logger.diagnostic('backend', level, 'kugou-api', 'backend.exited', { exitCode: code })
         backendProcess = null
         completeReadiness(false)
         onStatus({ status: 'disconnected', port: BACKEND_PORT, exitCode: code })
@@ -230,7 +248,7 @@ function createBackendService({
       }
       const error = new Error('Backend startup timed out', { cause: lastStartupError })
       completeReadiness(false)
-      logger.error('backendService', '❌ 后端启动超时:', error)
+      logger.diagnostic('backend', 'error', 'kugou-api', 'backend.startup-failed', { code: 'ETIMEDOUT', error })
       onProgress(30, '后端启动超时', 'backend')
       onStatus({ status: 'error', error: error.message })
     }, STARTUP_TIMEOUT)
@@ -311,6 +329,11 @@ function createBackendService({
 
   return {
     start,
+    configureProxy(server, modules) {
+      proxyServer = server
+      proxyModules = modules
+      if (!stopPromise) backendProcess?.postMessage?.({ type: 'networkProxy', server, modules })
+    },
     stop,
     checkHealth,
     waitUntilReady,

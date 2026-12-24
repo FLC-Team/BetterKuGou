@@ -12,26 +12,27 @@ const release = {
   assets: [{ id: 7, name: 'BetterKuGou-v0.2.0-x64-setup.exe', size: 100, format: 'exe', arch: 'x64', url: 'https://github.com/example/package.exe', digest: 'sha256:placeholder' }]
 }
 
-function fixture({ terminateExits = true, platform = 'win32', arch = 'x64', preferredFormat } = {}) {
+function fixture({ killExits = true, platform = 'win32', arch = 'x64', preferredFormat } = {}) {
   const timers = new Set()
   const workers = []
   const states = []
   const logs = []
   const logger = Object.fromEntries(['trace', 'warn', 'error', 'info'].map(level => [level, (...args) => logs.push({ level, args })]))
   class MockWorker extends EventEmitter {
-    constructor(workerPath, options) {
+    constructor(workerPath, args, options) {
       super()
       this.path = workerPath
+      this.args = args
       this.options = options
       this.commands = []
-      this.terminateCalls = 0
+      this.killCalls = 0
       workers.push(this)
     }
     postMessage(message) { this.commands.push(message) }
-    terminate() {
-      this.terminateCalls++
-      if (terminateExits) this.emit('exit', 1)
-      return Promise.resolve(1)
+    kill() {
+      this.killCalls++
+      if (killExits) this.emit('exit', 1)
+      return true
     }
     result(command, result) { this.emit('message', { id: command.id, type: 'result', result }) }
     fail(command, code = 'NETWORK') { this.emit('message', { id: command.id, type: 'error', error: { code, message: `Failure: ${code}` } }) }
@@ -54,7 +55,8 @@ function fixture({ terminateExits = true, platform = 'win32', arch = 'x64', pref
   const exported = context.module.exports
   const service = exported.createUpdateService({
     workerPath: '/resources/updater/updateWorker.cjs', downloadRoot: '/user-data/updates',
-    currentVersion: '0.1.0', platform, arch, preferredFormat, Worker: MockWorker,
+    currentVersion: '0.1.0', platform, arch, preferredFormat,
+    utilityProcess: { fork: (...args) => new MockWorker(...args) },
     logger, onState: snapshot => states.push(snapshot)
   })
   return {
@@ -93,7 +95,8 @@ test('automatic checks start after ten seconds and unrelated saved settings pres
   f.fire(f.INITIAL_CHECK_DELAY)
   assert.equal(f.service.getState().status, 'checking')
   assert.equal(f.workers.length, 1)
-  assert.equal(f.workers[0].options.workerData.downloadRoot, '/user-data/updates')
+  assert.deepEqual(Array.from(f.workers[0].args), ['/user-data/updates'])
+  assert.equal(f.workers[0].options.serviceName, 'BetterKuGou Updater')
   const command = f.workers[0].last('check')
   assert.equal(command.channel, 'stable')
   assert.equal(command.currentVersion, '0.1.0')
@@ -168,6 +171,8 @@ test('automatic download uses eligible metadata, reports progress and never intr
   f.service.check()
   const worker = f.checked()
   assert.equal(f.service.getState().status, 'downloading')
+  assert.equal(f.service.getState().progress.source, null)
+  assert.equal(f.service.getState().progress.percent, null)
   const command = worker.last('download')
   worker.emit('message', { id: command.id, type: 'progress', progress: { received: 30, total: 100, percent: 30, source: 'github' } })
   assert.equal(f.service.getState().progress.percent, 30)
@@ -198,6 +203,17 @@ test('Linux automatically downloads only a known matching install format and lea
       assert.equal(worker.last('download').asset.id, appImage.id)
     }
   }
+})
+
+test('a new check and a failed check do not repeat a previous update source', () => {
+  const f = fixture()
+  f.service.check()
+  const worker = f.checked()
+  assert.equal(f.service.getState().source, 'proxy')
+  assert.equal(f.service.check().source, null)
+  worker.fail(worker.last('check'), 'UNCONFIRMED_RELEASE')
+  assert.equal(f.service.getState().source, null)
+  assert.equal(f.service.getState().status, 'error')
 })
 
 test('missing matching package does not auto-download and invalid IDs cannot inject a download URL', () => {
@@ -459,18 +475,19 @@ test('stop is shared, clears schedules, rejects verification and ignores all lat
   await stop
   await rejected
   assert.equal(f.timers.size, 0)
-  assert.equal(worker.terminateCalls, 0)
+  assert.equal(worker.killCalls, 0)
   assert.equal(f.service.check().revision, revision)
   await assert.rejects(f.service.getDownloadedFile(), error => error.code === 'UPDATE_STOPPED')
 })
 
-test('stop terminates an unresponsive worker after a bounded grace period', async () => {
-  const f = fixture({ terminateExits: false })
+test('stop terminates an unresponsive updater and bounds the wait for its exit', async () => {
+  const f = fixture({ killExits: false })
   f.service.check()
   const stop = f.service.stop()
   f.fire(f.STOP_TIMEOUT)
+  assert.equal(f.workers[0].killCalls, 1)
+  f.fire(f.STOP_TIMEOUT)
   await stop
-  assert.equal(f.workers[0].terminateCalls, 1)
   assert.equal(f.timers.size, 0)
 })
 

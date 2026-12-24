@@ -206,7 +206,9 @@ function createDownloadEngine({root,defaultDownloadPath,apiBase='http://localhos
 }
 
 if(!isMainThread&&parentPort) {
+  const { configureMediaProxy } = require('./mediaProxy.cjs')
+  configureMediaProxy(workerData.proxyServer, workerData.proxyModules || undefined)
   const engine=createDownloadEngine({...workerData,onState:state=>parentPort.postMessage({type:'state',state}),onAuthExpired:identity=>parentPort.postMessage({type:'authExpired',...identity})});let commands=Promise.resolve()
-  parentPort.on('message',message=>{commands=commands.then(async()=>{try{const result=await engine.dispatch(message.action,message.payload);parentPort.postMessage({id:message.id,type:'result',result});if(message.action==='stop')parentPort.close()}catch(e){parentPort.postMessage({id:message.id,type:'error',error:{code:e.code||'DOWNLOAD_FAILED',message:e.code?e.message:'下载操作失败，请重试'}})}})})
+  parentPort.on('message',message=>{if(message.type==='networkProxy'){configureMediaProxy(message.server,message.modules||workerData.proxyModules||undefined);return}commands=commands.then(async()=>{try{const result=await engine.dispatch(message.action,message.payload);parentPort.postMessage({id:message.id,type:'result',result});if(message.action==='stop')parentPort.close()}catch(e){parentPort.postMessage({id:message.id,type:'error',error:{code:e.code||'DOWNLOAD_FAILED',message:e.code?e.message:'下载操作失败，请重试'}})}})})
 }
 module.exports={createDownloadEngine,safeName,songData,lyricFiles}

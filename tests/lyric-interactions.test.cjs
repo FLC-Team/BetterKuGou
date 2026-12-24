@@ -12,6 +12,8 @@ const directory = path.join(__dirname, '..', 'src', 'components', 'player')
 const AnimatedSlider = loadAnimatedSlider()
 const source = fs.readFileSync(path.join(directory, 'LyricView.js'), 'utf8')
   .replace(/^import[^\n]*\n/gm, '').replace('export default {', 'globalThis.component = {')
+const menuManagerSource = fs.readFileSync(path.join(directory, '../../utils/contextMenuManager.js'), 'utf8')
+  .replace('export default', 'globalThis.menuManager =')
 const template = fs.readFileSync(path.join(directory, 'LyricView.vue'), 'utf8').match(/^<template>([\s\S]*)<\/template>\s*<script/m)[1]
 const words = Array.from({ length: 50 }, (_, index) => {
   const seconds = index * 5
@@ -57,21 +59,13 @@ function environment(options = {}) {
     dispatch(name, event) { [...(listeners.get(name) || [])].forEach(callback => callback(event)) },
     electronAPI: options.browser ? undefined : { writeClipboardText: async text => { clipboard.push(text); return true } }
   }
-  const menuManager = {
-    activeMenuCloser: null,
-    registerMenu(callback) {
-      if (this.activeMenuCloser && this.activeMenuCloser !== callback) this.activeMenuCloser()
-      this.activeMenuCloser = callback
-    },
-    unregisterMenu(callback) { if (this.activeMenuCloser === callback) this.activeMenuCloser = null },
-    closeActiveMenu() { this.activeMenuCloser?.(); this.activeMenuCloser = null }
-  }
-  const settingsStore = { settings: { playback: { showTranslation: true } }, async updateSettings() {} }
+  const menuManager = vm.runInNewContext(menuManagerSource)
+  const settingsStore = vue.reactive({ settings: { playback: { showTranslation: true } }, async updateSettings() {} })
   const document = { body: { style: { overflow: 'auto' } }, activeElement: null }
   const sandbox = {
     window, document, navigator: options.browser ? { clipboard: { writeText: async text => clipboard.push(text) } } : {},
     process: { env: { NODE_ENV: 'test' } }, performance, ContextMenu: { render: () => null }, VolumeControl: { render: () => null }, ArtistLinks: { render: () => null }, ArtworkCover: { render: () => null }, LibraryActions: { render: () => null }, contextMenuManager: menuManager,
-    AnimatedSlider, useSettingsStore: () => settingsStore, repeatAllIcon: '', repeatOneIcon: '', shuffleIcon: '',
+    AnimatedSlider, LyricTimingControl: { render: () => null }, useSettingsStore: () => settingsStore, repeatAllIcon: '', repeatOneIcon: '', shuffleIcon: '',
     logger: Object.fromEntries(['trace', 'debug', 'info', 'error', 'warn'].map(level => [level, (...args) => {
       if (level === 'warn') warnings.push(args)
     }])),
@@ -153,6 +147,251 @@ test('whole-line highlighting still follows time and custom blur keeps the curre
   assert.equal(lyric.getLyricLineStyle(2)['--lyric-line-filter'], `blur(${Number.parseFloat(previousBlur.slice(5)) * 4}px)`)
   settingsStore.settings.fullscreenLyrics.blurEnabled = false
   assert.equal(lyric.getLyricLineStyle(2)['--lyric-line-filter'], 'none')
+})
+
+test('wheel arc controls visible neighbors while keyboard browsing reaches lines outside a short column', async t => {
+  const { lyric, settingsStore } = fixture(t)
+  settingsStore.settings.fullscreenLyrics = { lineAnimation: 'wheel', wheelArcDegrees: 36, position: 'right', alignment: 'center' }
+  lyric.wheelViewport = { width: 700, height: 1000 }
+  lyric.syncPlaybackTime(100, true)
+  const shown = () => Array.from(lyric.parsedLyrics.keys()).filter(index => lyric.getLyricLineStyle(index).opacity > 0)
+
+  assert.deepEqual(shown(), [18, 19, 20, 21, 22])
+  assert.equal(lyric.lyricTypography['--fullscreen-lyric-alignment'], 'left')
+  const previousAngle = Number.parseFloat(lyric.getLyricLineStyle(19)['--bk-lyric-wheel-angle'])
+  const nextAngle = Number.parseFloat(lyric.getLyricLineStyle(21)['--bk-lyric-wheel-angle'])
+  assert.ok(nextAngle > 0 && nextAngle < 18)
+  assert.equal(previousAngle, -nextAngle)
+  assert.equal(lyric.getLyricLineStyle(20)['--bk-lyric-wheel-angle'], '0deg')
+  assert.equal(lyric.getLyricLineStyle(23).visibility, 'visible', 'render an outside row for its fade at the edge')
+  assert.equal(lyric.isLyricLineInteractive(23), false)
+  assert.ok(shown().every(index => lyric.getLyricLineStyle(index).fontSize === 'var(--base-font-size)'))
+  assert.ok(shown().every(index => lyric.getLyricLineStyle(index).fontWeight === 400))
+
+  settingsStore.settings.fullscreenLyrics.wheelArcDegrees = 144
+  assert.deepEqual(shown(), [15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25])
+  assert.equal(lyric.isLyricLineInteractive(23), true)
+  const right = lyric.lyricWheelGeometry
+  assert.ok(right.pivot > 0)
+  assert.equal(right.direction, -1)
+  assert.equal(right.pivot + right.contentWidth / 2, right.radius)
+  settingsStore.settings.fullscreenLyrics.position = 'left'
+  assert.equal(lyric.lyricWheelGeometry.pivot, -right.pivot)
+  assert.equal(lyric.lyricWheelGeometry.direction, -right.direction)
+  assert.equal(lyric.lyricTypography['--fullscreen-lyric-alignment'], 'right')
+  settingsStore.settings.fullscreenLyrics.wheelOpening = 'right'
+  assert.equal(lyric.lyricWheelGeometry.pivot, right.pivot)
+  assert.equal(lyric.lyricWheelContainerStyle['--lyric-wheel-direction'], right.direction)
+  assert.equal(lyric.lyricTypography['--fullscreen-lyric-alignment'], 'left')
+  settingsStore.settings.fullscreenLyrics.position = 'right'
+  settingsStore.settings.fullscreenLyrics.wheelOpening = 'left'
+  assert.equal(lyric.lyricWheelGeometry.pivot, -right.pivot)
+  assert.equal(lyric.lyricWheelGeometry.direction, -right.direction)
+  assert.equal(lyric.lyricTypography['--fullscreen-lyric-alignment'], 'right')
+  assert.deepEqual(shown(), [15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25])
+  settingsStore.settings.fullscreenLyrics.lineSpacing = 0
+  assert.ok(lyric.lyricLineHeight < right.pitch, 'smaller line gaps still reduce the distance between lyrics')
+
+  lyric.wheelViewport = { width: 360, height: 100 }
+  assert.deepEqual(shown(), [20])
+  assert.equal(lyric.isLyricLineInteractive(19), false)
+  assert.equal(lyric.isLyricLineInteractive(20), true)
+  lyric.beginLyricBrowsing()
+  lyric.setBrowsePosition(20.5)
+  assert.deepEqual(shown(), [20, 21], 'the closest pair fades through the middle of a one-row viewport')
+  assert.equal(lyric.isLyricLineInteractive(21), true)
+  lyric.setBrowsePosition(20)
+  const arrow = pointer({ type: 'keydown' })
+  let focused = false
+  lyric.lyricLineRefs[21] = { focus() { focused = true } }
+  lyric.browseLyricWheelByKey(20, 1, arrow, lyric.lyricContentKey)
+  await Promise.resolve()
+  assert.equal(arrow.prevented, true)
+  assert.deepEqual(shown(), [21])
+  assert.equal(focused, true)
+  settingsStore.settings.fullscreenLyrics.lineAnimation = 'scroll'
+  assert.equal(lyric.lyricTypography['--fullscreen-lyric-alignment'], 'center')
+})
+
+test('wheel keeps a single pivot and equal angular steps for fractional positions and different captions', t => {
+  const { lyric, settingsStore } = fixture(t)
+  settingsStore.settings.fullscreenLyrics = { lineAnimation: 'wheel', wheelOpening: 'left', wheelArcDegrees: 54 }
+  lyric.wheelViewport = { width: 720, height: 820 }
+  lyric.wheelContent = { width: 235, translationHeight: 20 }
+  lyric.showTranslation = lyric.hasTranslation = true
+  lyric.parsedLyrics[21].translation = 'A translation'
+  lyric.syncPlaybackTime(100, true)
+  const geometry = lyric.lyricWheelGeometry
+  assert.equal(geometry.caption, 31)
+  assert.equal(geometry.contentWidth, 235)
+  assert.equal(lyric.lyricWheelContainerStyle['--lyric-wheel-pivot'], geometry.pivot + 'px')
+  lyric.beginLyricBrowsing()
+  lyric.setBrowsePosition(20.375)
+  const angles = [19, 20, 21].map(i => Number.parseFloat(lyric.getLyricLineStyle(i)['--bk-lyric-wheel-angle']))
+  assert.equal(angles[1] - angles[0], geometry.step)
+  assert.equal(angles[2] - angles[1], geometry.step)
+  assert.equal(lyric.lyricWheelGeometry.pivot, geometry.pivot)
+  lyric.wheelContent = { width: 3000, translationHeight: 40 }
+  assert.ok(lyric.lyricWheelGeometry.contentWidth < lyric.wheelViewport.width * 0.8)
+  assert.equal(lyric.lyricWheelGeometry.caption, 51)
+  lyric.showTranslation = false
+  assert.equal(lyric.lyricWheelGeometry.caption, 0)
+})
+
+test('wheel spacing remains adjustable across every step on a tall viewport and keeps the same arc', t => {
+  const { lyric, settingsStore } = fixture(t)
+  const prefs = settingsStore.settings.fullscreenLyrics = { lineAnimation: 'wheel', wheelArcDegrees: 54, lineSpacing: 12 }
+  lyric.wheelViewport = { width: 720, height: 920 }
+  lyric.wheelContent = { width: 235 }
+  let previous = 0
+  for (let spacing = 100; spacing <= 150; spacing += 5) {
+    prefs.wheelSpacingPercent = spacing
+    const { radius, step, maxDistance } = lyric.lyricWheelGeometry
+    assert.ok(radius > previous, 'radius should increase at ' + spacing + '%')
+    assert.equal(2 * step * maxDistance, 54)
+    previous = radius
+  }
+  prefs.lineSpacing = 0
+  assert.ok(lyric.lyricWheelGeometry.radius < previous)
+})
+
+test('wheel dragging takes over the displayed angle midway through a transition and follows the pointer arc', t => {
+  const { lyric, settingsStore, window, emitted } = fixture(t)
+  settingsStore.settings.fullscreenLyrics = { lineAnimation: 'wheel', wheelOpening: 'left', wheelArcDegrees: 54 }
+  lyric.wheelViewport = { width: 700, height: 820 }
+  lyric.syncPlaybackTime(99.9, true)
+  lyric.syncPlaybackTime(100.01)
+  const { pivot, step } = lyric.lyricWheelGeometry
+  const event = pointer({ clientX: 350, clientY: 410 })
+  event.currentTarget.getBoundingClientRect = () => ({ left: 0, top: 0, width: 700, height: 820 })
+  let reads = 0
+  lyric.lyricLineRefs[20] = {}
+  window.getComputedStyle = () => ({ getPropertyValue: () => { reads++; return step / 2 + 'deg' } })
+  lyric.startLyricPointer(event, lyric.lyricContentKey)
+  for (const dy of [12, 36]) {
+    lyric.moveLyricPointer(pointer({ clientX: 350, clientY: 410 + dy }))
+    const expected = 19.5 - Math.atan2(dy, -pivot) * 180 / Math.PI / step
+    assert.ok(Math.abs(lyric.browsePosition - expected) < 1e-6)
+    assert.equal(lyric.getLyricLineStyle(20).transition, 'none')
+  }
+  assert.equal(reads, 1)
+  assert.deepEqual(emitted, [])
+})
+
+test('wheel pace drives angle, blur and opacity together and short lines finish before the next lyric', t => {
+  const { lyric, settingsStore } = fixture(t)
+  const prefs = settingsStore.settings.fullscreenLyrics = { lineAnimation: 'wheel' }
+  for (const [pace, duration] of [[undefined, 0.32], ['brisk', 0.32], ['soft', 0.44], ['old', 0.45]]) {
+    prefs.wheelPace = pace
+    lyric.syncPlaybackTime(74.9, true)
+    lyric.syncPlaybackTime(75.01)
+    assert.equal(lyric.lineTransitionDuration, duration)
+    const { transition } = lyric.getLyricLineStyle(15)
+    for (const property of ['--bk-lyric-wheel-angle', 'filter', 'opacity']) {
+      assert.ok(transition.includes(property + ' ' + duration + 's ' + lyric.wheelPace.easing))
+    }
+  }
+  lyric.parsedLyrics[16].time = 75.31
+  lyric.syncPlaybackTime(74.9, true)
+  lyric.syncPlaybackTime(75.01)
+  assert.ok(Math.abs(lyric.lineTransitionDuration - 0.186) < 1e-6)
+})
+
+test('wheel follows a natural adjacent line, holds its angle within the line and jumps directly during seeking', t => {
+  const { lyric, settingsStore, emitted } = fixture(t)
+  settingsStore.settings.fullscreenLyrics = { lineAnimation: 'wheel', wheelPace: 'old' }
+  lyric.syncPlaybackTime(74.9, true)
+  assert.ok(Number.parseFloat(lyric.getLyricLineStyle(15)['--bk-lyric-wheel-angle']) > 0)
+
+  lyric.syncPlaybackTime(75.01)
+  const current = lyric.getLyricLineStyle(15)
+  assert.equal(current['--bk-lyric-wheel-angle'], '0deg')
+  assert.match(current.transition, /--bk-lyric-wheel-angle 0\.45s/)
+  lyric.syncPlaybackTime(75.5)
+  assert.equal(lyric.getLyricLineStyle(15)['--bk-lyric-wheel-angle'], '0deg')
+
+  lyric.previewSeek({ target: { value: '95' } })
+  assert.doesNotMatch(lyric.getLyricLineStyle(19).transition, /--bk-lyric-wheel-angle/)
+  assert.equal(lyric.getLyricLineStyle(19)['--bk-lyric-wheel-angle'], '0deg')
+  assert.deepEqual(emitted, [])
+  lyric.cancelSeek()
+  lyric.syncPlaybackTime(95, true)
+  wheel(lyric, lyric.lyricLineHeight)
+  assert.equal(lyric.getLyricLineStyle(20)['--bk-lyric-wheel-angle'], '0deg')
+  doubleClickLyric(lyric, 20)
+  assert.deepEqual(emitted, [{ name: 'seek', value: 100 }])
+  assert.doesNotMatch(lyric.getLyricLineStyle(20).transition, /--bk-lyric-wheel-angle/)
+})
+
+test('wheel keeps the bridge on the same arc as the lyrics while browsing', t => {
+  const { lyric, settingsStore } = fixture(t)
+  settingsStore.settings.fullscreenLyrics = { lineAnimation: 'wheel' }
+  lyric.lyrics = '[00:00.00]first\n[00:50.00]next\n[00:55.00]last'
+  lyric.parseLyrics(lyric.lyrics)
+  lyric.syncPlaybackTime(45, true)
+  assert.equal(lyric.bridgeIndicatorStyle['--bk-lyric-wheel-angle'], '0deg')
+  const previousAngle = lyric.getLyricLineStyle(0)['--bk-lyric-wheel-angle']
+  assert.ok(Number.parseFloat(previousAngle) < 0)
+  assert.equal(Number.parseFloat(lyric.getLyricLineStyle(1)['--bk-lyric-wheel-angle']), -Number.parseFloat(previousAngle))
+  wheel(lyric, lyric.lyricLineHeight)
+  assert.equal(lyric.bridgeIndicatorStyle['--bk-lyric-wheel-angle'], previousAngle)
+  assert.equal(lyric.getLyricLineStyle(1)['--bk-lyric-wheel-angle'], '0deg')
+})
+
+test('fullscreen playback controls hide only after an uninterrupted idle period', async t => {
+  const { lyric, time, settingsStore, document, window, menuManager, listeners } = fixture(t)
+  const playButton = { focus() { document.activeElement = playButton } }
+  lyric.$refs.playbackPanel = { contains: target => target === playButton }
+  time.advance(4000)
+  assert.equal(lyric.playbackControlsHidden, false, 'legacy controls remain visible')
+
+  settingsStore.settings.fullscreenLyrics = { autoHideControls: true }
+  lyric.syncPlaybackControlsAutoHide()
+  time.advance(2999)
+  assert.equal(lyric.playbackControlsHidden, false)
+  time.advance(1)
+  assert.equal(lyric.playbackControlsHidden, true)
+
+  lyric.revealPlaybackControls({ type: 'keydown' })
+  playButton.focus()
+  assert.equal(document.activeElement, playButton)
+  time.advance(5000)
+  assert.equal(lyric.playbackControlsHidden, false, 'focused controls stay available')
+  document.activeElement = null
+  lyric.handlePlaybackControlsFocusout()
+  await lyric.$nextTick()
+
+  lyric.setPlaybackControlsHover({ pointerType: 'mouse' }, true)
+  time.advance(5000)
+  assert.equal(lyric.playbackControlsHidden, false, 'hover protects the panel')
+  lyric.setPlaybackControlsHover({ pointerType: 'mouse' }, false)
+  lyric.lockPlaybackControlPointer(pointer({ pointerId: 5 }))
+  window.dispatch('pointerup', { type: 'pointerup', pointerId: 7 })
+  time.advance(5000)
+  assert.equal(lyric.playbackControlsHidden, false, 'drag stays active when released outside by a different pointer')
+  window.dispatch('pointercancel', { type: 'pointercancel', pointerId: 5 })
+
+  const closeMenu = () => menuManager.unregisterMenu(closeMenu)
+  menuManager.registerMenu(closeMenu)
+  time.advance(5000)
+  assert.equal(lyric.playbackControlsHidden, false, 'a teleported menu suspends hiding')
+  menuManager.closeActiveMenu()
+  time.advance(2999)
+  assert.equal(lyric.playbackControlsHidden, false)
+  time.advance(1)
+  assert.equal(lyric.playbackControlsHidden, true)
+
+  lyric.revealPlaybackControls({ type: 'pointermove', pointerType: 'touch' })
+  assert.equal(lyric.playbackControlsHidden, true, 'a touch gesture from the backdrop waits for its click')
+  lyric.revealPlaybackControls({ type: 'pointermove', pointerType: 'mouse' })
+  assert.equal(lyric.playbackControlsHidden, false)
+  settingsStore.settings.fullscreenLyrics.showControls = false
+  lyric.syncPlaybackControlsAutoHide()
+  time.advance(5000)
+  assert.equal(lyric.playbackControlsHidden, false)
+  assert.equal(menuManager.activeMenuListeners.size, 0)
+  assert.equal(listeners.get('pointerup').size, 0)
+  assert.equal(listeners.get('pointercancel').size, 0)
 })
 
 test('dragging starts only beyond six pixels and cannot supply either click of a double-click seek', t => {
@@ -424,7 +663,8 @@ test('the production template exposes keyboard seek, the return button, copy fee
   const transition = { setup(_props, { slots }) { return () => slots.default?.() } }
   const render = new Function('Vue', compile(template, { mode: 'function' }).code)({ ...vue, Transition: transition })
   function node(type, text = '') {
-    return { type, text, parent: null, children: [], props: {}, style: {}, clientHeight: 500,
+    return { type, text, parent: null, children: [], props: {}, style: { setProperty(name, value) { this[name] = value } },
+      clientHeight: 500, offsetHeight: 96,
       focus() {}, contains: () => false, querySelector: () => null, querySelectorAll: () => [],
       setAttribute(name, value) { this.props[name] = value }
     }
@@ -449,6 +689,7 @@ test('the production template exposes keyboard seek, the return button, copy fee
   const searches = []
   const qualities = []
   let qualityRetries = 0
+  let lyricCloses = 0
   const container = node('root')
   let lyric
   const component = { ...env.component, render }
@@ -456,6 +697,7 @@ test('the production template exposes keyboard seek, the return button, copy fee
     ref: value => { lyric = value },
     visible: true, lyricsInteractive: true, lyrics: '[00:00.00]first\n[00:10.00]second', duration: 20,
     song: { hash: 'A', name: 'song A' }, onSeek: value => seeks.push(value), onSearch: value => searches.push(value),
+    onClose: () => lyricCloses++,
     qualityOptions: [
       { value: '128', label: '标准 128 kbps', name: '标准', detail: '128 kbps', shortLabel: '128K' },
       { value: '320', label: '高品 320 kbps', name: '高品', detail: '320 kbps', shortLabel: '320K' }
@@ -529,6 +771,53 @@ test('the production template exposes keyboard seek, the return button, copy fee
   }
   assert.equal(qualityRetries, 1)
   assert.equal(translationRetries, 1)
+
+  env.settingsStore.settings.fullscreenLyrics = { showControls: true, controlsLayout: 'compact', autoHideControls: true }
+  await vue.nextTick()
+  await vue.nextTick()
+  const panel = all().find(element => element.props.class?.includes?.('playback-panel is-compact'))
+  const view = all().find(element => element.props.role === 'dialog')
+  const albumSection = all().find(element => element.props.class === 'album-section')
+  assert.ok(panel)
+  assert.equal(albumSection.style['--lyric-playback-controls-height'], '96px')
+  assert.equal(all().some(element => element.props['aria-label'] === '歌曲进度'), true)
+  assert.equal(all().some(element => element.props['aria-label'] === '上一首'), true)
+  assert.equal(all().some(element => element.props['aria-label'] === '播放'), true)
+  assert.equal(all().some(element => element.props['aria-label'] === '下一首'), true)
+  assert.equal(all().some(element => element.props.class?.includes?.('lyric-tools')), false)
+  env.time.advance(3000)
+  await vue.nextTick()
+  assert.equal(panel.props.inert, true)
+  assert.equal(panel.props['aria-hidden'], true)
+  assert.equal(albumSection.props.class, 'album-section are-controls-hidden')
+  assert.equal(all().some(element => element.type === 'button' && text(element).includes('显示播放控件')), false)
+  view.props.onPointermove(pointer({ type: 'pointermove', pointerType: 'mouse' }))
+  await vue.nextTick()
+  assert.equal(panel.props.inert, false)
+  assert.equal(panel.props['aria-hidden'], null)
+  assert.equal(albumSection.props.class, 'album-section')
+  env.time.advance(3000)
+  await vue.nextTick()
+  view.props.onKeydownCapture(pointer({ type: 'keydown', key: 'Tab' }))
+  await vue.nextTick()
+  assert.equal(panel.props.inert, false)
+  env.time.advance(3000)
+  await vue.nextTick()
+  view.props.onClick(pointer({ type: 'click', pointerType: 'touch' }))
+  await vue.nextTick()
+  assert.equal(lyricCloses, 0)
+  assert.equal(panel.props.inert, false)
+  env.time.advance(3000)
+  await vue.nextTick()
+  const content = all().find(element => element.props.class === 'lyric-container')
+  content.props.onPointerdownCapture(pointer({ pointerType: 'touch' }))
+  await vue.nextTick()
+  assert.equal(panel.props.inert, false)
+  view.props.onClick(pointer({ type: 'click', pointerType: 'mouse' }))
+  assert.equal(lyricCloses, 1)
+  env.settingsStore.settings.fullscreenLyrics.showControls = false
+  await vue.nextTick()
+  assert.equal(all().some(element => element.props.class?.includes?.('playback-panel')), false)
   unmount()
   assert.equal(notices.entries.length, 0, 'unmount closes every lyric-owned notification')
 })

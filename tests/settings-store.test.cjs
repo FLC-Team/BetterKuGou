@@ -2,14 +2,22 @@ const test = require('node:test')
 const assert = require('node:assert/strict')
 const fs = require('node:fs')
 const path = require('node:path')
+const { createRequire } = require('node:module')
 const vm = require('node:vm')
+const requireFromSettings = createRequire(path.join(__dirname, '../electron/settingsStore.js'))
 
 function createStore() {
   const files = new Map()
+  const links = new Map()
   const settingsPath = path.join('/user-data', 'settings.json')
   files.set(settingsPath, '{}')
   let writeHook = async () => {}
   const fileSystem = {
+    async stat(file) {
+      const index = [...files.keys()].indexOf(links.get(file) ?? file)
+      if (index === -1) throw Object.assign(new Error('Missing file'), { code: 'ENOENT' })
+      return { dev: 1n, ino: BigInt(index + 1) }
+    },
     async readFile(file) {
       if (!files.has(file)) throw Object.assign(new Error('Missing file'), { code: 'ENOENT' })
       return files.get(file)
@@ -36,19 +44,87 @@ function createStore() {
       if (name === 'fs') return { promises: fileSystem }
       if (name === './logger') return { warn() {}, error() {} }
       if (name === './autoLaunch') return { isAutoLaunchSupported: () => false }
-      if (name === './audioEffectsConfig.cjs') return require('../electron/audioEffectsConfig.cjs')
-      return require(name)
+      return requireFromSettings(name)
     }
   }
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../electron/settingsStore.js'), 'utf8'), context)
   return {
     store: context.module.exports,
     files,
+    links,
     settingsPath,
     setWriteHook(hook) { writeHook = hook },
     app: { getPath: (key) => key === 'userData' ? '/user-data' : '/downloads' }
   }
 }
+
+test('settings backups omit playback snapshots and cache locations while preserving preferences', async () => {
+  const { store, files, app } = createStore()
+  await store.initSettingsStore(app)
+  const offlineCachePath = path.resolve('offline-cache-fixture')
+  const cachePath = path.resolve('cache-fixture')
+  const session = { playlist: [{ name: 'Synthetic track', hash: 'example' }],
+    currentSong: { name: 'Synthetic track', hash: 'example' }, playbackState: { currentTime: 8 } }
+  const audioOutput = { deviceId: 'shared-fixture', exclusiveDeviceId: 'exclusive-fixture', exclusive: true }
+  await store.setOfflineCacheDirectory(offlineCachePath)
+  await store.setSettings({ session, download: { cachePath, cacheSizeIndex: 4, concurrentDownloads: 2 },
+    playback: { audioOutput }, shortcuts: { keys: { playPause: 'Ctrl+P' } }, custom: { theme: 'light' } })
+  await store.setSettings({ software: { telemetryEnabled: true } }, { allowTelemetryChange: true })
+
+  const target = path.resolve('preferences-backup.json')
+  await store.exportSettings(target)
+  const backup = JSON.parse(files.get(target))
+  assert.equal(Object.hasOwn(backup, 'session'), false)
+  assert.equal(Object.hasOwn(backup.playback, 'audioOutput'), false)
+  assert.equal(Object.hasOwn(backup.download, 'cachePath'), false)
+  assert.equal(Object.hasOwn(backup.download, 'offlineCachePath'), false)
+  assert.equal(Object.hasOwn(backup.software, 'telemetryEnabled'), false)
+  assert.equal(backup.custom.theme, 'light')
+  assert.equal(backup.shortcuts.keys.playPause, 'Ctrl+P')
+  assert.equal(backup.download.cacheSizeIndex, 4)
+  assert.equal(backup.download.concurrentDownloads, 2)
+  assert.equal(store.getSettings().session.playbackState.currentTime, 8)
+
+  const [, imported] = await Promise.all([
+    store.setSettings({ session: { playbackState: { currentTime: 42 } }, custom: { theme: 'dark' } }),
+    store.importSettings(target)
+  ])
+  assert.deepEqual(imported.session.playlist, session.playlist)
+  assert.deepEqual(imported.session.currentSong, session.currentSong)
+  assert.equal(imported.session.playbackState.currentTime, 42)
+  assert.equal(imported.custom.theme, 'light')
+  assert.equal(imported.download.cachePath, cachePath)
+  assert.equal(imported.download.offlineCachePath, offlineCachePath)
+  assert.deepEqual(imported.playback.audioOutput, audioOutput)
+  assert.equal(imported.software.telemetryEnabled, true)
+})
+
+test('legacy backups still import their explicit session and keep the current cache locations', async () => {
+  const { store, files, app } = createStore()
+  await store.initSettingsStore(app)
+  const cachePath = store.getSettings().download.cachePath
+  const target = path.resolve('legacy-backup.json')
+  files.set(target, JSON.stringify({ session: { playbackState: { currentTime: 12 } },
+    download: { cachePath: '/old-cache', offlineCachePath: '/old-offline-cache' }, playback: { quality: '320' } }))
+  const imported = await store.importSettings(target)
+  assert.equal(imported.session.playbackState.currentTime, 12)
+  assert.equal(imported.download.cachePath, cachePath)
+  assert.equal(imported.download.offlineCachePath, '')
+  assert.equal(imported.playback.quality, '320')
+})
+
+test('export refuses the live settings path and aliases without changing the stored session', async () => {
+  const { store, files, links, settingsPath, app } = createStore()
+  await store.initSettingsStore(app)
+  await store.setSettings({ session: { playbackState: { currentTime: 42 } } })
+  const before = files.get(settingsPath)
+  const alias = path.resolve('settings-link.json')
+  links.set(alias, settingsPath)
+  await assert.rejects(store.exportSettings(settingsPath), /不能覆盖应用正在使用的设置文件/)
+  await assert.rejects(store.exportSettings(alias), /不能覆盖应用正在使用的设置文件/)
+  assert.equal(files.get(settingsPath), before)
+  assert.equal(JSON.parse(before).session.playbackState.currentTime, 42)
+})
 
 test('window close preferences prompt for old settings and preserve remembered choices across saves and restarts', async () => {
   for (const legacyAction of [undefined, false, true]) {
@@ -264,6 +340,13 @@ test('fullscreen appearance migrates, validates imports and keeps the two image 
   assert.equal(defaults.alignment, 'center')
   assert.equal(defaults.karaokeEnabled, true)
   assert.equal(defaults.backgroundMode, 'frosted')
+  assert.equal(defaults.controlsLayout, 'full')
+  assert.equal(defaults.autoHideControls, false)
+  assert.equal(defaults.lineAnimation, 'scroll')
+  assert.equal(defaults.wheelOpening, null)
+  assert.equal(defaults.wheelArcDegrees, 54)
+  assert.equal(defaults.wheelPace, 'brisk')
+  assert.equal(defaults.wheelSpacingPercent, 120)
 
   const mainImage = 'a'.repeat(64)
   const lyricImage = 'b'.repeat(64)
@@ -275,8 +358,21 @@ test('fullscreen appearance migrates, validates imports and keeps the two image 
   assert.equal(persisted.custom.backgroundImage, mainImage)
   assert.deepEqual(persisted.fullscreenLyrics, { ...defaults, showControls: false, fontFamily: 'Microsoft YaHei', alignment: 'left',
     backgroundMode: 'custom', backgroundImage: lyricImage, blurEnabled: false, blurPercent: 79 })
+  await store.setSettings({ fullscreenLyrics: { showControls: true, controlsLayout: 'compact', autoHideControls: true } })
+  assert.deepEqual(JSON.parse(files.get(settingsPath)).fullscreenLyrics,
+    { ...persisted.fullscreenLyrics, showControls: true, controlsLayout: 'compact', autoHideControls: true })
+  await store.setSettings({ fullscreenLyrics: { lineAnimation: 'wheel', position: 'left', wheelOpening: 'right', wheelArcDegrees: 122 } })
+  await store.setSettings({ fullscreenLyrics: { lineAnimation: 'scroll' } })
+  const savedWheel = JSON.parse(files.get(settingsPath)).fullscreenLyrics
+  assert.equal(savedWheel.wheelArcDegrees, 120)
+  assert.equal(savedWheel.wheelOpening, 'right')
+  assert.equal(savedWheel.position, 'left')
+  await store.setSettings({ fullscreenLyrics: { lineAnimation: 'wheel' } })
+  assert.equal(JSON.parse(files.get(settingsPath)).fullscreenLyrics.lineAnimation, 'wheel')
 
   const invalid = { fontSize: 500, lineSpacing: -1, blurPercent: '90', karaokeEnabled: 'false', backgroundMode: 'other',
+    controlsLayout: 'unknown', autoHideControls: 'true', lineAnimation: 'unknown', wheelOpening: 'outside', wheelArcDegrees: '36',
+    wheelPace: 'unknown', wheelSpacingPercent: '130',
     backgroundMotion: 'quicksand', backgroundImage: 'file:///wallpaper.webp', alignment: 'justify' }
   await store.overwriteSettings({ custom: { backgroundImage: '../../wallpaper.webp' }, fullscreenLyrics: invalid })
   const settings = store.getSettings()
@@ -288,6 +384,42 @@ test('fullscreen appearance migrates, validates imports and keeps the two image 
   const end = renderer.indexOf('const baseDefaultSettings', start)
   const normalize = vm.runInNewContext(renderer.slice(start, end) + '\nnormalizeFullscreenLyrics')
   assert.deepEqual(JSON.parse(JSON.stringify(normalize(invalid))), settings.fullscreenLyrics)
+  assert.equal(normalize({ wheelOpening: 'left', position: 'right' }).wheelOpening, 'left')
+  for (const [degrees, expected] of [[12, 36], [200, 144], [38, 36]]) {
+    await store.setSettings({ fullscreenLyrics: { lineAnimation: 'wheel', wheelArcDegrees: degrees } })
+    assert.equal(store.getSettings().fullscreenLyrics.wheelArcDegrees, expected)
+    assert.equal(normalize({ lineAnimation: 'wheel', wheelArcDegrees: degrees }).wheelArcDegrees, expected)
+  }
+  for (const [value, expected] of [[90, 100], [153, 150], [133, 135], [122, 120]]) {
+    await store.setSettings({ fullscreenLyrics: { wheelSpacingPercent: value } })
+    assert.equal(store.getSettings().fullscreenLyrics.wheelSpacingPercent, expected)
+    assert.equal(normalize({ wheelSpacingPercent: value }).wheelSpacingPercent, expected)
+  }
+  for (const wheelPace of ['old', 'soft', 'brisk']) {
+    await store.setSettings({ fullscreenLyrics: { wheelPace } })
+    assert.equal(store.getSettings().fullscreenLyrics.wheelPace, wheelPace)
+    assert.equal(normalize({ wheelPace }).wheelPace, wheelPace)
+  }
+})
+
+test('wheel settings preserve old appearance and restore independent spacing and pace from a backup', async () => {
+  const { store, app, files, settingsPath } = createStore()
+  const legacy = { lineAnimation: 'wheel', wheelOpening: 'left', wheelArcDegrees: 84, lineSpacing: 16, blurPercent: 70 }
+  files.set(settingsPath, JSON.stringify({ fullscreenLyrics: legacy }))
+  await store.initSettingsStore(app)
+  const expected = { ...store.getDefaultSettings().fullscreenLyrics, ...legacy, wheelPace: 'brisk', wheelSpacingPercent: 120 }
+  assert.deepEqual(store.getSettings().fullscreenLyrics, expected)
+  const choices = { wheelPace: 'soft', wheelSpacingPercent: 135 }
+  await store.setSettings({ fullscreenLyrics: choices })
+  await store.setSettings({ fullscreenLyrics: { lineAnimation: 'scroll' } })
+  const target = path.resolve('wheel-preferences.json')
+  await store.exportSettings(target)
+  await store.overwriteSettings({})
+  await store.importSettings(target)
+  const reopened = createStore()
+  reopened.files.set(reopened.settingsPath, files.get(settingsPath))
+  await reopened.store.initSettingsStore(reopened.app)
+  assert.deepEqual(reopened.store.getSettings().fullscreenLyrics, { ...expected, ...choices, lineAnimation: 'scroll' })
 })
 
 test('desktop lyric preferences supplement old settings and reject invalid display values', async () => {
@@ -571,6 +703,23 @@ test('update preferences fill old settings, preserve explicit choices and discar
     await store.overwriteSettings({ software })
     assert.deepEqual(read(), defaults)
   }
+})
+
+test('update mirror approval only persists from its dedicated transaction and never travels with a backup', async () => {
+  const fixture = createStore()
+  const { store } = fixture
+  await store.initSettingsStore(fixture.app)
+  const url = 'https://accelerator.example.org/forward/'
+  const mirror = { url, enabled: true }
+  await store.setSettings({ software: { updates: { mirror } } })
+  assert.equal(store.getSettings().software.updates.mirror, undefined)
+  await store.setUpdateMirror(mirror)
+  assert.deepEqual(JSON.parse(JSON.stringify(store.getSettings().software.updates.mirror)), mirror)
+  await store.setSettings({ software: { updates: { mirror: { url: 'https://wrong.example.org/', enabled: true } } } })
+  assert.equal(store.getSettings().software.updates.mirror.url, url)
+  await store.setSettings({ software: { updates: { mirror } } }, { merge: false, fromBackup: true })
+  assert.equal(store.getSettings().software.updates.mirror.enabled, false)
+  await assert.rejects(store.setUpdateMirror({ url: 'http://localhost', enabled: true }))
 })
 
 test('failed update preference saves do not publish a new automatic-download policy', async () => {

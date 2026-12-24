@@ -5,19 +5,53 @@ const path = require('node:path')
 const vm = require('node:vm')
 const { EventEmitter } = require('node:events')
 
-function loadBridge() {
+function loadBridge({ settings, onReady } = {}) {
   const exposed = {}
   const ipc = new EventEmitter()
   const sent = []
   const invoked = []
   ipc.send = (...args) => sent.push(args)
-  ipc.invoke = async (...args) => { invoked.push(args); return true }
+  ipc.invoke = async (...args) => { invoked.push(args); return args[0] === 'settings:get' ? settings : true }
+  const attributes = new Set()
+  const styles = []
+  const events = {}
+  const window = onReady ? { addEventListener: (event, listener) => { events[event] = listener } } : {}
+  const document = onReady ? { documentElement: { toggleAttribute(name, active) { if (active) attributes.add(name); else attributes.delete(name) } } } : undefined
   vm.runInNewContext(fs.readFileSync(path.join(__dirname, '../electron/preload.js'), 'utf8'), {
-    require: () => ({ ipcRenderer: ipc, contextBridge: { exposeInMainWorld: (name, value) => { exposed[name] = value } } }),
-    window: {}, console
+    require: () => ({ ipcRenderer: ipc, webFrame: { insertCSS: (...args) => styles.push(args) },
+      contextBridge: { exposeInMainWorld: (name, value) => { exposed[name] = value } } }),
+    window, document, process: { isMainFrame: true }, console
   })
-  return { exposed, ipc, sent, invoked }
+  return { exposed, ipc, sent, invoked, attributes, styles, events }
 }
+
+test('cursor preference applies at window load and a newer broadcast wins over an old read', async () => {
+  let resolveSettings
+  const settings = new Promise(resolve => { resolveSettings = resolve })
+  const { ipc, attributes, styles, events } = loadBridge({ onReady: true, settings })
+  events.DOMContentLoaded()
+  assert.equal(styles[0][1].cssOrigin, 'user')
+  assert.match(styles[0][0], /cursor: default !important/)
+  const attribute = 'data-bk-default-cursor'
+  assert.equal(attributes.has(attribute), false)
+  ipc.emit('settings:updated', {}, { custom: { disableDynamicCursor: true } })
+  resolveSettings({ custom: { disableDynamicCursor: false } })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.equal(attributes.has(attribute), true)
+  ipc.emit('settings:updated', {}, { custom: { disableDynamicCursor: false } })
+  assert.equal(attributes.has(attribute), false)
+})
+
+test('diagnostic export exposes only supported scopes and never passes an output path', async () => {
+  const { exposed, invoked } = loadBridge()
+  const { logs } = exposed.electronAPI
+  assert.equal((await logs.export('C:/private.log')).status, 'unavailable')
+  assert.equal((await logs.export({ scope: 'current', path: 'C:/private.log' })).status, 'unavailable')
+  await logs.getStatus()
+  await logs.export('current', 'C:/private.log')
+  await logs.export('previous')
+  assert.deepEqual(invoked, [['logger:status'], ['logger:export', 'current'], ['logger:export', 'previous']])
+})
 
 test('lyric overlay visibility is a fixed boolean report and native runtime subscriptions release without leaking IPC events', () => {
   const { exposed, sent, ipc } = loadBridge()

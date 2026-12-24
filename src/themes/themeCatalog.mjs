@@ -20,6 +20,9 @@ export function createThemeCatalog(defaultDark, defaultLight) {
   const forbiddenKeys = new Set(['__proto__', 'constructor', 'prototype'])
   const supportedFunctions = new Set(['rgb', 'rgba', 'hsl', 'hsla', 'var', 'linear-gradient', 'radial-gradient', 'color-mix', 'cubic-bezier', 'invert', 'brightness', 'contrast', 'saturate', 'grayscale', 'sepia', 'hue-rotate', 'opacity'])
 
+  const fontFamily = /"[^"]+"|'[^']+'|[\p{L}\p{M}\p{N}-](?:[\p{L}\p{M}\p{N} -]*[\p{L}\p{M}\p{N}-])?/u.source
+  const fontFamilies = new RegExp(`^(?:${fontFamily})(?:\\s*,\\s*(?:${fontFamily}))*$`, 'u')
+
   function isRecord(value) {
     return value !== null && typeof value === 'object' && !Array.isArray(value)
   }
@@ -61,6 +64,11 @@ export function createThemeCatalog(defaultDark, defaultLight) {
       throw new Error(`主题变量格式错误：${name}`)
     }
     const clean = value.trim()
+    // Quoted family names may contain punctuation, but this grammar excludes functions and declarations.
+    if (name === '--font-family') {
+      if (!fontFamilies.test(clean)) throw new Error('主题字体格式错误')
+      return clean
+    }
     if (/url|expression|image-set|javascript|https?:|data:/i.test(clean)) throw new Error(`主题变量不能引用外部资源：${name}`)
     let balance = 0
     for (const char of clean) {
@@ -86,8 +94,6 @@ export function createThemeCatalog(defaultDark, defaultLight) {
       const pixelValue = match ? Number(match[1]) * (match[2] === 'px' ? 1 : 16) : NaN
       const maximum = name === '--radius-full' ? 9999 : property === 'font-size' ? 64 : 120
       if (!match || pixelValue > maximum || (property === 'font-size' && pixelValue < 8)) throw new Error(`主题尺寸超出范围：${name}`)
-    } else if (property === 'font-family') {
-      if (!/^[\p{L}\p{N}\s,'"-]+$/u.test(clean)) throw new Error('主题字体格式错误')
     } else if (property === 'transition') {
       if (!/^(?:\d+(?:\.\d+)?)(?:ms|s)\s+(?:linear|ease(?:-in|-out|-in-out)?|cubic-bezier\([\d.,\s-]+\))$/.test(clean)) throw new Error(`主题动效格式错误：${name}`)
     } else if (property === 'filter') {
@@ -226,6 +232,7 @@ export function createThemeCatalog(defaultDark, defaultLight) {
   function validateResolvedTokens(tokens) {
     const resolved = new Map()
     function expand(name) {
+      if (name === '--font-family') return tokens[name]
       if (resolved.has(name)) return resolved.get(name)
       let length = 0
       const value = tokens[name].replace(/var\(([^)]*)\)/gi, (_match, reference) => {
@@ -247,7 +254,7 @@ export function createThemeCatalog(defaultDark, defaultLight) {
       if (property === 'box-shadow') valid = isShadow(value)
       if (property === 'background-image') valid = isGradient(value)
       if (property === 'filter') valid = /^(?:none|(?:(?:invert|brightness|contrast|saturate|grayscale|sepia|hue-rotate|opacity)\((?:\d+(?:\.\d+)?|\.\d+)(?:%|deg)?\)\s*)+)$/.test(value)
-      if (property === 'font-family') valid = value.split(',').every(font => /^(?:"[^"']+"|'[^"']+'|[\p{L}\p{N} -]+)$/u.test(font.trim()))
+      if (property === 'font-family') valid = fontFamilies.test(value)
       if (property === 'transition' && /cubic-bezier/i.test(value)) {
         const points = value.match(/cubic-bezier\((.*)\)/)[1].split(',').map(point => point.trim())
         valid = points.length === 4 && points.every(point => cssNumber.test(point) && !point.endsWith('%'))
@@ -264,6 +271,7 @@ export function createThemeCatalog(defaultDark, defaultLight) {
     const checked = new Set()
     const visiting = new Set()
     function visit(name) {
+      if (name === '--font-family') return
       if (checked.has(name)) return
       if (visiting.has(name)) throw new Error(`主题变量循环引用：${name}`)
       visiting.add(name)
@@ -342,7 +350,12 @@ export function createThemeCatalog(defaultDark, defaultLight) {
 
   function validateVisualDeclaration(property, value) {
     if (!visualProperties.has(property)) throw new Error(`CSS 只接受视觉属性，不支持：${property}`)
-    if (!value || value.length > 1600 || /[\\{};@<>\u0000-\u001f]|\/\*|\*\//.test(value) || /(?:url|image-set|expression|javascript|https?|data|file)\s*[:(]/i.test(value)) throw new Error(`CSS 属性 ${property} 包含不安全或无效的值`)
+    if (!value || value.length > 1600 || /[\\{};@<>\u0000-\u001f]|\/\*|\*\//.test(value)) throw new Error(`CSS 属性 ${property} 包含不安全或无效的值`)
+    if (property === 'font-family' && fontFamilies.test(value.trim())) {
+      if (typeof CSS !== 'undefined' && CSS.supports && !CSS.supports(property, value)) throw new Error(`浏览器不支持 CSS：${property}: ${value}`)
+      return
+    }
+    if (/(?:url|image-set|expression|javascript|https?|data|file)\s*[:(]/i.test(value)) throw new Error(`CSS 属性 ${property} 包含不安全或无效的值`)
     for (const match of value.matchAll(/([a-z][a-z0-9-]*)\s*\(/gi)) {
       if (!visualFunctions.has(match[1].toLowerCase())) throw new Error(`CSS 函数不受支持：${match[1]}`)
     }

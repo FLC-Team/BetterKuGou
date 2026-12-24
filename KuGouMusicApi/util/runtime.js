@@ -179,4 +179,20 @@ function resolveProxy() {
   return cachedProxy;
 }
 
-module.exports = { applyCliOverrides, parseCliArgs, resolveProxy };
+let managedProxyOptions;
+
+/** Electron-managed upstream requests follow the saved route instead of Axios environment defaults. */
+function configureManagedProxy(server, modules = { http: process.env.BK_HTTP_PROXY_AGENT, https: process.env.BK_HTTPS_PROXY_AGENT }) {
+  if (!server) { managedProxyOptions = { proxy: false }; return; }
+  const { HttpProxyAgent } = require(modules.http);
+  const { HttpsProxyAgent } = require(modules.https);
+  managedProxyOptions = { proxy: false, httpAgent: new HttpProxyAgent(server), httpsAgent: new HttpsProxyAgent(server) };
+}
+
+function getProxyRequestOptions() {
+  if (managedProxyOptions) return managedProxyOptions;
+  const proxy = resolveProxy();
+  return proxy ? { proxy } : {};
+}
+
+module.exports = { applyCliOverrides, parseCliArgs, resolveProxy, configureManagedProxy, getProxyRequestOptions };

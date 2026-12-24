@@ -1,5 +1,8 @@
 #include "plugin.h"
 #include "tempo.h"
+#include "builtin.h"
+#include "builtinSpectrum.h"
+#include <algorithm>
 #include <condition_variable>
 #include <cstdio>
 #include <deque>
@@ -54,6 +57,30 @@ static bool readPacket(Packet& p){
 }
 static bool writePacket(const Packet& p){std::string json=p.header.dump(-1,' ',false,Json::error_handler_t::replace);if(json.size()>maxJson||p.pcm.size()*4>maxPcm)return false;unsigned char size[8];write32(size,uint32_t(json.size()));write32(size+4,uint32_t(p.pcm.size()*4));return fwrite(size,1,8,protocol)==8&&fwrite(json.data(),1,json.size(),protocol)==json.size()&&(!p.pcm.size()||fwrite(p.pcm.data(),4,p.pcm.size(),protocol)==p.pcm.size());}
 
+struct ChainItem {
+  std::string instanceId;
+  std::shared_ptr<Plugin> plugin;
+  std::unique_ptr<BuiltinEffect> builtin;
+  Json builtinValues;
+  bool builtinBypassed = false;
+
+  bool bypassed() const { return plugin ? plugin->bypassed : builtinBypassed; }
+  void setBypass(bool value) {
+    if (plugin) plugin->bypassed = value;
+    else builtinBypassed = value;
+  }
+  uint32_t latency() const { return plugin ? plugin->latency : 0; }
+  uint32_t tail() const { return plugin ? plugin->tail : builtin->tailSamples(); }
+  void process(float* pcm, int frames, ProcessContext& context) {
+    if (plugin) plugin->process(pcm, frames, context);
+    else builtin->process(pcm, frames, builtinBypassed);
+  }
+  void reset() {
+    if (plugin) plugin->flush();
+    else builtin->reset();
+  }
+};
+
 class Host{
   std::atomic<bool> running{true};
   std::atomic<bool> writerRunning{true};
@@ -63,20 +90,81 @@ class Host{
   std::mutex queueMutex,outMutex,chainMutex,flushMutex;
   std::condition_variable work,outputReady,parametersFlushed;
   std::deque<Packet> controls,audio,analysis,outgoing;
-  std::vector<std::shared_ptr<Plugin>> chain;
+  std::vector<std::shared_ptr<ChainItem>> chain;
   IPtr<Application> application=owned(new Application);
   double sampleRate=48000;int blockSize=512;bool echo;
   std::thread reader,processor,analyzer,writer;
+  BuiltinSpectrum spectrum{[this](Json event) {
+    // Never put optional analyzer frames ahead of a backlog of audio/control replies.
+    std::unique_lock<std::mutex> lock(outMutex, std::try_to_lock);
+    if (!lock.owns_lock() || outgoing.size() >= 4) return;
+    outgoing.push_back({std::move(event), {}});
+    outputReady.notify_one();
+  }};
   // Third-party process()/terminate() may never return. After the supervising
   // pipe disappears this process must not survive as an orphan indefinitely.
   void shutdownWatchdog(){if(!watchdogStarted.exchange(true))std::thread([]{std::this_thread::sleep_for(std::chrono::seconds(2));std::_Exit(2);}).detach();}
-  uint32_t latency()const{uint64_t total=0;for(const auto&p:chain)if(!p->bypassed)total+=p->latency;return uint32_t(std::min<uint64_t>(total,0xffffffff));}
-  int64_t tail()const{uint64_t total=0;for(const auto&p:chain)if(!p->bypassed){if(p->tail==kInfiniteTail)return -1;total+=p->tail;}return int64_t(total);}
+  uint32_t latency()const{uint64_t total=0;for(const auto&p:chain)if(!p->bypassed())total+=p->latency();return uint32_t(std::min<uint64_t>(total,0xffffffff));}
+  int64_t tail()const{uint64_t total=0;for(const auto&p:chain)if(!p->bypassed()){auto samples=p->tail();if(samples==kInfiniteTail)return -1;total+=samples;}return int64_t(total);}
   void send(Json h,std::vector<float> pcm={}){
     std::lock_guard<std::mutex> lock(outMutex);if(outgoing.size()>=64){running=false;work.notify_all();return;}outgoing.push_back({std::move(h),std::move(pcm)});outputReady.notify_one();
   }
-  void status(){stableLatency=latency();Json instances=Json::array();for(const auto&p:chain)instances.push_back({{"instanceId",p->instanceId},{"latencySamples",p->latency},{"bypassed",p->bypassed}});send({{"type","status"},{"running",true},{"latencySamples",stableLatency.load()},{"tailSamples",tail()},{"sampleRate",sampleRate},{"instances",instances}});}
-  std::shared_ptr<Plugin> find(const Json& h){auto id=h.at("instanceId").get<std::string>();for(auto&p:chain)if(p->instanceId==id)return p;throw std::runtime_error("Unknown plug-in instance");}
+  void status(){stableLatency=latency();Json instances=Json::array();for(const auto&p:chain)instances.push_back({{"instanceId",p->instanceId},{"latencySamples",p->latency()},{"bypassed",p->bypassed()}});send({{"type","status"},{"running",true},{"latencySamples",stableLatency.load()},{"tailSamples",tail()},{"sampleRate",sampleRate},{"instances",instances}});}
+  std::shared_ptr<ChainItem> find(const Json& h){auto id=h.at("instanceId").get<std::string>();for(auto&p:chain)if(p->instanceId==id)return p;throw std::runtime_error("Unknown plug-in instance");}
+
+  /** Retain instances and their current parameter state on reordering and block size changes. */
+  Json configure(const Json& header) {
+    const double rate = header.value("sampleRate", 48000.);
+    const int size = header.value("maxBlockSize", 512);
+    if (!std::isfinite(rate) || rate < 8000 || rate > 384000 || size < 1 || size > 4096)
+      throw std::runtime_error("Invalid processing setup");
+    const auto& items = header.at("chain");
+    if (!items.is_array() || items.size() > 64) throw std::runtime_error("Invalid effects chain");
+    std::vector<std::shared_ptr<ChainItem>> next;
+    std::vector<bool> bypass;
+    std::unordered_map<std::string, bool> identities;
+    for (const auto& item : items) {
+      const auto id = item.at("instanceId").get<std::string>();
+      if (id.empty() || id.size() > 128 || identities[id]) throw std::runtime_error("Duplicate or invalid instance ID");
+      identities[id] = true;
+      std::shared_ptr<ChainItem> node;
+      const auto existing = std::find_if(chain.begin(), chain.end(), [&](const auto& candidate) { return candidate->instanceId == id; });
+      if (item.contains("builtin")) {
+        const auto kind = builtinKind(item.at("builtin").get<std::string>());
+        const bool same = existing != chain.end() && (*existing)->builtin && (*existing)->builtin->kind == kind;
+        if (same && sampleRate == rate) node = *existing;
+        else {
+          node = std::make_shared<ChainItem>();
+          node->instanceId = id;
+          node->builtinValues = same ? (*existing)->builtinValues : item.value("parameters", Json::object());
+          node->builtin = std::make_unique<BuiltinEffect>(kind, rate, node->builtinValues);
+        }
+      } else if (existing != chain.end() && (*existing)->plugin && (*existing)->plugin->path == item.at("path") &&
+                 (*existing)->plugin->classId == item.at("classId")) {
+        node = *existing;
+        if (sampleRate != rate || blockSize != size) node->plugin->configure(rate, size);
+      } else {
+        node = std::make_shared<ChainItem>();
+        node->instanceId = id;
+        node->plugin = std::make_shared<Plugin>(item, application, [this](Json event) {
+          if (event.value("type", "") == "status" && event.contains("latencySamples")) status();
+          else send(std::move(event));
+        });
+        node->plugin->configure(rate, size);
+      }
+      bypass.push_back(item.value("bypassed", false));
+      next.push_back(std::move(node));
+    }
+    for (size_t index = 0; index < next.size(); ++index) next[index]->setBypass(bypass[index]);
+    chain = std::move(next);
+    sampleRate = rate;
+    blockSize = size;
+    spectrum.configure(rate);
+    spectrum.reset();
+    status();
+    return {{"sampleRate", rate}, {"maxBlockSize", size}, {"latencySamples", latency()}, {"tailSamples", tail()}, {"instances", chain.size()}};
+  }
+
   Json command(const Json& h){
     std::string name=h.at("command");
     if(name=="shutdown"){running=false;work.notify_all();return {{"stopped",true}};}
@@ -84,25 +172,38 @@ class Host{
       auto request=++flushRequested;work.notify_all();std::unique_lock<std::mutex> wait(flushMutex);
       if(!parametersFlushed.wait_for(wait,std::chrono::seconds(2),[&]{return flushCompleted.load()>=request||!running;})||!running)throw std::runtime_error("Audio processor did not confirm pending parameter changes; state was not saved");
     }
-    std::lock_guard<std::mutex> guard(chainMutex);
-    if(name=="configure"){
-      double rate=h.value("sampleRate",48000.);int size=h.value("maxBlockSize",512);if(!std::isfinite(rate)||rate<8000||rate>384000||size<1||size>4096)throw std::runtime_error("Invalid processing setup");
-      const auto& items=h.at("chain");if(!items.is_array()||items.size()>64)throw std::runtime_error("Invalid effects chain");
-      std::vector<std::shared_ptr<Plugin>> next;std::unordered_map<std::string,bool> identities;
-      for(const auto&item:items){auto id=item.at("instanceId").get<std::string>();if(id.empty()||id.size()>128||identities[id])throw std::runtime_error("Duplicate or invalid instance ID");identities[id]=true;std::shared_ptr<Plugin> plugin;
-        for(auto&p:chain)if(p->instanceId==id&&p->path==item.at("path")&&p->classId==item.at("classId")){plugin=p;break;}
-        if(!plugin){plugin=std::make_shared<Plugin>(item,application,[this](Json e){if(e.value("type","")=="status"&&e.contains("latencySamples")){status();return;}send(std::move(e));});plugin->configure(rate,size);}
-        else if(sampleRate!=rate||blockSize!=size)plugin->configure(rate,size);
-        plugin->bypassed=item.value("bypassed",false);next.push_back(std::move(plugin));
-      }
-      chain=std::move(next);sampleRate=rate;blockSize=size;status();return {{"sampleRate",rate},{"maxBlockSize",size},{"latencySamples",latency()},{"tailSamples",tail()},{"instances",chain.size()}};
+    if (name == "setBuiltinParameters") {
+      // Only the control thread changes the chain. Compile before entering the lock shared with the audio block.
+      auto node = find(h);
+      if (!node->builtin) throw std::runtime_error("Not a built-in effect");
+      auto values = h.at("parameters");
+      const auto prepared = node->builtin->compile(values);
+      std::lock_guard<std::mutex> guard(chainMutex);
+      const auto previousTail = node->tail();
+      node->builtin->update(prepared);
+      node->builtinValues = std::move(values);
+      if (!node->bypassed() && node->tail() != previousTail) status();
+      return {{"updated", true}};
     }
-    if(name=="flush"){for(auto&p:chain)p->flush();return {{"flushed",true}};}
+    std::lock_guard<std::mutex> guard(chainMutex);
+    if (name == "configure") return configure(h);
+    if (name == "setBuiltinSpectrum") {
+      const auto& selection = h.at("instanceId");
+      const auto id = selection.is_null() ? std::string() : selection.get<std::string>();
+      if ((!selection.is_null() && id.empty()) || id.size() > 128) throw std::runtime_error("Invalid spectrum instance");
+      const auto revision = h.value("subscriptionId", uint64_t(0));
+      if (revision > 9007199254740991ull) throw std::runtime_error("Invalid spectrum subscription");
+      spectrum.select(id, revision);
+      return {{"selected", selection}};
+    }
+    if(name=="flush"){for(auto&p:chain)p->reset();spectrum.reset();return {{"flushed",true}};}
     if(name=="transport")return {{"updated",true}};
-    auto p=find(h);
+    const auto node = find(h);
+    if(name=="setBypass"){node->setBypass(h.at("bypassed").get<bool>());status();return {{"bypassed",node->bypassed()},{"latencySamples",latency()},{"tailSamples",tail()}};}
+    auto p = node->plugin;
+    if (!p) throw std::runtime_error("This command requires a VST3 effect");
     if(name=="openEditor"){p->openEditor(h.value("alwaysOnTop",false));return {{"open",true}};}
     if(name=="closeEditor"){p->closeEditor();send({{"type","editor"},{"instanceId",p->instanceId},{"open",false}});return {{"open",false}};}
-    if(name=="setBypass"){p->bypassed=h.at("bypassed").get<bool>();status();return {{"bypassed",p->bypassed},{"latencySamples",latency()},{"tailSamples",tail()}};}
     if(name=="getState")return p->getState();
     if(name=="setState"){p->stop();p->setState(h.at("state"));p->configure(sampleRate,blockSize);status();return {{"restored",true}};}
     if(name=="getParameters")return p->getParameters();
@@ -115,7 +216,7 @@ class Host{
       try{
         if(!haveAudio||flushRequested.load()>flushCompleted.load()){
           std::unique_lock<std::mutex> lock(chainMutex,std::try_to_lock);
-          if(lock.owns_lock()){auto request=flushRequested.load();for(auto& plugin:chain)plugin->flushParameters();flushCompleted=request;parametersFlushed.notify_all();}
+          if(lock.owns_lock()){auto request=flushRequested.load();for(auto& item:chain)if(item->plugin)item->plugin->flushParameters();flushCompleted=request;parametersFlushed.notify_all();}
           if(!haveAudio){std::this_thread::sleep_for(std::chrono::milliseconds(1));continue;}
         }
         if(echo&&p.header.value("testHang",false))for(;;)std::this_thread::sleep_for(std::chrono::seconds(1));
@@ -129,7 +230,12 @@ class Host{
           context.state=p.header.value("playing",true)?ProcessContext::kPlaying:0;
           // Musical position is a host grid anchored at song start, not an inferred downbeat map.
           if(p.header.value("tempoValid",true)){context.state|=ProcessContext::kTempoValid|ProcessContext::kProjectTimeMusicValid;context.projectTimeMusic=position*tempo/60.;}
-          if(!echo)for(auto&plugin:chain)plugin->process(p.pcm.data(),frames,context);
+          if (!echo) for (const auto& item : chain) {
+            const bool tap = item->builtin && item->builtin->kind == BuiltinKind::equalizer && spectrum.selected(item->instanceId);
+            if (tap) spectrum.before(p.pcm.data(), frames, p.header.value("generation", uint64_t(0)));
+            item->process(p.pcm.data(), frames, context);
+            if (tap) spectrum.after(p.pcm.data(), frames);
+          }
           p.header["latencySamples"]=latency();
         }
         p.header["type"]="audio";send(std::move(p.header),std::move(p.pcm));
@@ -147,10 +253,10 @@ public:
     while(running){
       platformPump();Packet p;bool have=false;{std::lock_guard<std::mutex> lock(queueMutex);if(!controls.empty()){p=std::move(controls.front());controls.pop_front();have=true;}}
       if(have){try{auto result=command(p.header);send({{"id",p.header.value("id",Json())},{"ok",true},{"result",std::move(result)}});}catch(const std::exception&e){send({{"id",p.header.value("id",Json())},{"ok",false},{"error",{{"code","NATIVE_HOST"},{"message",e.what()}}}});}}
-      if(std::chrono::steady_clock::now()-lastPump>std::chrono::milliseconds(50)){std::lock_guard<std::mutex> lock(chainMutex);for(auto&p:chain)try{p->pump();}catch(const std::exception&e){send({{"type","status"},{"instanceId",p->instanceId},{"error",e.what()}});}lastPump=std::chrono::steady_clock::now();}
+      if(std::chrono::steady_clock::now()-lastPump>std::chrono::milliseconds(50)){std::lock_guard<std::mutex> lock(chainMutex);for(auto&item:chain)if(item->plugin)try{item->plugin->pump();}catch(const std::exception&e){send({{"type","status"},{"instanceId",item->instanceId},{"error",e.what()}});}lastPump=std::chrono::steady_clock::now();}
       std::this_thread::sleep_for(std::chrono::milliseconds(2));
     }
-    work.notify_all();processor.join();analyzer.join();{std::lock_guard<std::mutex> lock(chainMutex);chain.clear();}
+    work.notify_all();processor.join();analyzer.join();spectrum.stop();{std::lock_guard<std::mutex> lock(chainMutex);chain.clear();}
     // Shutdown acknowledgement must leave the output queue before exiting; stdin may remain open in the parent.
     for(int i=0;i<200;i++){bool empty;{std::lock_guard<std::mutex> lock(outMutex);empty=outgoing.empty();}if(empty)break;std::this_thread::sleep_for(std::chrono::milliseconds(2));}
     writerRunning=false;outputReady.notify_all();writer.join();reader.detach();platformShutdown();return 0;

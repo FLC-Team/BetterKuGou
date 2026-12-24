@@ -38,7 +38,7 @@
       <div class="desktop-row"><div><label for="desktop-size">歌词大小</label><p>小 / 中 / 大，默认为中。</p></div><AnimatedSelect id="desktop-size" :model-value="preference('fontSize', 'medium')" label="歌词大小" :options="sizeOptions" @update:model-value="setPreference('fontSize', $event)" /></div>
       <div class="desktop-row"><div><label for="desktop-theme">歌词样式</label><p>自定义颜色留空时，沿用所选样式及主题包配色。</p></div><AnimatedSelect id="desktop-theme" :model-value="preference('theme', 'classic')" label="歌词样式" :options="themeOptions" @update:model-value="setPreference('theme', $event)" /></div>
       <div class="desktop-row"><div><label for="desktop-alignment">歌词对齐</label><p>短句按所选方向排列；长句继续跟随演唱位置。</p></div><AnimatedSelect id="desktop-alignment" :model-value="preference('alignment', 'center')" label="歌词对齐" :options="alignmentOptions" @update:model-value="setPreference('alignment', $event)" /></div>
-      <div class="desktop-row desktop-font-row"><div><label for="desktop-font-family">字体</label><p id="desktop-font-help">输入本机已安装的字体名称；留空或字体不可用时使用默认字体。</p></div><div class="desktop-font"><input id="desktop-font-family" type="text" maxlength="128" autocomplete="off" placeholder="默认字体" :value="preference('fontFamily', '')" aria-describedby="desktop-font-help" @input="setPreference('fontFamily', $event.target.value)"><button id="desktop-reset-font" type="button" :disabled="!preferences.fontFamily" @click="setPreference('fontFamily', '')">恢复默认字体</button></div></div>
+      <div class="desktop-row desktop-font-row"><div><label for="desktop-font-family">字体</label><p>从本机已安装的字体中选择。</p></div><LocalFontPicker id="desktop-font-family" :model-value="preference('fontFamily', '')" :max-length="128" @update:model-value="setPreference('fontFamily', $event)" /></div>
       <div class="desktop-row desktop-range-row">
         <div><label for="desktop-stroke-width">文字描边</label><p>调节描边强度，让歌词在不同桌面背景上保持清晰。</p></div>
         <div class="desktop-range">
@@ -86,6 +86,7 @@
 import { computed, onBeforeUnmount, ref } from 'vue'
 import AnimatedDetails from './AnimatedDetails.vue'
 import AnimatedSelect from './AnimatedSelect.vue'
+import LocalFontPicker from './LocalFontPicker.vue'
 import AnimatedSlider from './AnimatedSlider.vue'
 import { logger } from '../../utils/logger.js'
 
@@ -216,8 +217,6 @@ h3, h4 { margin: 0; color: var(--color-text); font-size: var(--font-size-sm); fo
 .desktop-range { display: flex; align-items: center; gap: 10px; width: 190px; max-width: 100%; flex: 0 1 190px; }
 .desktop-range-slider { flex: 1; min-width: 60px; }
 .desktop-range output { min-width: 48px; text-align: right; color: var(--color-text-secondary); font-variant-numeric: tabular-nums; white-space: nowrap; }
-.desktop-font { display: flex; align-items: center; justify-content: flex-end; flex-wrap: wrap; gap: 8px; max-width: 280px; }
-.desktop-font input { min-width: 0; width: 180px; max-width: 100%; padding: 9px 12px; border: 1px solid var(--color-border); border-radius: 8px; background: var(--color-background-light); color: var(--color-text); font: inherit; }
 button { flex: 0 0 auto; padding: 8px 13px; border: 1px solid var(--color-border); border-radius: 40px; color: var(--color-text); font-size: 11px; line-height: 1.6; transition: border-color .16s ease, color .16s ease, scale .16s ease, opacity .16s ease; }
 button:hover:not(:disabled) { color: var(--color-primary); border-color: var(--color-primary); }
 button:active:not(:disabled) { scale: .97; }
@@ -233,7 +232,7 @@ button:disabled { opacity: .5; cursor: default; }
 input[type="color"] { width: 32px; height: 30px; flex: 0 0 32px; padding: 2px; border: 1px solid var(--color-border); border-radius: 7px; background: transparent; cursor: pointer; }
 .desktop-shadow-controls { min-width: 0; padding: 0; margin: 0; border: 0; transition: opacity .18s ease; }
 .desktop-reset-row { justify-content: flex-end; padding: 8px 0 20px; }
-@container (max-width: 540px) { .desktop-heading { flex-direction: column; gap: 12px; } .desktop-row { gap: 14px; } .desktop-range { flex-basis: 150px; width: 150px; } .desktop-font-row { align-items: flex-start; flex-direction: column; } .desktop-font { justify-content: flex-start; max-width: 100%; } }
+@container (max-width: 540px) { .desktop-heading { flex-direction: column; gap: 12px; } .desktop-row { gap: 14px; } .desktop-range { flex-basis: 150px; width: 150px; } .desktop-font-row { align-items: flex-start; flex-direction: column; } }
 @container (max-width: 390px) { .desktop-range-row { flex-wrap: wrap; gap: 9px; } .desktop-range-row > div:first-child { flex-basis: 100%; } .desktop-range { flex: 1 1 100%; width: 100%; } .desktop-row label { font-size: 12px; } }
 @media (prefers-reduced-motion: reduce) { *, *::after { transition: none !important; animation: none !important; } }
 </style>

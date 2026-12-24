@@ -44,7 +44,8 @@ test('beforePack accepts the actual builder context and stages only the requeste
     assert.equal(f.launched[0].options.shell, undefined, 'paths with spaces must be process arguments rather than shell code')
     const relative = `${platform}-${arch}`
     const binary = platform === 'win32' ? 'bk-audio-host.exe' : 'bk-audio-host'
-    assert.deepEqual(f.copies, [binary, 'THIRD_PARTY_NOTICES.txt'].map(name => [
+    const executables = platform === 'win32' ? [binary, 'bk-audio-output.exe'] : [binary]
+    assert.deepEqual(f.copies, [...executables, 'THIRD_PARTY_NOTICES.txt'].map(name => [
       path.join(fixtureRoot, 'native/audio-effects/bin', relative, name),
       path.join(fixtureRoot, 'native/audio-effects/package', arch, relative, name)
     ]))
@@ -102,6 +103,8 @@ test('native build planning maps Windows and macOS targets to compiler architect
     if (platform === 'win32') assert.equal(configure.args[configure.args.indexOf('-A') + 1], { ia32: 'Win32', x64: 'x64', arm64: 'ARM64' }[arch])
     if (platform === 'darwin') assert.ok(configure.args.includes(`-DCMAKE_OSX_ARCHITECTURES=${arch === 'x64' ? 'x86_64' : 'arm64'}`))
     assert.ok(configure.args.includes(`-DBK_OUTPUT_DIRECTORY=${path.join(fixtureRoot, 'native/audio-effects/bin', `${platform}-${arch}`)}`))
+    const build = f.commands.find(command => command.args.includes('--build'))
+    assert.equal(build.args.includes('bk-audio-output'), platform === 'win32')
     assert.deepEqual(f.commands.at(-1).args, ['--self-test'], 'matching-architecture hosts run their native self-test')
   }
   const cross = planBuild('linux', 'arm64', 'x64')
@@ -146,6 +149,7 @@ test('extraResources keeps the host, notices and all worker-local modules outsid
   assert.equal(native?.to, 'audio-effects')
   const worker = pkg.build.extraResources.find(resource => resource.from === 'electron/services' && resource.to === 'audio-effects')
   assert.ok(worker.filter.includes('audioEffectsWorker.cjs'))
+  assert.ok(worker.filter.includes('audioOutputWorker.cjs'))
   const source = fs.readFileSync(path.join(root, 'electron/services/audioEffectsWorker.cjs'), 'utf8')
   for (const [, relative] of source.matchAll(/require\(['"]\.\/([^'"]+)['"]\)/g)) {
     assert.ok(worker.filter.includes(relative), `Worker dependency ${relative} must be copied beside it`)

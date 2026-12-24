@@ -1,13 +1,22 @@
 <template>
-  <div class="favorite-view list-page" :aria-busy="loading" @keydown.esc="selectionMode && finishSelection(true)">
+  <div class="favorite-view list-page" :class="{ 'has-playlist-scroll-actions': showBackToTop || currentPlayingIndex >= 0 }"
+    :aria-busy="loading" @scroll.passive="updatePlaylistScroll" @keydown.esc="selectionMode && finishSelection(true)">
+    <div class="playlist-scroll-actions">
+      <Transition name="ui-pop" @before-leave="$event.setAttribute('inert', '')" @before-enter="$event.removeAttribute('inert')" @leave-cancelled="$event.removeAttribute('inert')">
+        <button v-if="currentPlayingIndex >= 0" type="button" class="action-btn" @click="jumpToCurrentSong">定位当前歌曲</button>
+      </Transition>
+      <Transition name="ui-pop" @before-leave="$event.setAttribute('inert', '')" @before-enter="$event.removeAttribute('inert')" @leave-cancelled="$event.removeAttribute('inert')">
+        <button v-if="showBackToTop" type="button" class="action-btn" @click="scrollToPlaylistTop">返回顶部</button>
+      </Transition>
+    </div>
     <div class="list-content">
       <header class="collection-hero">
         <ArtworkCover :src="favoriteList.find(song => song.cover)?.cover || ''" class="collection-art" mark="♥" />
         <div class="collection-copy">
           <p class="eyebrow">{{ isPlaylistView ? (isPublicPlaylist ? 'PLAYLIST / 公开歌单' : 'PLAYLIST / 我的歌单') : 'MY COLLECTION / 音乐收藏' }}</p>
-          <h1 class="page-title">{{ pageTitle }}</h1>
+          <h1 ref="playlistHeading" class="page-title" tabindex="-1">{{ pageTitle }}</h1>
           <p class="collection-description">{{ isPlaylistView ? '把此刻的心情，留在这一张歌单里。' : '反复聆听的旋律，组成属于你的音乐收藏。' }}</p>
-          <div class="collection-meta"><span>{{ favoriteList.length }} 首歌曲</span><span>{{ isPlaylistView ? (isPublicPlaylist ? '公开歌单' : '我的歌单') : '我喜欢' }}</span></div>
+          <div class="collection-meta"><span>{{ favoriteList.length }} 首歌曲</span><span v-if="isPlaylistView">{{ isPublicPlaylist ? '公开歌单' : '我的歌单' }}</span></div>
           <div class="collection-actions"><button type="button" class="play-all-btn" :disabled="favoriteList.length === 0" @click="playAll"><svg viewBox="0 0 24 24" width="16" height="16" fill="currentColor" aria-hidden="true"><path d="M8 5v14l11-7z" /></svg>播放全部</button>
             <button type="button" class="action-btn" :disabled="loading" @click="loadFavorites(true)">{{ loading ? '刷新中…' : '刷新歌单' }}</button>
             <button type="button" v-if="isPlaylistView" class="action-btn" @click="$emit('manage-playlist', playlistResource || { id: playlistId, globalCollectionId: playlistId, source: 'public', name: playlistName })">{{ playlistResource?.source === 'owned' ? '管理歌单' : '收藏歌单' }}</button>
@@ -27,7 +36,7 @@
       <PlaylistOverview v-if="isPlaylistView" :resource="playlistResource || { id: playlistId, name: playlistName }" @navigate="(view, data) => $emit('navigate', view, data)" />
       <div class="section-heading"><h2>曲目</h2><span v-if="favoriteList.length && !selectionMode" class="selection-hint" title="用键盘操作时，可聚焦歌名并按住空格键">长按歌曲可批量操作</span></div>
       <div v-if="!isPlaylistView && !musicLibrary?.state.loaded && musicLibrary?.state.favoriteCandidates.length" class="favorite-binding">
-        <span>请确认酷狗账号的收藏歌单。此选择只绑定目标，不会修改任何歌曲。</span>
+        <span>请选择收藏歌单，之后的收藏操作会同步到所选歌单。</span>
         <button v-for="candidate in musicLibrary.state.favoriteCandidates" :key="candidate.listId" type="button" class="action-btn" @click="bindFavoritePlaylist(candidate)">{{ candidate.name }} · {{ candidate.listId }}</button>
       </div>
 
@@ -105,8 +114,8 @@
           :data-motion-key="`${song.hash}:${song.index}`"
           :data-window-index="index"
           class="song-item"
-          :class="{ playing: isCurrentlyPlaying(song), 'is-striped': index % 2 === 1 }"
-          :aria-current="isCurrentlyPlaying(song) ? 'true' : undefined"
+          :class="{ playing: index === currentPlayingIndex, 'is-striped': index % 2 === 1 }"
+          :aria-current="index === currentPlayingIndex ? 'true' : undefined"
           @pointerdown="beginSelectionPress($event, song)"
           @keydown.space="beginSelectionPress($event, song)"
           @click.capture="selectionMode && handleSelectionClick($event, song)"

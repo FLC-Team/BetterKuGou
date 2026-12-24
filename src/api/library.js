@@ -183,13 +183,22 @@ async function collectPages(request, options = {}, { endpoint, shortPageEnds = f
   throw new Error('列表分页超过限制，请重试')
 }
 
-/** Use the directory endpoint's documented default size; its first short page is not a track-page size cap. */
+/** Load the full account directory before identifying its built-in favorites playlist. */
 export async function getAllUserPlaylists(options = {}) {
   const account = identity()
   const pagesize = Math.min(30, Math.max(1, Math.floor(Number(options.pagesize)) || 30))
   const items = await collectPages((page, pagesize) => libraryRequest('/user/playlist', { page, pagesize },
     { ...options, authenticated: true }), { ...options, pagesize }, { endpoint: '/user/playlist', shortPageEnds: true })
-  return items.map(item => normalizePlaylistResource(item, { userId: account.userId, source: 'owned' }))
+  const playlists = items.map(item => {
+    const playlist = normalizePlaylistResource(item, { userId: account.userId, source: 'owned' })
+    if (playlist.ownerId != null && !playlist.isOwned) playlist.isFavorite = false
+    return playlist
+  })
+  const marked = playlists.filter(item => item.isFavorite && item.listId != null)
+  const favorites = marked.length ? marked : playlists.filter(item =>
+    item.isOwned && item.listId != null && item.name === '我喜欢')
+  if (favorites.length === 1) Object.assign(favorites[0], { name: '我喜欢', isFavorite: true })
+  return playlists
 }
 
 export async function getAllPlaylistTracks(resource, options = {}) {

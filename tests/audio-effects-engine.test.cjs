@@ -81,19 +81,88 @@ test('host failure keeps dry audio aligned with bridge and plugin latency and bo
   assert.ok(fixture.reports.some(message => message.error?.includes('超时')))
 })
 
-test('pause freezes buffered output and resume continues without dropping decoded samples', () => {
+test('pause and resume soften the output edges without consuming buffered samples while paused', () => {
   const fixture = worklet({ transform: pcm => pcm })
   fixture.processor.control({ type: 'enabled', value: true, position: 0 })
-  for (let i = 0; i < 32; i++) fixture.render(new Float32Array(128).fill(i / 100))
+  let previous
+  for (let i = 0; i < 32; i++) previous = fixture.render(new Float32Array(128).fill(i / 100))[0]
   const frame = fixture.processor.frame
   const generation = fixture.processor.generation
   fixture.processor.control({ type: 'transport', playing: false, position: frame / 48000 })
-  for (let i = 0; i < 5; i++) assert.ok(fixture.render(new Float32Array(128).fill(0.9))[0].every(value => value === 0))
+  const paused = Array.from({ length: 5 }, () => [...fixture.render(new Float32Array(128).fill(0.9))[0]]).flat()
+  assert.equal(paused[0], previous.at(-1))
+  assert.ok(paused.every((sample, index) => index === 0 || sample <= paused[index - 1]))
+  assert.ok(paused.slice(240).every(sample => sample === 0))
   assert.equal(fixture.processor.frame, frame)
   assert.equal(fixture.processor.generation, generation)
   fixture.processor.control({ type: 'transport', playing: true, position: frame / 48000 })
-  const resumed = fixture.render(new Float32Array(128).fill(0.32))[0]
-  assert.ok(resumed.every(value => Math.abs(value - 0.24) < 1e-6))
+  const resumed = Array.from({ length: 3 }, () => [...fixture.render(new Float32Array(128).fill(0.32))[0]]).flat()
+  assert.equal(resumed[0], 0)
+  assert.ok(resumed[127] > 0 && resumed[127] < 0.24)
+  assert.ok(resumed.slice(240, 256).every(sample => Math.abs(sample - 0.25) < 1e-6))
+  assert.ok(resumed.slice(256).every(sample => Math.abs(sample - 0.26) < 1e-6))
+  assert.equal(fixture.processor.frame, frame + 384)
+
+  fixture.processor.control({ type: 'transport', playing: false })
+  const shortPause = fixture.render(new Float32Array(128))[0]
+  assert.equal(shortPause[0], resumed.at(-1))
+  fixture.processor.control({ type: 'transport', playing: true })
+  const quickResume = fixture.render(new Float32Array(128))[0]
+  assert.equal(quickResume[0], shortPause.at(-1))
+})
+
+test('switching after pause discards the outgoing PCM before the incoming track starts', () => {
+  for (const enabled of [true, false]) {
+    const fixture = worklet({ bufferMs: 128, transform: pcm => pcm })
+    const { processor } = fixture
+    processor.control({ type: 'enabled', value: enabled, position: 0 })
+    for (let i = 0; i < 80; i++) fixture.render(new Float32Array(128).fill(0.25))
+    const oldPacket = fixture.outgoing.find(message => message.type === 'audio')
+    const oldGeneration = processor.generation
+    processor.control({ type: 'transport', playing: false })
+    for (let i = 0; i < 10; i++) fixture.render(new Float32Array(128))
+
+    processor.control({ type: 'track', trackId: 'song-B', token: 2, position: 0, playing: true,
+      changed: true, resetBufferedAudio: true, epoch: 3 })
+    const reset = fixture.outgoing.findLast(message => message.type === 'reset')
+    assert.equal(reset.generation, oldGeneration + 1)
+    assert.equal(reset.trackId, 'song-B')
+    const presented = fixture.reports.findLast(message => message.type === 'presentation')
+    assert.equal(presented.trackId, 'song-B')
+    assert.equal(presented.epoch, 3)
+
+    const input = new Float32Array(128).fill(-0.5)
+    const delay = enabled ? processor.bridgeFrames / input.length : 0
+    for (let i = 0; i < delay; i++) {
+      assert.ok(fixture.render(input)[0].every(value => value === 0))
+      if (i === 3) processor.receive(oldPacket)
+    }
+    assert.ok(fixture.render(input)[0].every(value => value === -0.5))
+  }
+})
+
+test('bypassing after an output fade keeps a newer seek or track position', () => {
+  const fixture = worklet({ transform: pcm => pcm })
+  const { processor } = fixture
+  const input = new Float32Array(128).fill(0.2)
+  processor.control({ type: 'enabled', value: true, epoch: 1, position: 3 })
+  processor.control({ type: 'enabled', value: false, epoch: 2, position: 3, effectiveAt: 0.005 })
+  processor.control({ type: 'transport', playing: true, seeking: true, epoch: 3, position: 120 })
+  fixture.render(input)
+  assert.equal(processor.enabled, true)
+  fixture.render(input)
+  fixture.render(input)
+  assert.equal(processor.enabled, false)
+  assert.equal(processor.presentationEpoch, 3)
+  assert.ok(fixture.outgoing.findLast(message => message.type === 'reset').position >= 120)
+
+  processor.control({ type: 'enabled', value: true, epoch: 4, position: 120 })
+  processor.control({ type: 'enabled', value: false, epoch: 5, position: 120, effectiveAt: 1 })
+  processor.control({ type: 'enabled', value: true, epoch: 6, position: 120 })
+  fixture.context.currentTime = 2
+  fixture.render(input)
+  assert.equal(processor.enabled, true)
+  assert.equal(processor.presentationEpoch, 6)
 })
 
 test('seek clears old audio and rejects delayed native responses and obsolete tempo', () => {
@@ -237,7 +306,8 @@ function pageFixture() {
 }
 
 function engineModule(globals = {}) {
-  const source = fs.readFileSync(path.join(root, 'src/utils/audioEffectsEngine.js'), 'utf8').replace(/export /g, '')
+  const source = fs.readFileSync(path.join(root, 'src/utils/audioEffectsEngine.js'), 'utf8')
+    .replace(/^import[^\n]*\n/gm, '').replace(/export /g, '')
   return vm.runInNewContext(`${source}\n;({ createAudioEffectsEngine, connectAudioEffectsPort })`, {
     URL, Date, AbortController, setTimeout, clearTimeout, ...globals
   })
@@ -274,7 +344,9 @@ function graphFixture({ getStatus = async () => ({ state: 'ready', audioConnecti
   let connections = 0
   class Node {
     constructor(kind) { this.kind = kind; this.links = []; this.gain = {
-      value: 1, cancelScheduledValues() {}, setValueAtTime(value) { this.value = value }, setTargetAtTime(value) { this.value = value }
+      value: 1, ramps: [], cancelScheduledValues() {}, cancelAndHoldAtTime() {},
+      setValueAtTime(value) { this.value = value }, setTargetAtTime(value) { this.value = value },
+      linearRampToValueAtTime(value, endTime) { this.value = value; this.ramps.push({ value, endTime }) }
     }; nodes.push(this) }
     connect(node, output = 0, input = 0) { this.links.push({ node, output, input }); return node }
     disconnect(node, output, input) { this.links = node ? this.links.filter(link => link.node !== node || (input !== undefined && link.input !== input)) : [] }
@@ -402,6 +474,31 @@ test('engine retains the output clock while new input is paused and rejects stal
   await fixture.engine.dispose()
 })
 
+test('a paused source replacement advances the presentation epoch with the new track', async () => {
+  const fixture = graphFixture()
+  const first = { crossOrigin: 'anonymous', currentTime: 40 }
+  const second = { crossOrigin: 'anonymous', currentTime: 0 }
+  await fixture.engine.attach(first)
+  await fixture.engine.attach(second)
+  fixture.engine.setEnabled(true)
+  fixture.engine.setActiveTrack({ audio: first, trackId: 'A', playing: true })
+  const oldTrack = fixture.sent.findLast(message => message.type === 'track')
+  fixture.worklet().port.onmessage({ data: { type: 'presentation', trackId: 'A', token: oldTrack.token,
+    sourceTrackId: 'A', sourceToken: oldTrack.token, epoch: oldTrack.epoch, position: 39, contextTime: 0, advancing: true } })
+  fixture.engine.transport({ playing: false })
+  fixture.engine.setActiveTrack({ audio: second, trackId: 'B', playing: true, resetBufferedAudio: true })
+  const newTrack = fixture.sent.findLast(message => message.type === 'track')
+  assert.equal(newTrack.resetBufferedAudio, true)
+  assert.equal(newTrack.epoch, oldTrack.epoch + 1)
+  assert.equal(fixture.engine.getPresentedPlayback().trackId, 'B')
+
+  fixture.worklet().port.onmessage({ data: { type: 'presentation', trackId: 'A', token: oldTrack.token,
+    sourceTrackId: 'B', sourceToken: newTrack.token, epoch: oldTrack.epoch, position: 39, contextTime: 0, advancing: false } })
+  assert.equal(fixture.engine.getPresentedPlayback().trackId, 'B')
+  assert.equal(fixture.engine.getPresentedPlayback().position, 0)
+  await fixture.engine.dispose()
+})
+
 test('one media source survives detach/re-attach and master gain follows the effect graph', async () => {
   const fixture = graphFixture()
   fixture.engine.setEnabled(true)
@@ -413,7 +510,8 @@ test('one media source survives detach/re-attach and master gain follows the eff
   assert.equal(audio.volume, 1)
   assert.equal(audio.muted, false)
   assert.equal(deck.gain.gain.value, 0.5)
-  const master = fixture.worklet().links[0].node
+  const wetOutput = fixture.worklet().links[0].node
+  const master = wetOutput.links[0].node.links[0].node
   assert.equal(master.gain.value, 0.25)
   assert.equal(master.links[0].node.kind, 'destination')
   assert.equal(fixture.worklet().options.processorOptions.bufferMs, 128)
@@ -423,6 +521,71 @@ test('one media source survives detach/re-attach and master gain follows the eff
   await assert.rejects(fixture.engine.attach({ crossOrigin: null }), /跨域/)
   await fixture.engine.dispose()
   assert.equal(fixture.context().closed, true)
+})
+
+test('transport gain schedules a dry and wet output ramp without altering master or the deck', async () => {
+  const fixture = graphFixture()
+  const { engine } = fixture
+  const audio = { crossOrigin: 'anonymous' }
+  const deck = await engine.attach(audio)
+  engine.setDeckGain(audio, 0.75)
+  engine.setMaster(0.4, false)
+  const context = fixture.context()
+  const dry = deck.gain.links[0].node.links[0].node
+  const wet = fixture.worklet().links[0].node
+  const output = dry.links[0].node
+  assert.equal(wet.links[0].node, output)
+  const master = output.links[0].node
+
+  context.state = 'suspended'
+  assert.equal(engine.setPlaybackGain(0, 150), false)
+  context.state = 'running'
+  context.currentTime = 1
+  assert.equal(engine.setPlaybackGain(0, 150), true)
+  assert.deepEqual(output.gain.ramps.at(-1), { value: 0, endTime: 1.15 })
+  engine.setPlaybackGain(0.6)
+  assert.equal(output.gain.value, 0.6)
+  assert.equal(master.gain.value, 0.4)
+  assert.equal(deck.gain.gain.value, 0.75)
+  await engine.dispose()
+})
+
+test('dry output bypasses the processor and retains the BPM tap across effect toggles', async () => {
+  const fixture = graphFixture()
+  const { engine } = fixture
+  const audio = { crossOrigin: 'anonymous', currentTime: 2 }
+  const deck = await engine.attach(audio)
+  engine.setActiveTrack({ audio, trackId: 'A', playing: true })
+  const processor = fixture.worklet()
+  const mix = deck.gain.links[0].node
+  const dryOutput = mix.links[0].node
+  const wetOutput = processor.links[0].node
+  assert.equal(mix.channelCountMode, 'explicit')
+  assert.equal(mix.channelCount, 2)
+  assert.equal(mix.links.length, 1)
+  assert.equal(dryOutput.links[0].node, wetOutput.links[0].node)
+  assert.equal(dryOutput.gain.value, 1)
+  assert.equal(wetOutput.gain.value, 0)
+  assert.ok(deck.source.links.some(link => link.node === processor && link.input === 1))
+  engine.setTempo({ bpm: 128, automatic: false })
+  assert.equal(fixture.sent.findLast(message => message.type === 'tempo').automatic, false)
+
+  engine.setEnabled(true)
+  assert.ok(mix.links.some(link => link.node === processor && link.input === 0))
+  assert.deepEqual(dryOutput.gain.ramps.at(-1), { value: 0, endTime: 0.005 })
+  assert.deepEqual(wetOutput.gain.ramps.at(-1), { value: 1, endTime: 0.005 })
+  engine.setEnabled(false)
+  assert.equal(fixture.sent.findLast(message => message.type === 'enabled').effectiveAt, 0.005)
+  assert.ok(mix.links.some(link => link.node === processor), 'keep sending the old effects PCM until the output fade ends')
+  processor.port.onmessage({ data: { type: 'status', enabled: false } })
+  assert.equal(mix.links.length, 1)
+  assert.equal(dryOutput.gain.value, 1)
+  assert.equal(wetOutput.gain.value, 0)
+  assert.ok(deck.source.links.some(link => link.node === processor && link.input === 1))
+  processor.onprocessorerror()
+  assert.equal(dryOutput.gain.value, 1)
+  assert.equal(mix.links[0].node, dryOutput)
+  await engine.dispose()
 })
 
 test('background beats use actual bass attacks on the presented mix and release the tap on close', async () => {
@@ -578,11 +741,15 @@ test('a paused buffer change remains silent and resumes its fade without advanci
   const frame = fixture.processor.frame
   fixture.processor.control({ type: 'buffer', bufferMs: 512, epoch: 2 })
   const fade = fixture.processor.latencyFade
-  for (let index = 0; index < 8; index++) assert.ok(fixture.render(new Float32Array(128))[0].every(sample => sample === 0))
+  const paused = Array.from({ length: 8 }, () => [...fixture.render(new Float32Array(128))[0]]).flat()
+  assert.ok(Math.abs(paused[0] - 0.3) < 1e-6)
+  assert.ok(paused.slice(240).every(sample => sample === 0))
   assert.equal(fixture.processor.frame, frame)
   assert.equal(fixture.processor.latencyFade, fade)
   assert.equal(fixture.reports.findLast(message => message.type === 'presentation').advancing, false)
   fixture.processor.control({ type: 'transport', playing: true })
+  assert.equal(fixture.render(new Float32Array(128).fill(0.3))[0][0], 0)
+  fixture.render(new Float32Array(128).fill(0.3))
   assert.ok(fixture.render(new Float32Array(128).fill(0.3))[0].every(sample => Math.abs(sample - 0.3) < 1e-6))
 })
 

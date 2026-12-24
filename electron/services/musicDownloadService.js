@@ -4,13 +4,15 @@ const defaultLogger = require('../logger')
 /** Own one worker and expose only account-scoped presentation state to the renderer. */
 function createMusicDownloadService({workerPath,root,defaultDownloadPath,onState=()=>{},onAuthExpired=()=>{},getCachedFile,getDownloadLyrics,logger=defaultLogger,Worker=NodeWorker}) {
   let worker=null;let nextId=0;let stopped=false;let stopPromise=null;let settings={};let session=null;let sessionGeneration=0;const pending=new Map()
+  let proxyServer = ''
+  let proxyModules = null
   let state={revision:0,userId:null,tasks:[],downloadPath:defaultDownloadPath}
   function snapshot(){return JSON.parse(JSON.stringify(state))}
   function fail(error){for(const request of pending.values()){clearTimeout(request.timer);request.reject(error)}pending.clear()}
   function ensureWorker(){
     if(stopped)throw new Error('下载服务已停止')
     if(worker)return worker
-    const instance=new Worker(workerPath,{workerData:{root,defaultDownloadPath,taglibPath:require.resolve('node-taglib-sharp')}});worker=instance
+    const instance=new Worker(workerPath,{workerData:{root,defaultDownloadPath,taglibPath:require.resolve('node-taglib-sharp'),proxyServer,proxyModules}});worker=instance
     instance.on('message',message=>{
       if(worker!==instance)return
       if(message.type==='state'){if(message.state.generation===sessionGeneration&&String(message.state.userId||'')===String(session?.userid||'')){state={...message.state,revision:state.revision+1};onState(snapshot())}return}
@@ -50,6 +52,12 @@ function createMusicDownloadService({workerPath,root,defaultDownloadPath,onState
     sessionGeneration++;session=next;state={...state,revision:state.revision+1,userId:session?.userid||null,generation:sessionGeneration,tasks:[]};onState(snapshot())
     return request('setSession',{...session,generation:sessionGeneration})
   }
-  return {configure:value=>{settings=value||{};return request('configure',settings)},setSession,getState:()=>request('getState'),enqueue,pause:id=>request('pause',id),resume:id=>request('resume',id),cancel:id=>request('cancel',id),retry:id=>request('retry',id),retryMetadata:id=>request('retryMetadata',id),getFile:id=>request('getFile',id),stop}
+  return {configure:value=>{settings=value||{};return request('configure',settings)},
+    configureProxy(server, modules) {
+      proxyServer = server
+      proxyModules = modules
+      if (!stopped && !stopPromise) worker?.postMessage({ type: 'networkProxy', server, modules })
+    },
+    setSession,getState:()=>request('getState'),enqueue,pause:id=>request('pause',id),resume:id=>request('resume',id),cancel:id=>request('cancel',id),retry:id=>request('retry',id),retryMetadata:id=>request('retryMetadata',id),getFile:id=>request('getFile',id),stop}
 }
 module.exports={createMusicDownloadService}

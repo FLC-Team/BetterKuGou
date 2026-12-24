@@ -1,4 +1,3 @@
-const { Worker: NodeWorker } = require('node:worker_threads')
 const defaultLogger = require('../logger')
 
 const INITIAL_CHECK_DELAY = 10_000
@@ -44,7 +43,7 @@ function createUpdateService({
   preferredFormat = null,
   onState = () => {},
   logger = defaultLogger,
-  Worker = NodeWorker
+  utilityProcess
 }) {
   const installedFormat = platform === 'linux' && ['AppImage', 'deb', 'rpm'].includes(preferredFormat) ? preferredFormat : null
   let preferences = { autoCheck: true, autoDownload: false, channel: 'stable' }
@@ -108,7 +107,7 @@ function createUpdateService({
     const normalized = updateError(error, fallback)
     if (previous?.action === 'verify') downloadedFile = null
     publish({
-      status: 'error', progress: null, error: normalized,
+      status: 'error', progress: null, source: null, error: normalized,
       downloaded: downloadedFile ? state.downloaded : null,
       message: normalized.message
     })
@@ -116,10 +115,10 @@ function createUpdateService({
     logger.warn('updateService', '更新任务失败', { action: previous?.action, ...normalized })
   }
 
-  /** Worker identity checks isolate late errors or messages from a subsequently rebuilt worker. */
+  /** Launch the updater on demand and ignore messages from a superseded process. */
   function ensureWorker() {
     if (worker) return worker
-    const instance = new Worker(workerPath, { workerData: { downloadRoot } })
+    const instance = utilityProcess.fork(workerPath, [downloadRoot], { serviceName: 'BetterKuGou Updater' })
     worker = instance
     instance.on('message', message => {
       if (worker === instance && !stopped) handleMessage(message)
@@ -128,18 +127,14 @@ function createUpdateService({
       if (worker !== instance || stopped) return
       worker = null
       failTask(error, 'UPDATE_WORKER_FAILED')
-      try {
-        Promise.resolve(instance.terminate()).catch(terminationError => {
-          logger.warn('updateService', '结束异常更新线程失败', terminationError)
-        })
-      } catch (terminationError) {
-        logger.warn('updateService', '结束异常更新线程失败', terminationError)
+      try { instance.kill() } catch (terminationError) {
+        logger.warn('updateService', '结束异常更新进程失败', terminationError)
       }
     })
     instance.on('exit', code => {
       if (worker !== instance || stopped) return
       worker = null
-      failTask({ code: 'UPDATE_WORKER_EXIT', message: `更新线程已退出（${code}），请重试。` })
+      failTask({ code: 'UPDATE_WORKER_EXIT', message: `更新进程已退出（${code}），请重试。` })
     })
     return instance
   }
@@ -178,14 +173,15 @@ function createUpdateService({
     if (!message || !task || message.id !== task.id) return
     if (message.type === 'progress' && task.action === 'download') {
       const progress = message.progress || {}
+      const source = ['github', 'proxy', 'custom-mirror'].includes(progress.source) ? progress.source : null
       publish({
         progress: {
           received: Number.isFinite(progress.received) ? progress.received : 0,
           total: Number.isFinite(progress.total) ? progress.total : 0,
           percent: Number.isFinite(progress.percent) ? Math.max(0, Math.min(100, progress.percent)) : null,
-          source: progress.source === 'github' ? 'github' : 'proxy'
+          source
         },
-        source: progress.source === 'github' ? 'github' : 'proxy'
+        source
       })
       return
     }
@@ -232,8 +228,8 @@ function createUpdateService({
 
   function startCheck(origin) {
     if (stopped || task) return getState()
-    publish({ status: 'checking', progress: null, error: null, message: '正在检查更新…' })
-    sendTask('check', { currentVersion, channel: preferences.channel, platform, arch, preferredFormat: installedFormat }, origin)
+    publish({ status: 'checking', source: null, progress: null, error: null, message: '正在检查更新…' })
+    sendTask('check', { currentVersion, channel: preferences.channel, platform, arch, preferredFormat: installedFormat, ...(preferences.mirror && { mirror: preferences.mirror }) }, origin)
     return getState()
   }
 
@@ -252,38 +248,41 @@ function createUpdateService({
     downloadedFile = null
     publish({
       status: 'downloading', selectedAssetId: asset.id, downloaded: null,
-      progress: { received: 0, total: asset.size || 0, percent: 0, source: 'proxy' },
+      source: null, progress: { received: 0, total: asset.size || 0, percent: null, source: null },
       error: null, message: '正在下载更新包…'
     })
-    sendTask('download', { release: copy(candidate), asset: copy(asset) }, origin)
+    sendTask('download', { release: copy(candidate), asset: copy(asset), ...(preferences.mirror && { mirror: preferences.mirror }) }, origin)
     return getState()
   }
 
   /** Apply only persisted preferences; unrelated settings broadcasts keep the existing schedule. */
   function configure(options = {}) {
     if (stopped) return getState()
+    const mirrorUrl = options.mirror?.enabled === true && typeof options.mirror.url === 'string' ? options.mirror.url : ''
     const next = {
       autoCheck: typeof options.autoCheck === 'boolean' ? options.autoCheck : true,
       autoDownload: typeof options.autoDownload === 'boolean' ? options.autoDownload : false,
-      channel: options.channel === 'beta' ? 'beta' : 'stable'
+      channel: options.channel === 'beta' ? 'beta' : 'stable',
+      mirror: mirrorUrl ? { url: mirrorUrl, enabled: true } : null
     }
     const first = !configured
     const channelChanged = preferences.channel !== next.channel
+    const mirrorChanged = (preferences.mirror?.url || '') !== mirrorUrl
     const autoCheckChanged = preferences.autoCheck !== next.autoCheck
     const disabledAutoDownload = preferences.autoDownload && !next.autoDownload
     const enabledAutoDownload = !preferences.autoDownload && next.autoDownload
     preferences = next
     configured = true
-    if (channelChanged) {
+    if (channelChanged || mirrorChanged) {
       invalidateTask()
       candidate = null
       downloadedFile = null
       publish({
         status: 'idle', channel: next.channel, release: null, selectedAssetId: null,
         downloaded: null, progress: null, error: null, source: null, checkedAt: null,
-        message: '已切换更新渠道'
+        message: channelChanged ? '已切换更新渠道' : '已更新加速源设置'
       })
-      if (!first) startCheck('configuration')
+      if (!first && (channelChanged || next.autoCheck)) startCheck('configuration')
       scheduleCheck(first ? INITIAL_CHECK_DELAY : CHECK_INTERVAL)
     } else {
       if (autoCheckChanged && !next.autoCheck && task?.action === 'check' && task.origin === 'automatic') {
@@ -327,7 +326,7 @@ function createUpdateService({
     return promise
   }
 
-  /** Cancel work and wait briefly for IO cleanup; unresponsive workers are terminated. */
+  /** Cancel work and await process exit, bounding both graceful and forced shutdown. */
   function stop() {
     if (stopPromise) return stopPromise
     stopped = true
@@ -353,19 +352,17 @@ function createUpdateService({
       }
       const terminate = () => {
         try {
-          Promise.resolve(instance.terminate()).then(finish, error => {
-            logger.warn('updateService', '强制结束更新线程失败', error)
-            finish()
-          })
+          if (!instance.kill()) finish()
+          else if (!finished) timeout = setTimeout(finish, STOP_TIMEOUT)
         } catch (error) {
-          logger.warn('updateService', '强制结束更新线程失败', error)
+          logger.warn('updateService', '强制结束更新进程失败', error)
           finish()
         }
       }
       instance.once('exit', finish)
       timeout = setTimeout(terminate, STOP_TIMEOUT)
       try { instance.postMessage({ id: ++nextId, action: 'stop' }) } catch (error) {
-        logger.warn('updateService', '通知更新线程停止失败', error)
+        logger.warn('updateService', '通知更新进程停止失败', error)
         terminate()
       }
     })

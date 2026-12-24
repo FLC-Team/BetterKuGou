@@ -5,8 +5,7 @@ const path = require('node:path')
 const crypto = require('node:crypto')
 const { EventEmitter, once } = require('node:events')
 const { Readable, PassThrough, Writable } = require('node:stream')
-const { Worker } = require('node:worker_threads')
-const { parseVersion, compareVersions, selectAssets, createTransport, createUpdateEngine, attachWorker } = require('../electron/services/updateWorker.cjs')
+const { parseVersion, compareVersions, selectAssets, normalizeMirrorUrl, createChromiumRequest, createTransport, createUpdateEngine, attachWorker } = require('../electron/services/updateWorker.cjs')
 const { releaseAssetGroups } = require('../electron/services/updateAssets.cjs')
 
 const repository = 'FLC-Team/BetterKuGou'
@@ -79,6 +78,28 @@ function createEngine(t, handler, { officialResponse = () => jsonResponse(rawRel
   const fixture = requestFixture((url, index) => url.startsWith(officialEndpoint) ? officialResponse(url) : handler(url, index))
   return { engine: createUpdateEngine({ downloadRoot: directory, request: fixture.request, ...options }), directory, ...fixture }
 }
+
+test('a confirmed custom accelerator serves only fixed-repository fallback URLs and cannot authenticate an asset', async t => {
+  const mirror = { url: 'https://accelerator.example.org/forward', enabled: true }
+  const prefix = normalizeMirrorUrl(mirror.url)
+  const install = normalizedPackage()
+  const fixture = createEngine(t, url => url.startsWith(prefix)
+    ? (url.includes('api.github.com') ? jsonResponse([rawRelease()]) : { headers: {}, body: packageBytes })
+    : { status: 503 })
+  const checked = await fixture.engine.check({ ...target, mirror })
+  assert.equal(checked.source, 'custom-mirror')
+  assert.match(fixture.calls[0].url, /^https:\/\/api\.github\.com\//)
+  assert.equal(fixture.calls[1].url, prefix + fixture.calls[0].url)
+  const record = await fixture.engine.download({ ...install, mirror })
+  assert.equal(record.source, 'custom-mirror')
+  assert.equal(fixture.calls[4].url, prefix + install.asset.url)
+  assert.equal(fixture.calls[2].url, `https://api.github.com/repos/${repository}/releases/tags/v1.1.0`)
+  const untrusted = createEngine(t, () => ({ headers: {}, body: packageBytes }), { officialResponse: () => ({ status: 503 }) })
+  await assert.rejects(untrusted.engine.download({ ...install, mirror }), { code: 'UNVERIFIED_RELEASE' })
+  assert.equal(untrusted.calls.length, 1)
+  for (const input of ['http://accelerator.example.org/', 'https://127.0.0.1/', 'https://example.local/',
+    'https://user@accelerator.example.org/', 'https://accelerator.example.org/?q=x', 'https://api.github.com/']) assert.equal(normalizeMirrorUrl(input), '')
+})
 
 test('SemVer compares numeric components, prereleases, build metadata and rejects malformed versions', () => {
   assert.equal(parseVersion('v0.1.6-alpha-pre1').version, '0.1.6-alpha-pre1')
@@ -156,7 +177,7 @@ test('split packages take priority and only exact historical filenames can fall 
   assert.deepEqual(select(unknown), [])
 })
 
-test('check uses the fixed proxy first, sorts versions and excludes draft and tag prereleases on stable', async t => {
+test('check uses the official release API first, sorts versions and excludes draft and tag prereleases on stable', async t => {
   const { engine, calls } = createEngine(t, () => jsonResponse([
     rawRelease('1.9.0'), rawRelease('1.10.0'), rawRelease('3.0.0', { draft: true }), rawRelease('4.0.0-beta.1'), rawRelease('5.0.0', { prerelease: true }), rawRelease('nightly')
   ]), { now: () => Date.parse('2026-10-17T00:00:00Z') })
@@ -165,9 +186,9 @@ test('check uses the fixed proxy first, sorts versions and excludes draft and ta
   assert.equal(result.release.defaultAssetId, 71)
   assert.equal(result.release.assets[0].digest, packageDigest)
   assert.equal(result.checkedAt, '2026-10-17T00:00:00.000Z')
-  assert.equal(result.source, 'proxy')
+  assert.equal(result.source, 'github')
   assert.equal(calls.length, 1)
-  assert.match(calls[0].url, /^https:\/\/git\.tangbai\.cc\/https:\/\/api\.github\.com\/repos\/FLC-Team\/BetterKuGou\/releases\?per_page=100&page=1$/)
+  assert.equal(calls[0].url, 'https://api.github.com/repos/FLC-Team/BetterKuGou/releases?per_page=100&page=1')
   assert.equal((await engine.check({ ...target, channel: 'beta' })).release.version, '5.0.0')
 })
 
@@ -223,7 +244,7 @@ test('Linux checks prefer a newer release of the installed format and retain sam
 test('current/newer installed version yields no update; absent channel releases remain distinguishable', async t => {
   const { engine } = createEngine(t, () => jsonResponse([rawRelease('1.0.0')]))
   const current = await engine.check(target)
-  assert.deepEqual(current, { release: null, hasReleases: true, latestVersion: '1.0.0', source: 'proxy', checkedAt: current.checkedAt })
+  assert.deepEqual(current, { release: null, hasReleases: true, latestVersion: '1.0.0', source: 'github', checkedAt: current.checkedAt })
   assert.equal((await engine.check({ ...target, currentVersion: '2.0.0' })).release, null)
   const empty = createEngine(t, () => jsonResponse([]))
   const noRelease = await empty.engine.check(target)
@@ -234,24 +255,34 @@ test('current/newer installed version yields no update; absent channel releases 
 })
 
 for (const failure of [
-  { name: 'HTML', response: { headers: { 'content-type': 'text/html' }, body: '<html>Proxy failure</html>' } },
+  { name: 'HTML', response: { headers: { 'content-type': 'text/html' }, body: '<html>Gateway failure</html>' } },
   { name: 'invalid JSON', response: { body: '{' } },
   { name: 'invalid schema', response: jsonResponse({ message: 'error' }) },
   { name: 'HTTP 403', response: { status: 403 } },
-  { name: 'network failure', response: { error: Object.assign(new Error('connection reset'), { code: 'ECONNRESET' }) } }
+  { name: 'unreachable proxy route', response: { error: new Error('net::ERR_PROXY_CONNECTION_FAILED') } },
+  { name: 'wrong repository redirect', response: { status: 302, headers: { location: 'https://api.github.com/repos/other/project/releases' } } }
 ]) {
-  test(`metadata ${failure.name} falls back to GitHub with the same repository`, async t => {
-    const { engine, calls } = createEngine(t, url => url.startsWith('https://git.tangbai.cc/') ? failure.response : jsonResponse([rawRelease()]))
+  test(`metadata ${failure.name} falls back to the fixed mirror for the same repository`, async t => {
+    const { engine, calls } = createEngine(t, url => url.startsWith('https://api.github.com/') ? failure.response : jsonResponse([rawRelease()]))
     const result = await engine.check(target)
-    assert.equal(result.source, 'github')
+    assert.equal(result.source, 'proxy')
     assert.equal(calls.length, 2)
-    assert.match(calls[1].url, /^https:\/\/api\.github\.com\/repos\/FLC-Team\/BetterKuGou\//)
+    assert.equal(calls[1].url, 'https://git.tangbai.cc/' + calls[0].url)
   })
 }
 
+test('an empty or stale mirror cannot confirm the latest version when the official API is unreachable', async t => {
+  for (const releases of [[], [rawRelease('0.9.9')], [rawRelease('1.0.0')]]) {
+    const { engine, calls } = createEngine(t, url => url.startsWith('https://api.github.com/')
+      ? { error: new Error('net::ERR_PROXY_CONNECTION_FAILED') } : jsonResponse(releases))
+    await assert.rejects(engine.check(target), { code: 'UNCONFIRMED_RELEASE' })
+    assert.equal(calls.length, 2)
+  }
+})
+
 test('metadata size and request timeout are bounded, with cancellation bypassing fallback', async t => {
-  const large = createEngine(t, url => url.startsWith('https://git.tangbai.cc/') ? { body: Buffer.alloc(8 * 1024 * 1024 + 1) } : jsonResponse([]))
-  assert.equal((await large.engine.check(target)).source, 'github')
+  const large = createEngine(t, url => url.startsWith('https://api.github.com/') ? { body: Buffer.alloc(8 * 1024 * 1024 + 1) } : jsonResponse([rawRelease()]))
+  assert.equal((await large.engine.check(target)).source, 'proxy')
   const timed = createEngine(t, () => ({ hang: true }), { metadataTimeout: 15 })
   await assert.rejects(timed.engine.check(target), { code: 'TIMEOUT' })
   assert.equal(timed.calls.length, 2)
@@ -268,17 +299,59 @@ test('HTTPS redirects follow approved hosts and reject insecure, unknown and loo
   const approved = requestFixture((_url, index) => index === 1
     ? { status: 302, headers: { location: 'https://release-assets.githubusercontent.com/fixture' } }
     : { headers: { 'content-type': 'application/octet-stream' }, body: packageBytes })
-  const response = await createTransport({ request: approved.request }).open('https://github.com/FLC-Team/BetterKuGou/releases')
+  const options = { allowRedirect: () => true }
+  const response = await createTransport({ request: approved.request }).open('https://github.com/FLC-Team/BetterKuGou/releases', options)
   const chunks = []
   for await (const chunk of response) chunks.push(chunk)
   assert.deepEqual(Buffer.concat(chunks), packageBytes)
   for (const location of ['http://github.com/fixture', 'https://untrusted.example/fixture', 'https://github.com:444/fixture']) {
     const bad = requestFixture(() => ({ status: 302, headers: { location } }))
-    await assert.rejects(createTransport({ request: bad.request }).open('https://github.com/fixture'), { code: 'NETWORK' })
+    await assert.rejects(createTransport({ request: bad.request }).open('https://github.com/fixture', options), { code: 'NETWORK' })
+    assert.equal(bad.calls.length, 1)
   }
   const loop = requestFixture(() => ({ status: 302, headers: { location: '/loop' } }))
-  await assert.rejects(createTransport({ request: loop.request }).open('https://github.com/fixture'), { code: 'NETWORK' })
+  await assert.rejects(createTransport({ request: loop.request }).open('https://github.com/fixture', options), { code: 'NETWORK' })
   assert.equal(loop.calls.length, 6)
+})
+
+test('Chromium manual redirects are aborted before transport requests an approved CDN URL', async () => {
+  const direct = normalizedPackage().asset.url
+  const cdn = 'https://release-assets.githubusercontent.com/github-production-release-asset/probe?sig=fixture'
+  const calls = []
+  let aborts = 0
+  const request = createChromiumRequest({ request(options) {
+    calls.push(options)
+    const req = new EventEmitter()
+    req.abort = () => { aborts++ }
+    req.end = () => queueMicrotask(() => {
+      if (options.url === direct) req.emit('redirect', 302, 'GET', cdn)
+      else req.emit('response', Object.assign(Readable.from([packageBytes]), { statusCode: 200, headers: {} }))
+    })
+    return req
+  } })
+  const response = await createTransport({ request }).open(direct, { allowRedirect: target => target.href === cdn })
+  const chunks = []
+  for await (const chunk of response) chunks.push(chunk)
+  assert.deepEqual(Buffer.concat(chunks), packageBytes)
+  assert.deepEqual(calls.map(item => item.url), [direct, cdn])
+  assert.ok(calls.every(item => item.redirect === 'manual' && item.cache === 'no-store'))
+  assert.equal(aborts, 1)
+})
+
+test('asset redirects can reach the GitHub CDN but cannot select a different GitHub package', async t => {
+  const direct = normalizedPackage().asset.url
+  const cdn = 'https://release-assets.githubusercontent.com/github-production-release-asset/probe?sig=fixture'
+  const wrong = 'https://github.com/other/project/releases/download/v2.0.0/setup.exe'
+  for (const target of [cdn, wrong]) {
+    const { engine, calls } = createEngine(t, url => url === direct
+      ? { status: 302, headers: { location: target } }
+      : { headers: {}, body: packageBytes })
+    const record = await engine.download(normalizedPackage())
+    const expected = target === cdn ? cdn : 'https://git.tangbai.cc/' + direct
+    assert.equal(calls[2].url, expected)
+    assert.equal(record.source, target === cdn ? 'github' : 'proxy')
+    assert.equal(calls.some(item => item.url === wrong), false)
+  }
 })
 
 test('downloads stream to a dedicated file and reuse intact cache after official verification', async t => {
@@ -286,7 +359,7 @@ test('downloads stream to a dedicated file and reuse intact cache after official
   const progress = []
   const record = await engine.download(normalizedPackage(), { onProgress: value => progress.push(value) })
   assert.equal(path.dirname(record.path), directory)
-  assert.equal(record.source, 'proxy')
+  assert.equal(record.source, 'github')
   assert.equal(record.digest, packageDigest)
   assert.equal(record.format, 'exe')
   assert.equal(record.platform, 'win32')
@@ -298,7 +371,7 @@ test('downloads stream to a dedicated file and reuse intact cache after official
   assert.equal((await engine.download(normalizedPackage())).source, 'cache')
   assert.equal(calls.length, 3)
   assert.match(calls[0].url, /^https:\/\/api\.github\.com\/repos\/FLC-Team\/BetterKuGou\/releases\/tags\/v1\.1\.0$/)
-  assert.match(calls[1].url, /^https:\/\/git\.tangbai\.cc\//)
+  assert.equal(calls[1].url, normalizedPackage().asset.url)
   assert.equal(calls[2].url, calls[0].url, 'cache reuse still authenticates the official package')
   assert.equal(fs.readdirSync(directory).filter(name => name.endsWith('.part')).length, 0)
 })
@@ -344,11 +417,12 @@ for (const failure of [
   { name: 'truncated stream', response: { headers: {}, body: packageBytes.subarray(0, 4) } },
   { name: 'wrong hash', response: { headers: {}, body: Buffer.alloc(packageBytes.length, 3) } }
 ]) {
-  test(`download ${failure.name} retries from scratch on GitHub and removes temporary files`, async t => {
-    const { engine, calls, directory } = createEngine(t, url => url.startsWith('https://git.tangbai.cc/') ? failure.response : { headers: {}, body: packageBytes })
+  test(`download ${failure.name} retries from scratch on the mirror and removes temporary files`, async t => {
+    const { engine, calls, directory } = createEngine(t, url => url.startsWith('https://github.com/') ? failure.response : { headers: {}, body: packageBytes })
     const record = await engine.download(normalizedPackage())
-    assert.equal(record.source, 'github')
+    assert.equal(record.source, 'proxy')
     assert.equal(calls.length, 3)
+    assert.equal(calls[2].url, 'https://git.tangbai.cc/' + calls[1].url)
     assert.deepEqual(fs.readFileSync(record.path), packageBytes)
     assert.equal(fs.readdirSync(directory).length, 1)
   })
@@ -359,7 +433,7 @@ test('corrupt cached files are rejected by verify and safely replaced by a fresh
   const record = await engine.download(normalizedPackage())
   fs.writeFileSync(record.path, Buffer.alloc(packageBytes.length, 9))
   await assert.rejects(engine.verify({ file: record }), { code: 'HASH_MISMATCH' })
-  assert.equal((await engine.download(normalizedPackage())).source, 'proxy')
+  assert.equal((await engine.download(normalizedPackage())).source, 'github')
   assert.equal(calls.length, 4)
   fs.truncateSync(record.path, 1)
   await assert.rejects(engine.verify({ file: record }), { code: 'SIZE_MISMATCH' })
@@ -372,16 +446,16 @@ test('proxy discovery and file bytes cannot supply their own trust anchor', asyn
   const discovery = rawRelease()
   discovery.assets[0].digest = `sha256:${crypto.createHash('sha256').update(substitutedBytes).digest('hex')}`
   const { engine, directory, calls } = createEngine(t, url => {
+    if (url.startsWith('https://api.github.com/')) return { status: 503 }
     if (url.includes('api.github.com/')) return jsonResponse([discovery])
-    return { headers: {}, body: url.startsWith('https://git.tangbai.cc/') ? substitutedBytes : packageBytes }
+    if (url.startsWith('https://github.com/')) return { status: 503 }
+    return { headers: {}, body: substitutedBytes }
   })
   const { release } = await engine.check(target)
-  const record = await engine.download({ release, asset: release.assets[0] })
-  assert.equal(record.digest, packageDigest)
-  assert.equal(record.source, 'github')
-  assert.deepEqual(fs.readFileSync(record.path), packageBytes)
-  assert.equal(fs.readdirSync(directory).length, 1)
-  assert.equal(calls.length, 4)
+  assert.equal(release.assets[0].digest, discovery.assets[0].digest)
+  await assert.rejects(engine.download({ release, asset: release.assets[0] }), { code: 'HASH_MISMATCH' })
+  assert.deepEqual(fs.readdirSync(directory), [])
+  assert.equal(calls.length, 5)
 })
 
 for (const [name, officialResponse] of [
@@ -411,7 +485,7 @@ for (const [name, officialResponse] of [
   })
 }
 
-test('cancellation stops a partial download without trying GitHub and cleans the partial file', async t => {
+test('cancellation during the initial source notification prevents package network and file I/O', async t => {
   const response = new PassThrough()
   let writes = 0
   const fsApi = { ...fs, createWriteStream(...arguments_) {
@@ -422,7 +496,7 @@ test('cancellation stops a partial download without trying GitHub and cleans the
   const abort = new AbortController()
   const running = engine.download(normalizedPackage(), { signal: abort.signal, onProgress: () => { abort.abort() } })
   await assert.rejects(running, { code: 'CANCELLED' })
-  assert.equal(calls.length, 2)
+  assert.equal(calls.length, 1)
   assert.equal(writes, 0, 'a cancelled initial progress callback must not start writing a file')
   assert.deepEqual(fs.readdirSync(directory), [])
 })
@@ -492,7 +566,7 @@ test('disk cache read errors fail before downloading rather than switching sourc
 test('mid-stream errors and total download timeout both discard partial bytes before fallback', async t => {
   for (const kind of ['disconnect', 'timeout']) {
     const { engine, calls, directory } = createEngine(t, url => {
-      if (!url.startsWith('https://git.tangbai.cc/')) return { headers: {}, body: packageBytes }
+      if (url.startsWith('https://git.tangbai.cc/')) return { headers: {}, body: packageBytes }
       if (kind === 'timeout') return { headers: {}, stream: new PassThrough() }
       return { headers: {}, stream: Readable.from((async function * () {
         yield Buffer.from('partial')
@@ -500,8 +574,30 @@ test('mid-stream errors and total download timeout both discard partial bytes be
       })()) }
     }, { downloadTimeout: 15 })
     const record = await engine.download(normalizedPackage())
-    assert.equal(record.source, 'github')
+    assert.equal(record.source, 'proxy')
     assert.equal(calls.length, 3)
+    assert.deepEqual(fs.readFileSync(record.path), packageBytes)
+    assert.equal(fs.readdirSync(directory).length, 1)
+  }
+})
+
+test('unresponsive or continuously slow official downloads fall back after a bounded wait', async t => {
+  for (const kind of ['no headers', 'slow body']) {
+    const { engine, calls, directory } = createEngine(t, url => {
+      if (url.startsWith('https://git.tangbai.cc/')) return { headers: {}, body: packageBytes }
+      if (kind === 'no headers') return { hang: true }
+      return { headers: {}, stream: Readable.from((async function * () {
+        for (const byte of packageBytes) {
+          yield Buffer.from([byte])
+          await new Promise(resolve => setTimeout(resolve, 5))
+        }
+      })()) }
+    }, { responseTimeout: 25, speedWindowMs: 25, minimumBytesPerSecond: 600, idleTimeout: 500, downloadTimeout: 1000 })
+    const progress = []
+    const record = await engine.download(normalizedPackage(), { onProgress: value => progress.push(value) })
+    assert.equal(record.source, 'proxy')
+    assert.equal(calls.length, 3)
+    assert.deepEqual(progress.filter(value => value.percent === 0).map(value => value.source), ['github', 'proxy'])
     assert.deepEqual(fs.readFileSync(record.path), packageBytes)
     assert.equal(fs.readdirSync(directory).length, 1)
   }
@@ -524,7 +620,7 @@ test('progress messages are throttled during chunk streaming and end with verifi
   assert.equal(progress.at(-1).received, packageBytes.length)
   assert.equal(progress.at(-1).percent, 100)
   assert.ok(progress.length < chunks.length)
-  assert.ok(progress.every(event => event.source === 'proxy' && event.total === packageBytes.length))
+  assert.ok(progress.every(event => event.source === 'github' && event.total === packageBytes.length))
 })
 
 test('worker rejects arbitrary repository URLs, file names and verify paths before network or access', async t => {
@@ -542,7 +638,8 @@ test('worker serializes commands while cancel interrupts immediately and retains
   const port = new EventEmitter()
   const messages = []
   port.postMessage = message => { messages.push(message); port.emit('posted', message) }
-  port.close = () => { port.closed = true; port.emit('closed') }
+  const send = data => port.emit('message', { data })
+  const exit = () => port.emit('closed')
   const starts = []
   const engine = { check(payload, { signal, onProgress }) {
     starts.push(payload.id)
@@ -552,29 +649,29 @@ test('worker serializes commands while cancel interrupts immediately and retains
     })
     return Promise.resolve({ release: null })
   } }
-  attachWorker(port, engine)
+  attachWorker(port, engine, exit)
   const firstProgress = once(port, 'posted')
-  port.emit('message', { id: 1, action: 'check' })
+  send({ id: 1, action: 'check' })
   await firstProgress
-  port.emit('message', { id: 10, action: 'cancel', targetId: 999 })
+  send({ id: 10, action: 'cancel', targetId: 999 })
   assert.equal(messages.at(-1).result.cancelled, false)
-  port.emit('message', { id: 11, action: 'cancel', targetId: 1 })
-  port.emit('message', { id: 2, action: 'check' })
+  send({ id: 11, action: 'cancel', targetId: 1 })
+  send({ id: 2, action: 'check' })
   const closed = once(port, 'closed')
   await new Promise(resolve => setTimeout(resolve, 25))
   assert.deepEqual(starts, [1, 2])
   assert.ok(messages.some(message => message.id === 1 && message.error?.code === 'CANCELLED'))
   assert.ok(messages.some(message => message.id === 2 && message.type === 'result'))
-  port.emit('message', { id: 12, action: 'stop' })
+  send({ id: 12, action: 'stop' })
   await closed
-  assert.equal(port.closed, true)
+  assert.equal(port.listenerCount('message'), 0)
 })
 
 test('worker stop aborts the running task, rejects queued work and closes the port after cleanup', async () => {
   const port = new EventEmitter()
   const messages = []
   port.postMessage = message => messages.push(message)
-  port.close = () => port.emit('closed')
+  const send = data => port.emit('message', { data })
   let started
   const ready = new Promise(resolve => { started = resolve })
   const starts = []
@@ -582,12 +679,12 @@ test('worker stop aborts the running task, rejects queued work and closes the po
     starts.push(payload.id)
     started()
     await new Promise((_resolve, reject) => signal.addEventListener('abort', () => reject(Object.assign(new Error('cancelled'), { code: 'CANCELLED' })), { once: true }))
-  } })
-  port.emit('message', { id: 1, action: 'check' })
+  } }, () => port.emit('closed'))
+  send({ id: 1, action: 'check' })
   await ready
-  port.emit('message', { id: 2, action: 'check' })
+  send({ id: 2, action: 'check' })
   const closed = once(port, 'closed')
-  port.emit('message', { id: 3, action: 'stop' })
+  send({ id: 3, action: 'stop' })
   await closed
   assert.deepEqual(starts, [1])
   assert.ok(messages.some(message => message.id === 1 && message.error?.code === 'CANCELLED'))
@@ -599,7 +696,7 @@ test('rapid channel changes cancel queued commands while previous cancellation i
   const port = new EventEmitter()
   const messages = []
   port.postMessage = message => { messages.push(message); port.emit('posted', message) }
-  port.close = () => port.emit('closed')
+  const send = data => port.emit('message', { data })
   const starts = []
   attachWorker(port, { check(payload, { signal, onProgress }) {
     starts.push(payload.id)
@@ -608,36 +705,34 @@ test('rapid channel changes cancel queued commands while previous cancellation i
       signal.addEventListener('abort', () => setTimeout(() => reject(Object.assign(new Error('cancelled'), { code: 'CANCELLED' })), 15), { once: true })
     })
     return Promise.resolve({ release: null })
-  } })
+  } }, () => port.emit('closed'))
   const ready = once(port, 'posted')
-  port.emit('message', { id: 1, action: 'check' })
+  send({ id: 1, action: 'check' })
   await ready
-  port.emit('message', { id: 101, action: 'cancel', targetId: 1 })
-  port.emit('message', { id: 2, action: 'check' })
-  port.emit('message', { id: 102, action: 'cancel', targetId: 2 })
+  send({ id: 101, action: 'cancel', targetId: 1 })
+  send({ id: 2, action: 'check' })
+  send({ id: 102, action: 'cancel', targetId: 2 })
   assert.equal(messages.at(-1).result.cancelled, true)
-  port.emit('message', { id: 3, action: 'check' })
+  send({ id: 3, action: 'check' })
   await new Promise(resolve => setTimeout(resolve, 35))
   assert.deepEqual(starts, [1, 3])
   assert.ok(messages.some(message => message.id === 2 && message.error?.code === 'CANCELLED'))
   assert.ok(messages.some(message => message.id === 3 && message.type === 'result'))
   const closed = once(port, 'closed')
-  port.emit('message', { id: 103, action: 'stop' })
+  send({ id: 103, action: 'stop' })
   await closed
 })
 
-test('real Node Worker starts without Electron or injected URL and stops using the agreed protocol', async t => {
-  const { directory } = createEngine(t, () => { throw new Error('unused') })
-  const worker = new Worker(path.resolve(__dirname, '../electron/services/updateWorker.cjs'), { workerData: { downloadRoot: directory, source: 'https://untrusted.example/' } })
-  t.after(async () => { await worker.terminate() })
-  worker.postMessage({ id: 1, action: 'unknown' })
-  const [error] = await once(worker, 'message')
-  assert.equal(error.id, 1)
-  assert.equal(error.error.code, 'INVALID_INPUT')
-  const exited = once(worker, 'exit')
-  worker.postMessage({ id: 2, action: 'stop' })
-  const [result] = await once(worker, 'message')
-  assert.equal(result.result.stopped, true)
-  const [exitCode] = await exited
-  assert.equal(exitCode, 0)
+test('the updater rejects unsupported utility messages and exits when the parent disconnects', async () => {
+  const port = new EventEmitter()
+  const messages = []
+  port.postMessage = message => messages.push(message)
+  attachWorker(port, {}, () => port.emit('closed'))
+  port.emit('message', { data: { id: 1, action: 'unknown' } })
+  assert.equal(messages[0].id, 1)
+  assert.equal(messages[0].error.code, 'INVALID_INPUT')
+  const exited = once(port, 'closed')
+  port.emit('close')
+  await exited
+  assert.equal(port.listenerCount('message'), 0)
 })

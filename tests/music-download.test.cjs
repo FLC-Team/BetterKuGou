@@ -97,7 +97,7 @@ test('pause and restart restore private tasks paused and account changes cannot 
 })
 
 test('real worker loads from packaged-style directory and task snapshots do not expose paths',async t=>{
-  const dir=await area(t);const folder=path.join(dir,'bundle');await fs.mkdir(folder);for(const name of ['musicDownloadWorker.cjs','musicTransfer.cjs'])await fs.copyFile(path.join(__dirname,'../electron/services',name),path.join(folder,name))
+  const dir=await area(t);const folder=path.join(dir,'bundle');await fs.mkdir(folder);for(const name of ['musicDownloadWorker.cjs','musicTransfer.cjs','mediaProxy.cjs'])await fs.copyFile(path.join(__dirname,'../electron/services',name),path.join(folder,name))
   const service=createMusicDownloadService({workerPath:path.join(folder,'musicDownloadWorker.cjs'),root:path.join(dir,'state'),defaultDownloadPath:path.join(dir,'output'),Worker,logger:{error(){}}});t.after(()=>service.stop());await service.configure({download:{downloadPath:path.join(dir,'output')}});await service.setSession({userid:'a',token:'private-token'});const state=await service.getState();assert.equal(state.userId,'a');assert.deepEqual(state.tasks,[]);assert.equal(JSON.stringify(state).includes('private-token'),false)
 })
 

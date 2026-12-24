@@ -1,3 +1,6 @@
+const WM_ACTIVATEAPP = 0x001c
+const RAISE_DELAY = 60
+
 /** 独立灵动岛窗口；播放器快照与持久化仍由主入口管理，不创建第二个播放时钟。 */
 function createIslandLyricService({ BrowserWindow, screen, preload, page, logger, platform, setLyricWindowFocusable, isQuitting, onReady, onFailure, onCloseRequest, onPosition }) {
   let current = null
@@ -70,6 +73,22 @@ function createIslandLyricService({ BrowserWindow, screen, preload, page, logger
     return remaining <= 0
   }
 
+  /** 等 Windows 完成交接前台后的层级调整，再为仍可见的灵动岛恢复 Z 序。 */
+  function requestRaise(state = current) {
+    if (platform !== 'win32' || state !== current || !state?.visible || state.closing || isQuitting()) return
+    clearTimeout(state.raiseTimer)
+    state.raiseTimer = setTimeout(() => {
+      state.raiseTimer = null
+      const win = state.window
+      if (state === current && state.visible && !state.closing && !isQuitting() && !win.isDestroyed() && win.isVisible()) {
+        // Windows 需要 HWND_TOPMOST 才能重排同为置顶的窗口。Electron 的置顶操作不激活窗口。
+        win.setAlwaysOnTop(true, 'screen-saver')
+        syncPointer(state)
+      }
+    }, RAISE_DELAY)
+    state.raiseTimer?.unref?.()
+  }
+
   /** 隐藏策略只改变辅助窗口可见性，暂停、全屏避让均不改播放或启用偏好。 */
   function updateVisibility(temporarilyHidden = false) {
     const state = current
@@ -83,8 +102,15 @@ function createIslandLyricService({ BrowserWindow, screen, preload, page, logger
       (!hiddenForIdle || Boolean(state.previewing || state.dragging || state.savingPosition))
     if (state.visible === visible && !(temporarilyHidden && visible)) return
     state.visible = visible
-    if (visible) state.window.showInactive()
-    else { state.window.hide(); state.dragging = null; setInteractive(false) }
+    if (visible) {
+      state.window.showInactive()
+      requestRaise(state)
+    } else {
+      clearTimeout(state.raiseTimer)
+      state.window.hide()
+      state.dragging = null
+      setInteractive(false)
+    }
     syncPointer(state)
   }
 
@@ -232,6 +258,7 @@ function createIslandLyricService({ BrowserWindow, screen, preload, page, logger
       clearInterval(state.pointerTimer)
       clearTimeout(state.previewTimer)
       clearTimeout(state.idleTimer)
+      clearTimeout(state.raiseTimer)
       for (const event of displayEvents) screen.removeListener(event, fit)
     }
     for (const event of displayEvents) screen.on(event, fit)
@@ -243,6 +270,11 @@ function createIslandLyricService({ BrowserWindow, screen, preload, page, logger
     }
     win.setIgnoreMouseEvents(true, { forward: true })
     if (platform !== 'linux') win.setOpacity?.(preferences.opacity ?? 1)
+    if (platform === 'win32') {
+      const raiseAfterActivation = () => requestRaise(state)
+      win.on('blur', raiseAfterActivation)
+      win.hookWindowMessage(WM_ACTIVATEAPP, raiseAfterActivation)
+    }
     win.on('close', event => {
       if (state.closing || isQuitting()) return
       event.preventDefault()
@@ -283,7 +315,7 @@ function createIslandLyricService({ BrowserWindow, screen, preload, page, logger
     return state.ready
   }
 
-  return { show, close, send, isSender, canOpenMainWindow, setInteractive, configure, preview, beginDrag, drag, endDrag, setExternalFullscreen, setLyricView }
+  return { show, close, send, isSender, canOpenMainWindow, setInteractive, configure, preview, beginDrag, drag, endDrag, setExternalFullscreen, setLyricView, requestRaise }
 }
 
 module.exports = { createIslandLyricService }

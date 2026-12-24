@@ -149,15 +149,21 @@ export function processLyricContent(content, rawData = null, options = {}) {
   return { content: processed, rawData: encodedLanguage ? { ...rawData, language: encodedLanguage } : rawData }
 }
 
-/** Return available Japanese romanization aligned to the same millisecond timeline as lyrics. */
-export function readLyricRomanization(content, rawData = null) {
+/** Keep available phonetics indexed by source row so identical timestamps stay distinguishable. */
+export function readLyricRomanizationRows(content, rawData = null) {
   if (typeof content !== 'string' || !japaneseText.test(timedText(content))) return []
   const rows = readLanguage(content, rawData)?.content.find(item => item?.type === 0)?.lyricContent
   if (!Array.isArray(rows)) return []
-  const pronunciation = rows.map(row => {
+  return rows.map(row => {
     const text = Array.isArray(row) ? row.filter(value => typeof value === 'string').join(' ').trim() : ''
-    return [/\p{Script=Latin}/u.test(text) && !/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(text) ? text : '']
+    return /\p{Script=Latin}/u.test(text) && !/[\p{Script=Han}\p{Script=Hiragana}\p{Script=Katakana}\p{Script=Hangul}]/u.test(text) ? text : ''
   })
-  return parseDesktopLyrics(content, { language: { content: [{ type: 1, lyricContent: pronunciation }] } })
-    .filter(line => line.translation).map(line => ({ time: line.time, text: line.translation }))
+}
+
+/** Return available Japanese romanization aligned to the same millisecond timeline as lyrics. */
+export function readLyricRomanization(content, rawData = null) {
+  const romanizationRows = readLyricRomanizationRows(content, rawData)
+  if (!romanizationRows.length) return []
+  return parseDesktopLyrics(content, null, { romanizationRows })
+    .filter(line => line.romanization).map(line => ({ time: line.time, text: line.romanization }))
 }

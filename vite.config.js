@@ -16,7 +16,8 @@ function copyElectronPages() {
     },
     async closeBundle() {
       await mkdir(outputDirectory, { recursive: true })
-      await Promise.all(['loading.html', 'desktopLyric.html', 'islandLyric.html', 'taskbarLyric.html', 'lyricLineMotion.js'].map(file =>
+      await Promise.all(['loading.html', 'desktopLyric.html', 'islandLyric.html', 'taskbarLyric.html', 'lyricLineMotion.js',
+        'audioVisualizer.html', 'audioVisualizerOverlay.mjs', 'audioVisualizerPlot.mjs'].map(file =>
         copyFile(path.join(sourceRoot, 'electron', file), path.join(outputDirectory, file))
       ))
     }

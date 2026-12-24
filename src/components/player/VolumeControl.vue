@@ -1,9 +1,11 @@
 <template>
   <div ref="control" class="volume-control" :class="{ 'volume-control-lyric': variant === 'lyric' }"
        @contextmenu.prevent.stop="openEditor">
-    <button ref="muteButton" type="button" class="volume-button" @click="$emit('toggle-mute')"
+    <button ref="muteButton" type="button" class="volume-button" :class="{ 'is-adjusting': volumePress?.held }"
+            @click="handleMuteClick" @pointerdown="beginVolumePress" @lostpointercapture="finishVolumePress"
+            @pointerleave="leaveVolumePress"
             :aria-label="muted ? '取消静音' : '静音'" :aria-pressed="muted"
-            :title="`${muted ? '取消静音' : '静音'}；右键输入音量`">
+            :title="`${muted ? '取消静音' : '静音'}；长按后上下拖动调节音量；右键输入音量`">
       <svg class="volume-icon" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
         <path class="volume-speaker" d="M3 9h4l5-4v14l-5-4H3Z" />
         <path class="volume-wave" :class="{ 'is-visible': iconLevel >= 1 }" d="M14.5 9a5 5 0 0 1 0 6" />
@@ -44,6 +46,10 @@
 import contextMenuManager from '../../utils/contextMenuManager.js'
 import AnimatedSlider from '../common/AnimatedSlider.vue'
 
+const volumeHoldMs = 350
+const volumeHoldTolerance = 8
+const volumePerPixel = 0.5
+
 export default {
   name: 'VolumeControl',
   components: { AnimatedSlider },
@@ -56,20 +62,90 @@ export default {
   emits: ['change', 'toggle-mute'],
   data() {
     return { editorOpen: false,
-      draft: '', error: '', position: { x: 0, y: 0 }, disposed: false }
+      draft: '', error: '', position: { x: 0, y: 0 }, disposed: false,
+      volumePress: null, suppressVolumeClick: false }
   },
   computed: {
     muted() { return this.isMuted || this.volume === 0 },
     iconLevel() { return this.muted ? 0 : this.volume <= 30 ? 1 : this.volume <= 60 ? 2 : 3 }
   },
   watch: {
-    active(value) { if (!value) this.closeEditor() }
+    active(value) {
+      if (value) return
+      this.cancelVolumePress()
+      this.closeEditor()
+    }
   },
   beforeUnmount() {
     this.disposed = true
+    this.cancelVolumePress()
     this.closeEditor()
   },
   methods: {
+    /** Keep the normal button click unless a held mouse press becomes a volume adjustment. */
+    beginVolumePress(event) {
+      if (!this.active || this.disposed || event.pointerType !== 'mouse' || event.button !== 0 || !event.isPrimary) return
+      this.cancelVolumePress()
+      this.suppressVolumeClick = false
+      this.volumePress = { id: event.pointerId, startX: event.clientX, startY: event.clientY, y: event.clientY, held: false }
+      const press = this.volumePress
+      press.timer = setTimeout(() => {
+        const button = this.$refs.muteButton
+        if (!button?.isConnected) { this.cancelVolumePress(); return }
+        try { button.setPointerCapture(press.id) } catch (error) {
+          if (error?.name !== 'NotFoundError') throw error
+          this.cancelVolumePress()
+          return
+        }
+        press.held = true
+        press.level = this.volume
+        press.lastValue = Math.round(this.volume)
+        this.suppressVolumeClick = true
+        this.closeEditor()
+      }, volumeHoldMs)
+      window.addEventListener('blur', this.cancelVolumePress)
+      window.addEventListener('pointermove', this.moveVolumePress, true)
+      window.addEventListener('pointerup', this.finishVolumePress, true)
+      window.addEventListener('pointercancel', this.finishVolumePress, true)
+    },
+    moveVolumePress(event) {
+      const press = this.volumePress
+      if (!press || press.id !== event.pointerId) return
+      if ((event.buttons & 1) === 0) { this.cancelVolumePress(); return }
+      const previousY = press.y
+      press.y = event.clientY
+      if (!press.held) {
+        if (Math.hypot(event.clientX - press.startX, event.clientY - press.startY) > volumeHoldTolerance) this.cancelVolumePress()
+        return
+      }
+      press.level = Math.max(0, Math.min(100, press.level + (previousY - press.y) * volumePerPixel))
+      const value = Math.round(press.level)
+      if (value === press.lastValue) return
+      press.lastValue = value
+      this.$emit('change', value)
+    },
+    finishVolumePress(event) { if (this.volumePress?.id === event.pointerId) this.cancelVolumePress() },
+    leaveVolumePress(event) { if (!this.volumePress?.held) this.finishVolumePress(event) },
+    cancelVolumePress() {
+      const press = this.volumePress
+      if (!press) return
+      this.volumePress = null
+      clearTimeout(press.timer)
+      window.removeEventListener('blur', this.cancelVolumePress)
+      window.removeEventListener('pointermove', this.moveVolumePress, true)
+      window.removeEventListener('pointerup', this.finishVolumePress, true)
+      window.removeEventListener('pointercancel', this.finishVolumePress, true)
+      const button = this.$refs.muteButton
+      if (button?.hasPointerCapture(press.id)) button.releasePointerCapture(press.id)
+    },
+    handleMuteClick(event) {
+      if (!this.active || this.disposed) return
+      if (this.suppressVolumeClick && event.detail > 0) {
+        this.suppressVolumeClick = false
+        return
+      }
+      this.$emit('toggle-mute')
+    },
     /** 在两处播放界面共用菜单互斥及草稿；确认之前不改变真实音量。 */
     async openEditor() {
       if (!this.active || this.disposed) return
@@ -130,6 +206,7 @@ export default {
 .volume-control { display: flex; align-items: center; gap: 5px; flex-shrink: 0; color: var(--color-text-secondary); --volume-track-color: var(--color-border); --volume-fill-color: var(--color-primary); }
 .volume-button, .volume-value { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; height: 30px; padding: 0; border: none; border-radius: var(--radius-sm); background: transparent; color: inherit; cursor: pointer; transition: background-color .16s ease, color .16s ease, scale .16s ease; }
 .volume-button { width: 30px; }
+.volume-button.is-adjusting { cursor: ns-resize; background: var(--bg-hover); }
 .volume-value { min-width: 36px; font-size: 11px; font-variant-numeric: tabular-nums; }
 .volume-button:hover, .volume-value:hover { background: var(--bg-hover); color: var(--color-text); }
 .volume-button:active, .volume-value:active { scale: .94; }

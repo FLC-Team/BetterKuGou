@@ -6,6 +6,7 @@
 class ContextMenuManager {
   constructor() {
     this.activeMenuCloser = null
+    this.activeMenuListeners = new Set()
   }
 
   /**
@@ -18,7 +19,7 @@ class ContextMenuManager {
       this.activeMenuCloser()
     }
     // 设置新的活动菜单
-    this.activeMenuCloser = closeCallback
+    this.setActiveMenuCloser(closeCallback)
   }
 
   /**
@@ -27,7 +28,7 @@ class ContextMenuManager {
    */
   unregisterMenu(closeCallback) {
     if (this.activeMenuCloser === closeCallback) {
-      this.activeMenuCloser = null
+      this.setActiveMenuCloser(null)
     }
   }
 
@@ -37,8 +38,20 @@ class ContextMenuManager {
   closeActiveMenu() {
     if (this.activeMenuCloser) {
       this.activeMenuCloser()
-      this.activeMenuCloser = null
+      this.setActiveMenuCloser(null)
     }
+  }
+
+  /** 通知需在浮层打开期间暂停的交互，并返回移除监听的方法。 */
+  onActiveMenuChange(listener) {
+    this.activeMenuListeners.add(listener)
+    return () => this.activeMenuListeners.delete(listener)
+  }
+
+  setActiveMenuCloser(closer) {
+    if (this.activeMenuCloser === closer) return
+    this.activeMenuCloser = closer
+    this.activeMenuListeners.forEach(listener => listener())
   }
 }
 

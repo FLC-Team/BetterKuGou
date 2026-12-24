@@ -10,6 +10,7 @@ function createAudioEffectsWorker({ send, spawnChild = spawn }) {
   let latencySamples = 0
   let bufferMs = 128, audioGeneration = null, audioQueue = [], audioBlocked = 0, nativeControls = Promise.resolve()
   let flushGeneration = null, flushing = null
+  let spectrumSelection = { instanceId: null, subscriptionId: 0 }
   const sentAudio = new Set(), queuedAudio = new Set(), drainWaiters = new Set()
   const pending = new Map()
   const publish = message => { send(message); if (message.type === 'status') port?.postMessage(message) }
@@ -160,6 +161,9 @@ function createAudioEffectsWorker({ send, spawnChild = spawn }) {
         drainAudio()
       } else if (header.type === 'tempo') {
         if (header.trackId === trackId && header.generation === analysisGeneration) send(header)
+      } else if (header.type === 'builtin-spectrum') {
+        if (enabled && configured && header.generation === audioGeneration && header.instanceId === spectrumSelection.instanceId &&
+          header.subscriptionId === spectrumSelection.subscriptionId) send(header)
       } else if (header.type === 'status' && header.running === false && header.error) failed(new Error(errorText(header.error)), child)
       else if (['status', 'parameters', 'editor', 'dirty'].includes(header.type)) publish(header)
     })
@@ -191,6 +195,7 @@ function createAudioEffectsWorker({ send, spawnChild = spawn }) {
         if (epoch !== lifetime || stopping) return
         if (child !== host) throw new Error('音效宿主已退出，当前使用原始声音')
         result = await request('configure', { ...runtime, chain, tempo })
+        if (enabled && spectrumSelection.instanceId) await request('setBuiltinSpectrum', nativeSpectrumSelection())
       }
       catch (error) { if (epoch === lifetime) failed(error, child); throw error }
       if (epoch !== lifetime || stopping) return
@@ -204,6 +209,22 @@ function createAudioEffectsWorker({ send, spawnChild = spawn }) {
     }
     configuring = configuring.catch(() => {}).then(task)
     return configuring
+  }
+
+  function nativeSpectrumSelection() {
+    const { instanceId, subscriptionId } = spectrumSelection
+    return { instanceId: chain.some(item => item.instanceId === instanceId && item.builtin === 'eq') ? instanceId : null, subscriptionId }
+  }
+
+  /** Keep live controls in the chain used for device-rate changes, rolling back rejected edits. */
+  async function updateInstance(command, payload) {
+    const item = chain.find(entry => entry.instanceId === payload.instanceId)
+    if (!item || (command === 'setBuiltinParameters' && !item.builtin)) throw new Error('效果实例不存在')
+    const field = command === 'setBypass' ? 'bypassed' : 'parameters'
+    const previous = item[field]
+    item[field] = payload[field]
+    try { return await nativeRequest(command, payload) }
+    catch (failure) { if (item[field] === payload[field]) item[field] = previous; throw failure }
   }
 
   /** Scan in a disposable child: a module timeout cannot kill the active effect chain. */
@@ -303,7 +324,7 @@ function createAudioEffectsWorker({ send, spawnChild = spawn }) {
     port.postMessage({ type: 'status', running: configured, enabled, tempo })
   }
 
-  async function stop() {
+  async function stop({ disconnect = false } = {}) {
     stopping = true
     lifetime++
     port?.close(); port = null
@@ -315,6 +336,7 @@ function createAudioEffectsWorker({ send, spawnChild = spawn }) {
     }
     configured = false
     trackId = ''; analysisGeneration = 0; tempo = 120
+    if (!disconnect) spectrumSelection = { instanceId: null, subscriptionId: 0 }
     clearInterval(watchdog)
   }
 
@@ -322,7 +344,7 @@ function createAudioEffectsWorker({ send, spawnChild = spawn }) {
     const { id, operation, args = {} } = message || {}
     try {
       let result
-      if (operation === 'initialize') { nativePath = args.nativePath; result = true }
+      if (operation === 'initialize') { nativePath = args.nativePath; if (args.spectrumSelection) spectrumSelection = args.spectrumSelection; result = true }
       else if (operation === 'connect') { connect(ports[0]); result = true }
       else if (operation === 'configure') { stopping = false; enabled = args.enabled === true; chain = args.chain || []; configured = false; result = await configure() }
       else if (operation === 'scan') result = await scan(args.path)
@@ -334,8 +356,16 @@ function createAudioEffectsWorker({ send, spawnChild = spawn }) {
           port?.postMessage({ type: 'tempo', bpm: tempo, trackId: args.trackId })
           result = true
         }
-      } else if (operation === 'native') { if (!host) throw new Error('请先启用音频效果'); result = await nativeRequest(args.command, args.payload || {}) }
-      else if (operation === 'stop' || operation === 'disconnect') { await stop(); result = true }
+      } else if (operation === 'spectrum') {
+        spectrumSelection = args
+        if (host) await nativeRequest('setBuiltinSpectrum', nativeSpectrumSelection())
+        result = true
+      } else if (operation === 'native') {
+        if (!host) throw new Error('请先启用音频效果')
+        result = args.command === 'setBuiltinParameters' || args.command === 'setBypass'
+          ? await updateInstance(args.command, args.payload || {}) : await nativeRequest(args.command, args.payload || {})
+      }
+      else if (operation === 'stop' || operation === 'disconnect') { await stop({ disconnect: operation === 'disconnect' }); result = true }
       else throw new Error('未知的音效操作')
       if (id) send({ id, ok: true, result })
     } catch (error) { if (id) send({ id, ok: false, error: errorText(error) }) }

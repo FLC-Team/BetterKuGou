@@ -199,6 +199,7 @@
     <AppNotice :message="!songLoadError && !qualityFeedback ? audioEffectsError : ''" type="error" title="音频效果"
       :actions="[{ label: '音效设置', run: openAudioEffects }]" @close="audioEffectsError = ''" />
 
+    <AppNotice :message="audioOutputError" type="warning" title="音频输出" />
     <!-- Stable decks alternate roles; only the confirmed deck may publish player state. -->
     <audio ref="audioPlayer" preload="auto"
       @loadedmetadata="handleDeckEvent"
@@ -266,6 +267,7 @@
           :lyrics="displayLyric.content"
           :lyrics-interactive="!presentedLyricPlaceholder && !presentedPlaybackSnapshot"
           :lyric-data="displayLyric.rawData"
+          :lyric-timing="presentedLyricTiming"
           :current-play-time="presentedTime"
           :read-playback-time="getAnimationPlaybackTime"
           :read-background-beat="readBackgroundBeat"

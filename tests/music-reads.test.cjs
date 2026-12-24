@@ -163,3 +163,81 @@ test('public rank list omits credentials and cannot invalidate the signed-in acc
   await api.apiClient.get('/song/url')
   assert.equal(api.requests[1].params.userid, 'A', 'authenticated playback retains existing request behavior')
 })
+
+test('shuffle metadata sends only distinct catalog IDs and maps published genres and moods by returned ID', async () => {
+  const api = fixture(() => ({ status: 1, data: [
+    { base: { album_audio_id: '42' }, tags: [{ pid: 3, name: '电子' }] },
+    { base: { album_audio_id: 32155307 }, tags: [
+      { id: 882, name: '流行', pid: 3, is_publish: 1 }, { id: 1701, name: '抒情伤怀', pid: 4, is_publish: 1 },
+      { pid: '3', name: ' 流行 ' }, { pid: 1, name: '语言' }, { pid: 3, name: '隐藏', is_publish: 0 },
+      { pid: '4', name: '禁用', is_publish: '0' }, { pid: 4, name: '禁用', is_publish: false },
+      null, {}, { pid: 4, name: {} }, { pid: 3, name: '  ' }, { pid: 3, name: 'a'.repeat(129) }
+    ] },
+    { base: { album_audio_id: 42 }, tags: [{ pid: '4', name: ' 舒缓 ', is_publish: '1' }] },
+    { base: { album_audio_id: 99 }, tags: [{ pid: 3, name: '非请求曲目' }] },
+    { base: { album_audio_id: ['42'] }, tags: [{ pid: 3, name: '畸形 ID' }] },
+    { base: { album_audio_id: 7 }, tags: {} }, {}, null
+  ] }))
+  const tags = await api.getShuffleGenres(['32155307', '42', '32155307', '7', '0', '2,3', '5e3', '-8', '5.1',
+    '9007199254740992', 'cloud:A:file', null, { name: 'invalid' }])
+  assert.equal(api.requests.length, 1)
+  const request = api.requests[0]
+  assert.equal(request.method, 'get')
+  assert.equal(request.url, '/krm/audio')
+  assert.equal(request.withCredentials, false)
+  assert.equal(request.skipKugouAuth, true)
+  assert.equal(request.data, undefined)
+  assert.deepEqual({ ...request.params }, { album_audio_id: '32155307,42,7', fields: 'base,tags' })
+  assert.equal(tags.size, 2)
+  assert.deepEqual([...tags.get('32155307')], ['流行', '抒情伤怀'])
+  assert.deepEqual([...tags.get('42')], ['电子', '舒缓'])
+})
+
+test('shuffle metadata caps batches and names, skips empty requests and treats unusable responses as missing metadata', async () => {
+  const ids = Array.from({ length: 51 }, (_, i) => String(i + 1))
+  const tags = ids.map(name => ({ pid: 3, name: '标签' + name }))
+  const api = fixture(() => ({ status: 1, data: [{ base: { album_audio_id: 1 }, tags }, { base: { album_audio_id: 51 }, tags }] }))
+  for (const invalid of [null, '1,2', [], ['0', '0.1', {}, '']]) assert.equal((await api.getShuffleGenres(invalid)).size, 0)
+  assert.equal(api.requests.length, 0)
+  const result = await api.getShuffleGenres(['1', ...ids])
+  assert.equal(api.requests[0].params.album_audio_id, ids.slice(0, 50).join(','))
+  assert.equal(result.size, 1)
+  assert.deepEqual([...result.get('1')], tags.slice(0, 8).map(item => item.name))
+  for (const data of [null, {}, { status: 1, data: {} }, { status: 0, data: [{ base: { album_audio_id: 1 }, tags }] }]) {
+    assert.equal((await fixture(() => data).getShuffleGenres(['1'])).size, 0)
+  }
+})
+
+test('shuffle metadata waits for background capacity, rechecks eligibility and cancels in flight on account reset', async () => {
+  let finishRead
+  const api = fixture(() => new Promise(resolve => { finishRead = resolve }))
+  const releases = []
+  const busy = [1, 2].map(() => api.scheduleMusicRead('/busy', () => new Promise(resolve => releases.push(resolve)), background))
+  let active = true
+  const stale = assert.rejects(api.getShuffleGenres(['1'], { shouldStart: () => active }), { code: 'ERR_CANCELED' })
+  await waitForDispatch()
+  assert.equal(api.requests.length, 0)
+  active = false
+  for (const release of releases) release(success)
+  await Promise.all([...busy, stale])
+  assert.equal(api.requests.length, 0)
+  const cancelled = assert.rejects(api.getShuffleGenres(['2']), { code: 'ERR_CANCELED' })
+  await waitForDispatch()
+  api.resetAccountMusicReads()
+  assert.equal(api.requests[0].signal.aborted, true)
+  finishRead({ status: 1, data: [] })
+  await cancelled
+})
+
+test('shuffle metadata propagates network failure, cools down across batches and never signs out the account', async () => {
+  const api = fixture((_config, count) => {
+    if (count === 1) throw Object.assign(new Error('network failure'), { code: 'ERR_NETWORK' })
+    return { error_code: 20017 }
+  })
+  await assert.rejects(api.getShuffleGenres(['1']), { code: 'ERR_NETWORK' })
+  await assert.rejects(api.getShuffleGenres(['2']), { code: 'BK_READ_COOLDOWN' })
+  assert.equal(api.requests.length, 1)
+  api.advance(5000)
+  await assert.rejects(api.getShuffleGenres(['2']), { code: 'KUGOU_AUTH_EXPIRED' })
+  assert.deepEqual(api.events, [])
+})

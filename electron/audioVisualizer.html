@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'self'; style-src 'self' 'unsafe-inline'">
+  <title>音频可视化</title>
+  <style>
+    :root {
+      --color-text: CanvasText;
+      --color-text-secondary: GrayText;
+      --color-primary: Highlight;
+      --color-background-light: Canvas;
+      --color-border: GrayText;
+      --color-error: Mark;
+      --background-opacity: 72%;
+      color-scheme: light dark;
+      color: var(--color-text);
+      font: 13px/1.4 var(--font-family, system-ui, sans-serif);
+      background: transparent;
+    }
+    * { box-sizing: border-box; }
+    body { height: 100vh; margin: 0; padding: 2px; overflow: hidden; user-select: none; }
+    main {
+      height: 100%; display: grid; grid-template-rows: 32px minmax(0, 1fr); padding: 8px 12px;
+      border-radius: min(var(--radius-lg, 12px), 22px);
+      border: 1px solid color-mix(in srgb, var(--color-border) var(--background-opacity), transparent);
+      background-color: color-mix(in srgb, var(--color-background-light) var(--background-opacity), transparent);
+    }
+    header { display: flex; align-items: center; gap: 9px; padding-inline-start: 3px; -webkit-app-region: drag; }
+    body[data-locked="true"] header { -webkit-app-region: no-drag; }
+    header > svg { color: var(--color-primary); }
+    strong { margin-inline-end: auto; font-weight: 600; font-size: 14px; text-shadow: 0 1px 2px var(--color-background-light); }
+    button {
+      display: grid; place-items: center; inline-size: 27px; block-size: 27px; padding: 0;
+      border: 0; border-radius: 50%; color: var(--color-text-secondary); background: transparent;
+      cursor: pointer; -webkit-app-region: no-drag; transition: background-color .15s, color .15s, transform .15s;
+    }
+    button:hover, button:focus-visible { background: color-mix(in srgb, var(--color-primary) 13%, transparent); color: var(--color-text); }
+    button:focus-visible { outline: 2px solid var(--color-primary); }
+    button:active { transform: scale(.93); }
+    button[hidden] { display: none; }
+    canvas { display: block; width: 100%; height: 100%; min-height: 0; min-width: 0; --grid-color: color-mix(in srgb, var(--color-text) 17%, transparent); }
+    body[data-clear="true"] canvas, body[data-clear="true"] button { filter: drop-shadow(0 1px 1px var(--color-background-light)); }
+    @media (prefers-reduced-motion: reduce) { button { transition: none; } button:active { transform: none; } }
+  </style>
+</head>
+<body>
+  <main>
+    <header>
+      <svg aria-hidden="true" width="18" height="18" viewBox="0 0 20 20" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M2 9v2M6 5v10M10 2v16M14 7v6M18 9v2"/></svg>
+      <strong id="mode">频谱</strong>
+      <button id="close" type="button" aria-label="关闭音频可视化" title="关闭">
+        <svg aria-hidden="true" width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round"><path d="m3 3 10 10M13 3 3 13"/></svg>
+      </button>
+    </header>
+    <canvas id="plot" aria-label="音频频谱" role="img"></canvas>
+  </main>
+  <script type="module" src="./audioVisualizerOverlay.mjs"></script>
+</body>
+</html>

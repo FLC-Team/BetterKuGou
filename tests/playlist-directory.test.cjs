@@ -79,16 +79,18 @@ test('the reported seven-entry v7 directory finishes without requesting an out-o
   assert.deepEqual(f.requests.map(({ params }) => [params.page, params.pagesize]), [[1, 30]])
   assert.equal(playlists[1].id, 'fixture_collection_2')
   assert.equal(playlists[1].listId, 2)
-  assert.equal(playlists[1].isFavorite, false)
+  assert.equal(playlists[1].isFavorite, true)
   assert.equal(playlists[1].favoriteCandidate, true)
 })
 
-test('a confirmed favorite binding loads all 988 tracks through the real directory and track paginators', async () => {
+test('the account-owned 我喜欢 loads all 988 tracks without a saved binding or confirmation', async () => {
   const songs = songRows(988)
   const f = fixture(({ route, params }) => {
     if (route === '/user/playlist') {
       assert.equal(params.page, 1)
-      return directoryResponse(directoryRows(7))
+      const rows = directoryRows(7)
+      rows[0] = { ...rows[0], name: '我喜欢', userid: 123, list_create_userid: 456, is_favorite: 1 }
+      return directoryResponse(rows)
     }
     assert.equal(route, '/playlist/track/all/new')
     assert.equal(params.listid, '2')
@@ -96,7 +98,6 @@ test('a confirmed favorite binding loads all 988 tracks through the real directo
     const start = (params.page - 1) * pageSize
     return { status: 1, data: { count: songs.length, songs: songs.slice(start, start + pageSize) } }
   })
-  f.bindings.set('123', 2)
   await f.library.refreshFavorites()
   assert.equal(f.library.state.loaded, true)
   assert.equal(f.library.state.error, '')
@@ -106,6 +107,9 @@ test('a confirmed favorite binding loads all 988 tracks through the real directo
   assert.deepEqual(plain(f.library.state.favorites.map(({ hash, fileid }) => ({ hash, fileid }))),
     songs.map(({ hash, fileid }) => ({ hash, fileid })))
   assert.equal(f.library.state.resource.listId, 2)
+  assert.equal(f.library.state.resource.name, '我喜欢')
+  assert.equal(f.library.state.favoriteCandidates.length, 0)
+  assert.equal(f.bindings.size, 0)
   assert.equal(f.publications.length, 1, 'only a fully collected snapshot is published')
   assert.equal(f.requests.filter(({ route }) => route === '/user/playlist').length, 1)
   const trackRequests = f.requests.filter(({ route }) => route === '/playlist/track/all/new')
@@ -115,17 +119,19 @@ test('a confirmed favorite binding loads all 988 tracks through the real directo
   assert.ok(f.requests.every(({ method }) => method === 'get'))
 })
 
-test('an unbound v7 system flag remains a candidate until the user confirms the favorite binding', async () => {
+test('duplicate account-owned exact names across pages require a single manual selection', async () => {
+  const rows = directoryRows(37)
+  rows[36].name = '我喜欢'
   const f = fixture(({ route, params }) => {
     if (route === '/user/playlist') {
-      assert.equal(params.page, 1)
-      return directoryResponse(directoryRows(7))
+      const start = (params.page - 1) * params.pagesize
+      return directoryResponse(rows.slice(start, start + params.pagesize), rows.length)
     }
     assert.equal(route, '/playlist/track/all/new')
     return { status: 1, data: { songs: songRows(1), count: 1 } }
   })
   await assert.rejects(f.library.refreshFavorites(), /确认账号的收藏歌单/)
-  assert.equal(f.library.state.favoriteCandidates.length, 1)
+  assert.equal(f.library.state.favoriteCandidates.length, 2)
   assert.equal(f.library.state.favoriteCandidates[0].listId, 2)
   assert.equal(f.bindings.size, 0)
   assert.equal(f.publications.length, 0)
@@ -136,6 +142,37 @@ test('an unbound v7 system flag remains a candidate until the user confirms the 
   assert.equal(f.library.state.loaded, true)
   assert.equal(f.library.state.favorites.length, 1)
   assert.ok(f.requests.every(({ method }) => method === 'get'))
+})
+
+test('an explicit favorite marker takes precedence and its legacy name is normalized', async () => {
+  const rows = directoryRows(7)
+  rows[0] = { ...rows[0], is_favorite: 1, name: '我喜欢的音乐' }
+  const f = fixture(({ route, params }) => {
+    if (route === '/user/playlist') return directoryResponse(rows)
+    assert.equal(params.listid, '1')
+    return { status: 1, data: { songs: [], count: 0 } }
+  })
+  f.bindings.set('123', 2)
+  await f.library.refreshFavorites()
+  assert.equal(f.library.state.resource.listId, 1)
+  assert.equal(f.library.state.resource.name, '我喜欢')
+  assert.equal(f.library.state.favoriteCandidates.length, 0)
+  assert.ok(f.requests.every(({ method }) => method === 'get'))
+})
+
+test('a collected playlist from another account cannot become the favorites write target', async () => {
+  const rows = directoryRows(7)
+  rows[1] = { ...rows[1], userid: 123, list_create_userid: 456, is_favorite: 1 }
+  rows[2].name = '我喜欢的音乐'
+  const f = fixture(({ route }) => {
+    assert.equal(route, '/user/playlist')
+    return directoryResponse(rows)
+  })
+  f.bindings.set('123', 2)
+  await assert.rejects(f.library.toggleFavorite({ hash: 'song' }), /确认账号的收藏歌单/)
+  assert.deepEqual(plain(f.library.state.favoriteCandidates.map(item => item.listId)), [3])
+  await assert.rejects(f.library.bindFavorites({ listId: 2 }), /收藏候选已改变/)
+  assert.ok(f.requests.every(({ route, method }) => route === '/user/playlist' && method === 'get'))
 })
 
 test('a malformed directory preserves confirmed favorites and an explicit refresh can recover', async () => {

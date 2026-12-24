@@ -3,7 +3,9 @@ const fsp = require('node:fs/promises')
 const path = require('node:path')
 const os = require('node:os')
 const crypto = require('node:crypto')
+const { setTimeout: delay } = require('node:timers/promises')
 const { normalizeAudioEffects, AUDIO_EFFECTS_BUFFER_MS_OPTIONS } = require('../audioEffectsConfig.cjs')
+const { BUILTIN_EFFECTS, getBuiltinEffect, normalizeBuiltinParameters, isBuiltinSpectrum } = require('../builtinAudioEffects.cjs')
 
 const identifier = value => typeof value === 'string' && /^[a-zA-Z0-9_-]{1,64}$/.test(value)
 const digest = value => crypto.createHash('sha256').update(value).digest('hex')
@@ -47,7 +49,7 @@ async function writeJson(file, value) {
       try { await fsp.rename(temporary, file); break }
       catch (error) {
         if (!['EPERM', 'EBUSY', 'EACCES'].includes(error.code) || attempt >= 4) throw error
-        await new Promise(resolve => setTimeout(resolve, 30 * (attempt + 1)))
+        await delay(30 * (attempt + 1))
       }
     }
   } finally { await fsp.unlink(temporary).catch(error => { if (error.code !== 'ENOENT') throw error }) }
@@ -62,13 +64,18 @@ async function readJson(file, fallback) {
 
 /** Own configuration and native lifetimes, while the utility process owns all high-frequency PCM. */
 function createAudioEffectsService({ root, nativePath, workerPath, utilityProcess, persistConfig,
-  onStatus = () => {}, logger = console, platform = process.platform, scanDirectories = defaultPluginDirectories(platform) }) {
+  onStatus = () => {}, onBuiltinSpectrum = () => {}, logger = console, platform = process.platform,
+  scanDirectories = defaultPluginDirectories(platform) }) {
   let config = normalizeAudioEffects(), revision = 0, worker = null, workerReady = null, requestId = 0
   let appliedConfig = normalizeAudioEffects(), configPending = false
   let canonicalConfig = normalizeAudioEffects()
   let stopped = false, faulted = false, running = false, latencySamples = 0, tailSamples = 0, sampleRate = 48000
-  let error = '', saveError = '', scanning = false, scanEpoch = 0, scanProgress = null, scanErrors = []
+  let error = '', readError = '', scanning = false, scanEpoch = 0, scanProgress = null, scanErrors = []
+  const saveErrors = { config: '', plugins: '', tempo: '' }
+  const pendingStateWrites = new Set()
   let registry = new Map(), states = new Map(), editors = new Map(), tempoCache = new Map()
+  const builtinSnapshots = new Map()
+  let spectrumSelection = { instanceId: null, subscriptionId: 0 }
   let loadedInstances = new Set()
   let tempo = { trackId: '', bpm: 120, automaticBpm: null, manualBpm: null, status: 'waiting' }
   let mutations = Promise.resolve(), saveTask = Promise.resolve(), configureTask = Promise.resolve(), saveTimer = null, stoppingTask = null
@@ -79,17 +86,27 @@ function createAudioEffectsService({ root, nativePath, workerPath, utilityProces
   const message = value => cleanText(value?.message || String(value || '音效操作失败'))
   const stateFile = id => path.join(root, 'states', `${digest(id)}.json`)
   const runtimeSignature = value => JSON.stringify({ enabled: value.enabled, chain: value.chain })
-  const describeChain = value => value.chain.map(item => ({ ...item, name: registry.get(item.pluginId)?.name || '未找到的插件',
-    missing: !registry.has(item.pluginId), ...editors.get(item.instanceId) }))
+  const describeChain = value => value.chain.map(item => {
+    const plugin = getBuiltinEffect(item.pluginId)
+    if (plugin) return { ...item, builtin: plugin.builtin, name: plugin.name, missing: false, parameters: builtinParameters(item, plugin) }
+    return { ...item, name: registry.get(item.pluginId)?.name || '未找到的插件',
+      missing: !registry.has(item.pluginId), ...editors.get(item.instanceId) }
+  })
   const getStatus = () => ({ revision, supported, enabled: config.enabled, appliedEnabled: appliedConfig.enabled,
     bufferMs: config.bufferMs, appliedBufferMs: canonicalConfig.bufferMs,
-    appliedChain: describeChain(appliedConfig), pendingChanges: configPending || runtimeSignature(config) !== runtimeSignature(appliedConfig),
+    appliedChain: describeChain(appliedConfig), configPending,
+    pendingChanges: configPending || runtimeSignature(config) !== runtimeSignature(appliedConfig),
     audioConnectionGeneration, reconnectRequired,
     running, scanning, scanProgress,
     scanErrors: scanErrors.slice(-30), searchPaths: [...config.searchPaths],
-    plugins: [...registry.values()].map(({ path: _path, ...plugin }) => plugin),
+    plugins: [...BUILTIN_EFFECTS, ...[...registry.values()].map(({ path: _path, ...plugin }) => plugin)],
     chain: describeChain(config), latencySamples, tailSamples, sampleRate,
-    latencyMs: latencySamples / sampleRate * 1000, error, saveError, tempo: { ...tempo } })
+    latencyMs: latencySamples / sampleRate * 1000, error, readError,
+    savePending: Boolean(saveErrors.config || saveErrors.plugins || saveErrors.tempo),
+    saveError: saveErrors.config || saveErrors.plugins || saveErrors.tempo,
+    // The worker acknowledges analysis packets even when disabled. Cached/manual BPM stays available.
+    tempo: { ...tempo, status: !tempo.manualBpm && !tempo.automaticBpm && (!appliedConfig.enabled || !running || faulted)
+      ? 'waiting' : tempo.status } })
   const publish = () => { revision++; const snapshot = getStatus(); onStatus(snapshot); return snapshot }
   const mutate = action => {
     const result = mutations.catch(() => {}).then(() => { if (stopped) throw new Error('应用正在退出'); return action() })
@@ -152,6 +169,9 @@ function createAudioEffectsService({ root, nativePath, workerPath, utilityProces
         publish()
       } else if (data.type === 'editor') {
         if (identifier(data.instanceId)) { editors.set(data.instanceId, { editorOpen: data.open === true }); publish() }
+      } else if (data.type === 'builtin-spectrum') {
+        if (data.instanceId === spectrumSelection.instanceId && data.subscriptionId === spectrumSelection.subscriptionId &&
+          isBuiltinSpectrum(data)) onBuiltinSpectrum(data)
       } else if (data.type === 'track') {
         if (typeof data.trackId !== 'string' || data.trackId.length > 1024 || !Number.isSafeInteger(data.generation)) return
         const cached = tempoCache.get(data.trackId) || {}
@@ -173,31 +193,100 @@ function createAudioEffectsService({ root, nativePath, workerPath, utilityProces
     })
     child.on('exit', () => workerFailed(new Error('音效桥接进程已退出，当前使用原始声音'), child))
     child.on('error', failure => workerFailed(failure, child))
-    workerReady = rpc('initialize', { nativePath }).catch(failure => { workerFailed(failure, child); throw failure })
+    workerReady = rpc('initialize', { nativePath, spectrumSelection }).catch(failure => { workerFailed(failure, child); throw failure })
     return workerReady
+  }
+
+  function builtinParameters(item, plugin) {
+    const snapshot = builtinSnapshots.get(item.instanceId)
+    return snapshot?.builtin === plugin.builtin ? snapshot.parameters : plugin.defaultParameters
+  }
+
+  /** Built-in parameters share the private instance directory with native VST snapshots. */
+  async function loadBuiltinSnapshots(desired) {
+    for (const item of desired.chain) {
+      const plugin = getBuiltinEffect(item.pluginId)
+      if (!plugin || builtinSnapshots.has(item.instanceId)) continue
+      try {
+        const saved = await readJson(stateFile(item.instanceId), null)
+        const snapshot = saved?.version === 1 && saved.builtin === plugin.builtin
+          ? { ...saved, parameters: normalizeBuiltinParameters(plugin.builtin, saved.parameters) } : null
+        builtinSnapshots.set(item.instanceId, snapshot)
+      } catch (failure) {
+        readError = message(failure)
+        logger.warn('audio-effects', '读取内置效果参数失败', failure)
+      }
+    }
+  }
+
+  async function setBuiltinSpectrum(instanceId) {
+    if (instanceId !== null && !config.chain.some(item => item.instanceId === instanceId && item.pluginId === 'builtin.eq')) {
+      throw new Error('EQ 分析实例不存在')
+    }
+    const selection = { instanceId, subscriptionId: spectrumSelection.subscriptionId + 1 }
+    spectrumSelection = selection
+    if (worker) await rpc('spectrum', selection)
+    return { subscriptionId: selection.subscriptionId }
+  }
+
+  async function applyBuiltinParameters(instanceId, parameters) {
+    if (!worker || !running || faulted || !loadedInstances.has(instanceId)) return false
+    await rpc('native', { command: 'setBuiltinParameters', payload: { instanceId, parameters } })
+    return true
+  }
+
+  /** Finished edits are durable. A failed write rolls a preview back to the last saved sound. */
+  async function setBuiltinParameters({ instanceId, parameters, preview } = {}) {
+    const item = config.chain.find(entry => entry.instanceId === instanceId)
+    const plugin = getBuiltinEffect(item?.pluginId)
+    if (!plugin) throw new Error('内置效果实例不存在')
+    const normalized = normalizeBuiltinParameters(plugin.builtin, parameters, { strict: true })
+    if (preview === true) return applyBuiltinParameters(instanceId, normalized)
+    const previous = builtinParameters(item, plugin)
+    const snapshot = { version: 1, builtin: plugin.builtin, parameters: normalized }
+    saveTask = saveTask.catch(() => {}).then(() => writeJson(stateFile(instanceId), snapshot))
+    try { await saveTask }
+    catch (failure) {
+      await applyBuiltinParameters(instanceId, previous).catch(restoreError => logger.warn('audio-effects', '恢复已保存的内置参数失败', restoreError))
+      throw failure
+    }
+    builtinSnapshots.set(instanceId, snapshot)
+    try { await applyBuiltinParameters(instanceId, normalized) }
+    finally { publish() }
+    return getStatus()
   }
 
   async function nativeChain(desired = config, loadInstanceId = null) {
     const result = []
     for (const item of desired.chain) {
-      const plugin = registry.get(item.pluginId)
+      const builtin = getBuiltinEffect(item.pluginId)
+      const plugin = builtin || registry.get(item.pluginId)
       if (!plugin) continue
       const existing = running && loadedInstances.has(item.instanceId) &&
         appliedConfig.chain.some(active => active.instanceId === item.instanceId && active.pluginId === item.pluginId)
       // A failed module must not be loaded again just to bypass it. Keep already
       // loaded bypassed instances so their editor and state remain available.
       if (item.bypassed && !existing && item.instanceId !== loadInstanceId) continue
-      if (!states.has(item.instanceId)) states.set(item.instanceId, await readJson(stateFile(item.instanceId), null))
+      if (builtin) {
+        result.push({ instanceId: item.instanceId, builtin: builtin.builtin, bypassed: item.bypassed,
+          parameters: builtinParameters(item, builtin) })
+        continue
+      }
+      if (!states.has(item.instanceId)) {
+        const saved = await readJson(stateFile(item.instanceId), null)
+        states.set(item.instanceId, typeof saved?.component === 'string' ? saved : null)
+      }
       result.push({ ...item, path: plugin.path, classId: plugin.classId, state: existing ? undefined : states.get(item.instanceId) || undefined })
     }
     return result
   }
 
-  function applyRuntime({ recover = false, loadInstanceId = null } = {}) {
+  function applyRuntime({ recover = false, loadInstanceId = null, reconnect = false } = {}) {
     configureTask = configureTask.catch(() => {}).then(async () => {
-      if (stopped || configPending || (faulted && !recover)) return
+      if (stopped || (configPending && !reconnect) || (faulted && !recover)) return
       if (recover) { faulted = false; error = '' }
-      const desired = normalizeAudioEffects(config)
+      // Reconnect the last confirmed chain without promoting a draft whose save failed.
+      const desired = normalizeAudioEffects(configPending ? appliedConfig : config)
       if (!desired.enabled && !worker) { appliedConfig = desired; publish(); return }
       await ensureWorker()
       if (stopped) return
@@ -211,12 +300,30 @@ function createAudioEffectsService({ root, nativePath, workerPath, utilityProces
     return configureTask
   }
 
+  /** A preference-only save can also make a previously failed chain edit durable. */
+  async function applySavedChanges() {
+    if (runtimeSignature(config) !== runtimeSignature(appliedConfig)) await applyRuntime({ recover: true })
+  }
+
+  /** Only a successful write of the matching private file can resolve its failure. */
+  async function writeTempo() {
+    try { await writeJson(path.join(root, 'tempo.json'), [...tempoCache]) }
+    catch (failure) { saveErrors.tempo = message(failure); publish(); throw failure }
+    if (saveErrors.tempo) { saveErrors.tempo = ''; publish() }
+  }
+
   function saveTempo() {
-    saveTask = saveTask.catch(() => {}).then(async () => {
-      try { await writeJson(path.join(root, 'tempo.json'), [...tempoCache]) }
-      catch (failure) { saveError = message(failure); publish() }
+    saveTask = saveTask.catch(() => {}).then(writeTempo).catch(failure => {
+      logger.warn('audio-effects', '保存歌曲速度失败', failure)
     })
     return saveTask
+  }
+
+  /** Keep the captured state retryable even if the host disconnects before storage recovers. */
+  async function writeState(instanceId) {
+    pendingStateWrites.add(instanceId)
+    await writeJson(stateFile(instanceId), states.get(instanceId))
+    pendingStateWrites.delete(instanceId)
   }
 
   function saveStates({ allowUnavailable = false } = {}) {
@@ -235,12 +342,13 @@ function createAudioEffectsService({ root, nativePath, workerPath, utilityProces
             }
             if (!state || typeof state.component !== 'string') throw new Error('插件未返回可恢复的参数')
             states.set(item.instanceId, state)
-            await writeJson(stateFile(item.instanceId), state)
+            await writeState(item.instanceId)
           }
         }
-        await writeJson(path.join(root, 'tempo.json'), [...tempoCache])
-        if (saveError && !configPending) { saveError = ''; publish() }
-      } catch (failure) { saveError = message(failure); publish(); throw failure }
+        for (const id of pendingStateWrites) await writeState(id)
+        if (saveErrors.plugins) { saveErrors.plugins = ''; publish() }
+      } catch (failure) { saveErrors.plugins = message(failure); publish(); throw failure }
+      await writeTempo()
     })
     return saveTask
   }
@@ -257,14 +365,15 @@ function createAudioEffectsService({ root, nativePath, workerPath, utilityProces
     config = normalizeAudioEffects(next)
     configPending = true
     publish()
-    try { await persistConfig(config); canonicalConfig = normalizeAudioEffects(config); configPending = false; saveError = '' }
-    catch (failure) { saveError = message(failure); publish(); throw failure }
+    try { await persistConfig(config); canonicalConfig = normalizeAudioEffects(config); configPending = false; saveErrors.config = '' }
+    catch (failure) { saveErrors.config = message(failure); publish(); throw failure }
   }
 
   async function initialize(initialConfig) {
     config = normalizeAudioEffects(initialConfig)
     canonicalConfig = normalizeAudioEffects(config)
     if (!config.enabled) appliedConfig = normalizeAudioEffects(config)
+    await loadBuiltinSnapshots(config)
     try {
       const entries = await readJson(path.join(root, 'plugins.json'), [])
       for (const plugin of Array.isArray(entries) ? entries.slice(0, 8192) : []) {
@@ -279,7 +388,7 @@ function createAudioEffectsService({ root, nativePath, workerPath, utilityProces
         tempoCache.set(entry[0], { automaticBpm: value.algorithm === 1 && Number.isFinite(value.automaticBpm) && value.automaticBpm >= 40 && value.automaticBpm <= 240 ? value.automaticBpm : null,
           manualBpm: Number.isFinite(value.manualBpm) && value.manualBpm >= 20 && value.manualBpm <= 400 ? value.manualBpm : null, algorithm: 1 })
       }
-    } catch (failure) { saveError = message(failure) }
+    } catch (failure) { readError = message(failure) }
     publish()
     if (config.enabled) await applyRuntime().catch(() => {})
     return getStatus()
@@ -295,10 +404,14 @@ function createAudioEffectsService({ root, nativePath, workerPath, utilityProces
       // A commit can synchronously broadcast its settings before persistConfig
       // resolves. By the time this queued callback runs, that commit is canonical.
       if (JSON.stringify(canonicalConfig) === serialized) return getStatus()
-      if (configPending) saveError = ''
+      if (configPending) saveErrors.config = ''
+      await loadBuiltinSnapshots(normalized)
       config = normalized; canonicalConfig = normalizeAudioEffects(normalized); configPending = false
+      if (spectrumSelection.instanceId && !config.chain.some(item => item.instanceId === spectrumSelection.instanceId && item.pluginId === 'builtin.eq')) {
+        await setBuiltinSpectrum(null).catch(failure => logger.warn('audio-effects', '停止 EQ 频谱失败', failure))
+      }
       publish()
-      if (runtimeSignature(config) !== runtimeSignature(appliedConfig)) await applyRuntime({ recover: true })
+      await applySavedChanges()
       return getStatus()
     })
   }
@@ -312,8 +425,8 @@ function createAudioEffectsService({ root, nativePath, workerPath, utilityProces
     void (async () => {
       try {
         const modules = await discoverPlugins([...config.searchPaths, ...scanDirectories], () => epoch !== scanEpoch || stopped)
-        const available = new Set(modules)
-        const found = new Map([...registry].filter(([, plugin]) => available.has(plugin.path)))
+        const unscanned = new Set(modules)
+        const found = new Map()
         for (let index = 0; index < modules.length && epoch === scanEpoch && !stopped; index++) {
           const file = modules[index]
           scanProgress = { completed: index, total: modules.length, name: path.basename(file) }; publish()
@@ -327,15 +440,23 @@ function createAudioEffectsService({ root, nativePath, workerPath, utilityProces
               found.set(id, { id, path: file, classId, name: cleanText(plugin.name), vendor: cleanText(plugin.vendor),
                 category: cleanText(plugin.category), version: cleanText(plugin.version), hasEditor: plugin.hasEditor !== false })
             }
+            unscanned.delete(file)
           } catch (failure) { if (epoch === scanEpoch) scanErrors.push({ name: path.basename(file), error: message(failure) }) }
         }
         if (epoch === scanEpoch && !stopped) {
+          // A successful scan replaces all classes at that path, even when it returns no effects.
+          // Retain the previous registration only for modules that could not be inspected.
+          for (const [id, plugin] of registry) if (unscanned.has(plugin.path)) found.set(id, plugin)
+          await writeJson(path.join(root, 'plugins.json'), [...found.values()])
+          if (epoch !== scanEpoch || stopped) return
           registry = found
-          await writeJson(path.join(root, 'plugins.json'), [...registry.values()])
           scanProgress = { completed: modules.length, total: modules.length, name: '' }
           if (config.enabled && !faulted) await applyRuntime()
         }
-      } catch (failure) { if (epoch === scanEpoch) error = message(failure) }
+      } catch (failure) {
+        // A directory or catalogue error does not change the sound of the running chain.
+        if (epoch === scanEpoch && !stopped && !faulted) scanErrors.push({ name: '插件库', error: message(failure) })
+      }
       finally { if (epoch === scanEpoch) { scanning = false; publish() } }
     })()
     return getStatus()
@@ -343,13 +464,17 @@ function createAudioEffectsService({ root, nativePath, workerPath, utilityProces
 
   const api = {
     initialize, configure, getStatus, listPlugins: () => getStatus(), scan,
+    setBuiltinSpectrum,
+    setBuiltinParameters: request => mutate(() => setBuiltinParameters(request)),
     async cancelScan() { ++scanEpoch; scanning = false; if (worker) await rpc('cancelScan'); return publish() },
     addDirectory: directory => mutate(async () => {
       if (typeof directory !== 'string' || !path.isAbsolute(directory) || !(await fsp.stat(directory)).isDirectory()) throw new Error('请选择有效插件目录')
-      await commit({ ...config, searchPaths: [...new Set([...config.searchPaths, await fsp.realpath(directory)])] }); return getStatus()
+      await commit({ ...config, searchPaths: [...new Set([...config.searchPaths, await fsp.realpath(directory)])] })
+      await applySavedChanges()
+      return publish()
     }),
     addPlugin: pluginId => mutate(async () => {
-      if (!registry.has(pluginId)) throw new Error('插件尚未扫描或已被移除')
+      if (!getBuiltinEffect(pluginId) && !registry.has(pluginId)) throw new Error('插件尚未扫描或已被移除')
       if (config.chain.length >= 64) throw new Error('效果链最多支持 64 个插件实例')
       await saveStates()
       await commit({ ...config, chain: [...config.chain, { instanceId: crypto.randomUUID(), pluginId, bypassed: false, alwaysOnTop: false }] })
@@ -360,6 +485,7 @@ function createAudioEffectsService({ root, nativePath, workerPath, utilityProces
       await saveStates({ allowUnavailable: true })
       await commit({ ...config, chain: config.chain.filter(item => item.instanceId !== instanceId) })
       editors.delete(instanceId)
+      if (spectrumSelection.instanceId === instanceId) await setBuiltinSpectrum(null).catch(failure => logger.warn('audio-effects', '停止 EQ 频谱失败', failure))
       await applyRuntime({ recover: true }); return getStatus()
     }),
     movePlugin: ({ instanceId, index } = {}) => mutate(async () => {
@@ -371,11 +497,14 @@ function createAudioEffectsService({ root, nativePath, workerPath, utilityProces
     }),
     setBypass: ({ instanceId, bypassed } = {}) => mutate(async () => {
       if (typeof bypassed !== 'boolean' || !config.chain.some(item => item.instanceId === instanceId)) throw new Error('插件旁路状态无效')
-      await commit({ ...config, chain: config.chain.map(item => item.instanceId === instanceId ? { ...item, bypassed } : item) })
-      if (running && !faulted && loadedInstances.has(instanceId)) {
+      const update = item => item.instanceId === instanceId ? { ...item, bypassed } : item
+      await commit({ ...config, chain: config.chain.map(update) })
+      // Native bypass only updates one loaded instance. Other saved changes need a full configure.
+      const bypassOnly = { ...appliedConfig, chain: appliedConfig.chain.map(update) }
+      if (running && !faulted && loadedInstances.has(instanceId) && runtimeSignature(bypassOnly) === runtimeSignature(config)) {
         try {
           await rpc('native', { command: 'setBypass', payload: { instanceId, bypassed } })
-          appliedConfig = normalizeAudioEffects({ ...appliedConfig, chain: appliedConfig.chain.map(item => item.instanceId === instanceId ? { ...item, bypassed } : item) })
+          appliedConfig = bypassOnly
         } catch (failure) {
           if (!faulted && running) throw failure
           await applyRuntime({ recover: true })
@@ -391,19 +520,21 @@ function createAudioEffectsService({ root, nativePath, workerPath, utilityProces
     setBufferMs: bufferMs => mutate(async () => {
       if (!AUDIO_EFFECTS_BUFFER_MS_OPTIONS.includes(bufferMs)) throw new Error('音频缓冲必须为 64、128、256 或 512 毫秒')
       await commit({ ...config, bufferMs })
-      if (runtimeSignature(config) !== runtimeSignature(appliedConfig)) await applyRuntime({ recover: true })
+      await applySavedChanges()
       return publish()
     }),
     openEditor: ({ instanceId, alwaysOnTop = false } = {}) => mutate(async () => {
-      if (!config.chain.some(item => item.instanceId === instanceId) || typeof alwaysOnTop !== 'boolean') throw new Error('插件窗口请求无效')
+      if (!config.chain.some(item => item.instanceId === instanceId && !getBuiltinEffect(item.pluginId)) || typeof alwaysOnTop !== 'boolean') throw new Error('插件窗口请求无效')
       if (!loadedInstances.has(instanceId)) await applyRuntime({ recover: true, loadInstanceId: instanceId })
       await rpc('native', { command: 'openEditor', payload: { instanceId, alwaysOnTop } })
       editors.set(instanceId, { editorOpen: true })
       appliedConfig = normalizeAudioEffects({ ...appliedConfig, chain: appliedConfig.chain.map(item => item.instanceId === instanceId ? { ...item, alwaysOnTop } : item) })
-      await commit({ ...config, chain: config.chain.map(item => item.instanceId === instanceId ? { ...item, alwaysOnTop } : item) }); return publish()
+      await commit({ ...config, chain: config.chain.map(item => item.instanceId === instanceId ? { ...item, alwaysOnTop } : item) })
+      await applySavedChanges()
+      return publish()
     }),
     closeEditor: instanceId => mutate(async () => {
-      if (!config.chain.some(item => item.instanceId === instanceId)) throw new Error('插件实例不存在')
+      if (!config.chain.some(item => item.instanceId === instanceId && !getBuiltinEffect(item.pluginId))) throw new Error('插件实例不存在')
       await rpc('native', { command: 'closeEditor', payload: { instanceId } })
       editors.set(instanceId, { editorOpen: false }); await saveStates(); return publish()
     }),
@@ -417,16 +548,15 @@ function createAudioEffectsService({ root, nativePath, workerPath, utilityProces
     }),
     retry: () => mutate(async () => { await applyRuntime({ recover: true }); return publish() }),
     retrySave: () => mutate(async () => {
-      try { await persistConfig(config); canonicalConfig = normalizeAudioEffects(config); configPending = false }
-      catch (failure) { configPending = true; saveError = message(failure); publish(); throw failure }
-      if (runtimeSignature(config) !== runtimeSignature(appliedConfig)) await applyRuntime({ recover: true })
+      if (configPending) await commit(config)
+      await applySavedChanges()
       await saveStates()
       return publish()
     }),
     connectAudio: port => connection(async () => {
       if (stopped) { port?.close?.(); throw new Error('应用正在退出') }
       try {
-        await ensureWorker(); await rpc('connect', {}, [port]); if (!faulted) await applyRuntime()
+        await ensureWorker(); await rpc('connect', {}, [port]); if (!faulted) await applyRuntime({ reconnect: true })
         audioConnected = true; reconnectRequired = false; publish()
         return true
       }
@@ -434,15 +564,17 @@ function createAudioEffectsService({ root, nativePath, workerPath, utilityProces
     }),
     releaseAudio: () => connection(async () => {
       audioConnected = false; reconnectRequired = false
-      if (!worker) { publish(); return }
-      await saveStates().catch(failure => logger.warn('audio-effects', '释放播放通道前保存参数失败', failure))
-      try { await rpc('disconnect', {}, [], 3000) }
-      finally {
+      // The port owns playback state, not the confirmed settings or the editor's EQ subscription.
+      const owner = worker
+      try {
+        if (!owner) return
+        await saveStates().catch(failure => logger.warn('audio-effects', '释放播放通道前保存参数失败', failure))
+        if (worker === owner) await rpc('disconnect', {}, [], 3000)
+      } finally {
         clearTimeout(saveTimer); saveTimer = null
         running = false
         editors.clear()
         loadedInstances.clear()
-        appliedConfig = normalizeAudioEffects()
         tempo = { trackId: '', bpm: 120, automaticBpm: null, manualBpm: null, status: 'waiting' }
         publish()
       }

@@ -148,7 +148,7 @@ test('alignment, safe font, text colors, stroke and custom shadow apply immediat
   view.emit('SettingsUpdate', { alignment: 'right', fontFamily: 'Family "Quoted"', activeColor: '#123456', textColor: '#abcdef', translationColor: '#445566',
     strokeWidth: 200, shadowEnabled: true, shadowColorMode: 'custom', shadowColor: '#336699', shadowDepth: 8, shadowDirection: 90, shadowRadius: 12, shadowOpacity: 25 })
   assert.ok(container.classList.contains('align-right'))
-  assert.equal(container.style['--desktop-font'], '"Family \\"Quoted\\""')
+  assert.equal(container.style['--desktop-font'], '"Family \\"Quoted\\"", var(--desktop-default-font)')
   assert.equal(container.style['--desktop-accent'], '#123456')
   assert.equal(container.style['--desktop-text'], '#abcdef')
   assert.equal(container.style['--desktop-translation'], '#445566')

@@ -673,6 +673,21 @@ function colorRef(rgb) {
   return ((value & 0xFF) << 16) | (value & 0xFF00) | ((value >> 16) & 0xFF)
 }
 
+test('progress labels are first shown after their native theme is set', () => {
+  const source = fs.readFileSync(path.join(root, 'installer/windows-functions.nsh'), 'utf8')
+  const body = source.match(/^!macro BKRootLabel\b([\s\S]*?)^!macroend\b/m)?.[1]
+  assert.ok(body, 'the installer defines the progress label macro')
+  const create = /CreateWindowExW\(i 0, w "STATIC", w "[^"]*", i (0x[0-9a-f]+)/i.exec(body)
+  assert.ok(create, 'the macro creates a native STATIC')
+  assert.equal(Number(create[1]) & 0x10000000, 0, 'creating a visible STATIC can paint before its theme is set')
+  const move = body.indexOf('!insertmacro BKMove $0 ')
+  const font = body.indexOf('SendMessage $0 ${WM_SETFONT} ')
+  const colors = body.indexOf('!insertmacro BKSetColors $0 ')
+  const show = body.indexOf('ShowWindow $0 ${SW_SHOWNA}')
+  assert.ok(create.index < move && move < font && font < colors && colors < show,
+    'the label must have its size, font and theme before it is shown without activation')
+})
+
 function assertPage(controls, theme, values, page) {
   const palette = theme === 'high-contrast'
     ? { text: Number(values.get('system.text')), muted: Number(values.get('system.text')), background: Number(values.get('system.background')), brand: Number(values.get('system.background')) }
@@ -701,6 +716,7 @@ function assertPage(controls, theme, values, page) {
   if (page === 'progress') {
     const surface = controls.find(control => control.className === 'Static' && !control.text && control.left === 224 && control.top === 0 && control.width === 536 && control.height === 500)
     assert.ok(surface, 'progress: a dedicated surface covers the full content and footer')
+    assert.ok(surface.style & 0x10000000, 'progress: the themed surface is visible')
     assert.ok(surface.style & 0x04000000, 'progress: the surface clips foreground siblings')
     assert.ok(surface.index > heading.index && surface.index > subtitle.index, 'progress: text remains above the surface')
     assert.equal(surface.background, palette.background, 'progress: surface uses the selected palette')

@@ -113,6 +113,7 @@ html[data-background-palette] [data-background-mode="main"] .lyric-background {
 }
 .lyrics-on-left .lyric-container { grid-template-columns: minmax(0, 1fr) minmax(260px, 36%); grid-template-areas: "lyrics album"; }
 .album-section {
+  --lyric-album-gap: 24px;
   grid-area: album;
   width: min(100%, 340px);
   min-width: 0;
@@ -121,7 +122,19 @@ html[data-background-palette] [data-background-mode="main"] .lyric-background {
   display: flex;
   flex-direction: column;
   align-items: center;
-  gap: 24px;
+  gap: var(--lyric-album-gap);
+}
+.album-media {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: var(--lyric-album-gap);
+  width: 100%;
+  transform: translateY(0);
+  transition: transform var(--ui-motion-normal) var(--ui-motion-ease);
+}
+.album-section.are-controls-hidden .album-media {
+  transform: translateY(calc((var(--lyric-playback-controls-height, 0px) + var(--lyric-album-gap)) / 2));
 }
 .album-cover-wrapper { display: grid; width: var(--album-size); aspect-ratio: 1; flex-shrink: 0; }
 .track-cover { grid-area: 1 / 1; min-width: 0; min-height: 0; }
@@ -156,7 +169,8 @@ html[data-background-palette] [data-background-mode="main"] .lyric-background {
 .song-title-search { color: inherit; font: inherit; text-align: inherit; border-radius: 3px; }
 .song-title-search:hover { text-decoration: underline; text-underline-offset: 4px; }
 .song-title-search:focus-visible { outline: 2px solid var(--lyric-text); outline-offset: -2px; }
-.playback-panel { width: 100%; max-width: 320px; }
+.playback-panel { width: 100%; min-width: 0; max-width: 320px; transition: opacity var(--ui-motion-normal) var(--ui-motion-ease); }
+.playback-panel.is-auto-hidden { opacity: 0; pointer-events: none; }
 .lyric-progress {
   --slider-hit-height: 26px;
   --slider-fill: var(--lyric-text);
@@ -164,6 +178,7 @@ html[data-background-palette] [data-background-mode="main"] .lyric-background {
 }
 .time-display { display: flex; justify-content: space-between; color: var(--lyric-text-muted); font-size: 12px; font-variant-numeric: tabular-nums; }
 .playback-controls { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 18px; }
+.playback-panel.is-compact .playback-controls { justify-content: center; gap: clamp(8px, 2vw, 24px); }
 .control-btn, .close-btn { display: inline-flex; align-items: center; justify-content: center; flex-shrink: 0; width: 36px; height: 36px; color: var(--lyric-control); background: transparent; border-radius: 50%; cursor: pointer; transition: color 0.15s ease, background-color 0.15s ease; }
 .control-btn:hover, .close-btn:hover { color: var(--lyric-text); background: var(--lyric-hover); }
 .control-btn:focus-visible, .close-btn:focus-visible { outline: 2px solid var(--lyric-text); outline-offset: 4px; }
@@ -217,6 +232,46 @@ html[data-background-palette] [data-background-mode="main"] .control-btn.play-bt
 .return-current-lyric:focus-visible { outline: 2px solid var(--lyric-text); outline-offset: 3px; }
 .track-lyrics { --lyric-inline-padding: 20px; position: absolute; inset: 0; }
 .lyric-loading { position: absolute; inset: 0; display: grid; place-items: center; color: var(--lyric-text-muted); font-size: 14px; letter-spacing: 0.12em; }
+
+/* 每句只插值一个角度，绕当前歌词列里的同一个圆心旋转。 */
+@property --bk-lyric-wheel-angle {
+  syntax: '<angle>';
+  inherits: false;
+  initial-value: 0deg;
+}
+.lyrics-container.is-wheel {
+  mask-image: linear-gradient(transparent, #000 8%, #000 92%, transparent);
+}
+.is-wheel :is(.lyric-line, .bridge-indicator) {
+  --wheel-angle: calc(var(--bk-lyric-wheel-angle) * var(--lyric-wheel-direction));
+  width: min(100%, calc(var(--lyric-wheel-width) + 2 * var(--lyric-inline-padding)));
+}
+.is-wheel .lyric-line {
+  /* 3px 行内边距 + 7px 原文内边距 + 半行原文。次行的增减不参与确定旋转轴。 */
+  --wheel-main-center: calc(10px + 0.675em);
+  transform-origin: calc(50% + var(--lyric-wheel-pivot)) var(--wheel-main-center);
+  transform: translate(-50%, calc(0px - var(--wheel-main-center) - var(--lyric-wheel-caption-half))) rotate(var(--wheel-angle));
+}
+.is-wheel :is(.lyric-text, .romanization-lyric, .translation-lyric) {
+  min-width: 0;
+  width: max-content;
+  margin-left: var(--lyric-wheel-margin);
+}
+.is-wheel :is(.romanization-lyric, .translation-lyric) { max-width: var(--lyric-wheel-limit); }
+.is-wheel .translation-stage { grid-template-columns: minmax(0, 1fr); }
+.is-wheel .bridge-indicator {
+  /* 极短歌词也按同一侧对齐，避免倒计时的固有宽度把网格撑出行框。 */
+  grid-template-columns: minmax(0, 1fr);
+  /* 桥段中心与歌词同行，进度条和倒计时保持水平。 */
+  transform: translate(
+    calc(-50% + var(--lyric-wheel-pivot) * (1 - cos(var(--wheel-angle)))),
+    calc(-50% - var(--lyric-wheel-caption-half) - var(--lyric-wheel-pivot) * sin(var(--wheel-angle)))
+  );
+  transition: --bk-lyric-wheel-angle var(--lyric-wheel-duration, 0s) var(--lyric-wheel-easing), opacity 260ms ease-out;
+}
+.is-wheel .bridge-indicator.bridge-morph-leave-active {
+  transition: opacity 180ms ease-in;
+}
 
 /* 只在内容层切歌，歌词行的纵向定位和逐字高亮继续独立更新。 */
 :is(.track-previous-enter-active, .track-previous-leave-active) {
@@ -345,7 +400,7 @@ html[data-background-palette] [data-background-mode="main"] .control-btn.play-bt
 @media (max-height: 600px) {
   .lyric-view { --album-size: clamp(120px, 30vh, 190px); }
   .lyric-container { padding-top: 16px; padding-bottom: 16px; }
-  .album-section { gap: 12px; }
+  .album-section { --lyric-album-gap: 12px; }
   .song-title { font-size: 20px; }
   .song-artist { margin-top: 4px; }
   .playback-controls { margin-top: 8px; }
@@ -355,17 +410,23 @@ html[data-background-palette] [data-background-mode="main"] .control-btn.play-bt
 @media (max-width: 700px) {
   .lyric-view { --album-size: clamp(90px, 17vh, 150px); }
   .lyric-container, .lyrics-on-left .lyric-container { grid-template-columns: 1fr; grid-template-rows: auto minmax(0, 1fr); grid-template-areas: "album" "lyrics"; gap: 20px; padding: 20px; }
-  .album-section { display: grid; grid-template-columns: var(--album-size) minmax(0, 1fr); width: 100%; max-width: 520px; gap: 10px 20px; }
-  .album-cover-wrapper { grid-row: span 2; }
+  .album-section { --lyric-album-gap: 10px; width: 100%; max-width: 520px; }
+  .album-media { display: grid; grid-template-columns: var(--album-size) minmax(0, 1fr); column-gap: 20px; }
   .song-info { text-align: left; }
   .song-title { font-size: 18px; }
-  .playback-panel { max-width: none; }
+  .playback-panel { width: calc(100% - var(--album-size) - 20px); max-width: none; align-self: flex-end; }
   .playback-controls { margin-top: 4px; gap: 6px; }
   .lyric-tools { margin-top: 8px; }
   .lyric-quality-menu { top: calc(100% + 10px); bottom: auto; left: auto; right: 0; transform: none; }
 }
 @media (prefers-reduced-motion: reduce) {
-  .lyric-tool { transition: none !important; }
+  .is-wheel .lyric-line {
+    transform: translate(-50%, calc(var(--lyric-wheel-y) - var(--wheel-main-center) - var(--lyric-wheel-caption-half)));
+  }
+  .is-wheel .bridge-indicator {
+    transform: translate(-50%, calc(-50% + var(--lyric-wheel-y) - var(--lyric-wheel-caption-half)));
+  }
+  .lyric-tool, .playback-panel, .album-media { transition: none !important; }
   .lyric-line, .karaoke-char, .control-btn, .track-piece, .background-image,
   .bridge-indicator, .bridge-body, .track-switch-status { transition: none !important; }
   .track-background-enter-active, .track-background-leave-active { transition: none; }

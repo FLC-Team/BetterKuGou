@@ -435,6 +435,9 @@ html[data-background-palette] .title-bar.lyric-mode .window-controls {
   background: var(--bg-menu);
   border-radius: var(--radius-sm);
 }
+.title-bar.lyric-mode :is(.user-info, .login-btn):not(:hover) {
+  background-color: transparent;
+}
 
 .title-bar.lyric-mode .logo-container {
   opacity: 0.3;

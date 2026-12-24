@@ -37,6 +37,9 @@
         <section class="settings-section" id="playback-section" :ref="sectionRefs.playback" data-section="playback" :hidden="!isSectionVisible('playback')" :inert="!isSectionVisible('playback')" :class="{ 'is-active': isSectionVisible('playback') }" aria-labelledby="playback-heading">
           <header class="section-header"><div><p class="eyebrow">{{ activeCategory }}</p><h2 id="playback-heading" tabindex="-1">播放</h2><p>音质、播放队列与聆听习惯。</p></div></header>
           <div class="setting-item"><div class="setting-info"><label class="setting-label" for="preferred-quality">优先音质</label><p class="setting-desc">后续歌曲优先使用所选音质；当前歌曲可在播放栏快速切换。可用音质取决于歌曲与账号权限。</p></div><AnimatedSelect id="preferred-quality" class="setting-select" v-model="localSettings.playback.quality" label="优先音质" :options="qualityOptions" /></div>
+          <div class="audio-output-settings">
+            <AudioOutputSettings v-model="localSettings.playback.audioOutput" :active="isSectionVisible('playback')" :disabled="isImporting" />
+          </div>
           <div v-for="option in playbackOptions" :key="option.id" class="setting-item">
             <div class="setting-info"><label class="setting-label" :for="'playback-' + option.id">{{ option.label }}</label><p class="setting-desc" :id="'playback-' + option.id + '-desc'">{{ option.description }}</p></div>
             <label class="setting-switch"><input :id="'playback-' + option.id" type="checkbox" v-model="localSettings.playback[option.id]" :aria-describedby="'playback-' + option.id + '-desc'"><span class="slider"></span></label>
@@ -44,24 +47,101 @@
         </section>
 
         <section class="settings-section" id="audioEffects-section" :ref="sectionRefs.audioEffects" data-section="audioEffects" :hidden="!isSectionVisible('audioEffects')" :inert="!isSectionVisible('audioEffects')" :class="{ 'is-active': isSectionVisible('audioEffects') }" aria-labelledby="audioEffects-heading">
-          <header class="section-header"><div><p class="eyebrow">{{ activeCategory }}</p><h2 id="audioEffects-heading" tabindex="-1">音频效果</h2><p>用 VST3 效果器和分析工具调整你的聆听体验。</p></div></header>
-          <AudioEffectsSettings :before-action="flushEditableSettings" :inert="isImporting" />
+          <header class="section-header"><div><p class="eyebrow">{{ activeCategory }}</p><h2 id="audioEffects-heading" tabindex="-1">音频效果</h2><p>串联内置效果器与 VST3 插件，查看实时音频信号。</p></div></header>
+          <AudioEffectsSettings ref="audioEffectsRef" :before-action="flushEditableSettings" :active="isSectionVisible('audioEffects') && !isImporting" :inert="isImporting" />
+          <AudioVisualizerSettings ref="audioVisualizerRef" :active="isSectionVisible('audioEffects') && !isImporting" :inert="isImporting" />
         </section>
 
         <section class="settings-section" id="lyrics-section" :ref="sectionRefs.lyrics" data-section="lyrics" :hidden="!isSectionVisible('lyrics')" :inert="!isSectionVisible('lyrics')" :class="{ 'is-active': isSectionVisible('lyrics') }" aria-labelledby="lyrics-heading">
-          <header class="section-header"><div><p class="eyebrow">{{ activeCategory }}</p><h2 id="lyrics-heading" tabindex="-1">歌词内容</h2><p>翻译、文字偏好与已保存的歌词。</p></div></header>
+          <header class="section-header"><div><p class="eyebrow">{{ activeCategory }}</p><h2 id="lyrics-heading" tabindex="-1">歌词内容</h2><p>歌词同步、翻译、文字偏好与已保存的歌词。</p></div></header>
+          <LyricTimingControl :key="lyricTiming?.key || ''" :snapshot="lyricTiming" :disabled="isImporting || !isSectionVisible('lyrics')"
+            @change="emit('change-lyric-timing', $event)" @retry="emit('retry-lyric-timing', $event)" />
           <LyricSettings ref="lyricSettingsRef" v-model="localSettings.playback" :before-action="flushEditableSettings" :inert="isImporting" />
         </section>
 
         <section class="settings-section" id="fullscreen-section" :ref="sectionRefs.fullscreen" data-section="fullscreen" :hidden="!isSectionVisible('fullscreen')" :inert="!isSectionVisible('fullscreen') || isImporting" :class="{ 'is-active': isSectionVisible('fullscreen') }" aria-labelledby="fullscreen-heading">
           <header class="section-header"><div><p class="eyebrow">{{ activeCategory }}</p><h2 id="fullscreen-heading" tabindex="-1">全屏歌词</h2><p>调整播放界面的歌词、控件和背景。</p></div></header>
           <div class="setting-item">
-            <div class="setting-info">
-              <label class="setting-label" for="fullscreen-alignment">歌词文字对齐</label>
-              <p class="setting-desc" id="fullscreen-alignment-desc">歌词、前奏条和间奏条共用所选的对齐方式。</p>
+            <div class="setting-info"><label class="setting-label" for="fullscreen-line-animation">歌词动画</label></div>
+            <AnimatedSelect id="fullscreen-line-animation" class="setting-select" v-model="localSettings.fullscreenLyrics.lineAnimation"
+              label="歌词动画" :options="fullscreenLineAnimations" />
+          </div>
+          <Transition name="ui-fade" @before-enter="$event.inert = false" @before-leave="$event.inert = true" @leave-cancelled="$event.inert = false">
+            <div v-if="localSettings.fullscreenLyrics.lineAnimation === 'wheel'" class="setting-item">
+              <div class="setting-info">
+                <label class="setting-label" for="fullscreen-wheel-opening">轮盘开口方向</label>
+                <p class="setting-desc" id="fullscreen-wheel-opening-desc">左开口时右对齐，右开口时左对齐。</p>
+              </div>
+              <AnimatedSelect id="fullscreen-wheel-opening" class="setting-select" v-model="fullscreenWheelOpening"
+                label="轮盘开口方向" :options="fullscreenWheelOpenings" aria-describedby="fullscreen-wheel-opening-desc" />
             </div>
-            <AnimatedSelect id="fullscreen-alignment" class="setting-select" v-model="localSettings.fullscreenLyrics.alignment"
-              label="歌词文字对齐" :options="fullscreenLyricAlignments" aria-describedby="fullscreen-alignment-desc" />
+          </Transition>
+          <Transition name="ui-fade" @before-enter="$event.inert = false" @before-leave="$event.inert = true" @leave-cancelled="$event.inert = false">
+            <div v-if="localSettings.fullscreenLyrics.lineAnimation === 'wheel'" class="setting-item">
+              <div class="setting-info">
+                <label class="setting-label" for="fullscreen-wheel-pace">轮盘换句节奏</label>
+                <p class="setting-desc" id="fullscreen-wheel-pace-desc">调整轮盘转动的快慢，逐字高亮仍跟随播放进度。</p>
+              </div>
+              <AnimatedSelect id="fullscreen-wheel-pace" class="setting-select" v-model="localSettings.fullscreenLyrics.wheelPace"
+                label="轮盘换句节奏" :options="fullscreenWheelPaces" aria-describedby="fullscreen-wheel-pace-desc" />
+            </div>
+          </Transition>
+          <Transition name="ui-fade" @before-enter="$event.inert = false" @before-leave="$event.inert = true" @leave-cancelled="$event.inert = false">
+            <div v-if="localSettings.fullscreenLyrics.lineAnimation === 'wheel'" class="setting-item">
+              <div class="setting-info">
+                <label class="setting-label" for="fullscreen-wheel-arc">轮盘弧度</label>
+                <p class="setting-desc" id="fullscreen-wheel-arc-desc">弧度控制前后歌词的显示范围，实际行数也受窗口高度和歌词行高限制。</p>
+              </div>
+              <div class="setting-range">
+                <AnimatedSlider id="fullscreen-wheel-arc" class="setting-range-slider" min="36" max="144" step="6"
+                  v-model="localSettings.fullscreenLyrics.wheelArcDegrees" :aria-valuetext="localSettings.fullscreenLyrics.wheelArcDegrees + ' 度'"
+                  aria-describedby="fullscreen-wheel-arc-desc" />
+                <output for="fullscreen-wheel-arc">{{ localSettings.fullscreenLyrics.wheelArcDegrees }}°</output>
+              </div>
+            </div>
+          </Transition>
+          <Transition name="ui-fade" @before-enter="$event.inert = false" @before-leave="$event.inert = true" @leave-cancelled="$event.inert = false">
+            <div v-if="localSettings.fullscreenLyrics.lineAnimation === 'wheel'" class="setting-item">
+              <div class="setting-info">
+                <label class="setting-label" for="fullscreen-wheel-spacing">轮盘间距</label>
+                <p class="setting-desc" id="fullscreen-wheel-spacing-desc">在歌词行间距的基础上拉开相邻两句，只对轮盘生效。</p>
+              </div>
+              <div class="setting-range">
+                <AnimatedSlider id="fullscreen-wheel-spacing" class="setting-range-slider" min="100" max="150" step="5"
+                  v-model="localSettings.fullscreenLyrics.wheelSpacingPercent" :aria-valuetext="localSettings.fullscreenLyrics.wheelSpacingPercent + '%'"
+                  aria-describedby="fullscreen-wheel-spacing-desc" />
+                <output for="fullscreen-wheel-spacing">{{ localSettings.fullscreenLyrics.wheelSpacingPercent }}%</output>
+              </div>
+            </div>
+          </Transition>
+          <Transition name="ui-fade" @before-enter="$event.inert = false" @before-leave="$event.inert = true" @leave-cancelled="$event.inert = false">
+            <div v-if="localSettings.fullscreenLyrics.lineAnimation !== 'wheel'" class="setting-item">
+              <div class="setting-info">
+                <label class="setting-label" for="fullscreen-alignment">歌词文字对齐</label>
+                <p class="setting-desc" id="fullscreen-alignment-desc">歌词、前奏条和间奏条共用所选的对齐方式。</p>
+              </div>
+              <AnimatedSelect id="fullscreen-alignment" class="setting-select" v-model="localSettings.fullscreenLyrics.alignment"
+                label="歌词文字对齐" :options="fullscreenLyricAlignments" aria-describedby="fullscreen-alignment-desc" />
+            </div>
+          </Transition>
+          <div class="setting-item">
+            <div class="setting-info">
+              <label class="setting-label" for="fullscreen-controls">播放控件</label>
+              <p class="setting-desc" id="fullscreen-controls-desc">精简模式保留进度条、上一首、播放或暂停和下一首。</p>
+            </div>
+            <AnimatedSelect id="fullscreen-controls" class="setting-select" v-model="fullscreenControlsMode"
+              label="播放控件" :options="fullscreenControlsModes" aria-describedby="fullscreen-controls-desc" />
+          </div>
+          <div class="setting-item">
+            <div class="setting-info">
+              <label class="setting-label" for="fullscreen-autohide-controls">自动隐藏播放控件</label>
+              <p class="setting-desc" id="fullscreen-autohide-controls-desc">约 3 秒无操作后淡出。移动鼠标、点按屏幕或使用键盘唤回。</p>
+            </div>
+            <label class="setting-switch">
+              <input id="fullscreen-autohide-controls" type="checkbox" v-model="localSettings.fullscreenLyrics.autoHideControls"
+                :disabled="fullscreenControlsMode === 'hidden'" aria-describedby="fullscreen-autohide-controls-desc">
+              <span class="slider"></span>
+            </label>
           </div>
           <div v-for="option in fullscreenLyricToggles" :key="option.key" class="setting-item">
             <div class="setting-info">
@@ -106,10 +186,9 @@
             <div class="setting-item">
               <div class="setting-info">
                 <label class="setting-label" for="fullscreen-font-family">歌词字体</label>
-                <p class="setting-desc" id="fullscreen-font-family-desc">输入本机已安装的字体名称，留空使用默认字体。</p>
+                <p class="setting-desc">从本机已安装的字体中选择。</p>
               </div>
-              <input id="fullscreen-font-family" class="setting-font-input" type="text" maxlength="100"
-                v-model.lazy="localSettings.fullscreenLyrics.fontFamily" placeholder="默认字体" aria-describedby="fullscreen-font-family-desc">
+              <LocalFontPicker id="fullscreen-font-family" v-model="localSettings.fullscreenLyrics.fontFamily" label="歌词字体" :max-length="128" />
             </div>
           </AnimatedDetails>
           <AnimatedDetails class="settings-disclosure">
@@ -150,6 +229,7 @@
 
         <section class="settings-section" id="custom-section" :ref="sectionRefs.custom" data-section="custom" :hidden="!isSectionVisible('custom')" :inert="!isSectionVisible('custom')" :class="{ 'is-active': isSectionVisible('custom') }" aria-labelledby="custom-heading">
           <header class="section-header"><div><p class="eyebrow">{{ activeCategory }}</p><h2 id="custom-heading" tabindex="-1">外观与主题</h2><p>播放器布局、主题配色与界面细节。</p></div></header>
+          <div class="setting-item"><div class="setting-info"><label class="setting-label" for="disable-dynamic-cursor">关闭动态鼠标指针</label><p class="setting-desc" id="disable-dynamic-cursor-help">应用内始终显示系统默认箭头。</p></div><label class="setting-switch"><input id="disable-dynamic-cursor" v-model="localSettings.custom.disableDynamicCursor" type="checkbox" aria-describedby="disable-dynamic-cursor-help"><span class="slider"></span></label></div>
           <fieldset class="setting-item setting-item--column"><legend class="setting-label">播放器样式</legend><p class="setting-desc">在底部显示经典播放栏，或轻盈的悬浮胶囊。</p><div class="radio-group"><label class="radio-option"><input type="radio" value="default" v-model="localSettings.custom.playerStyle"><span class="radio-option__display">经典播放栏<span>BetterKuGou 默认</span></span></label><label class="radio-option"><input type="radio" value="netease" v-model="localSettings.custom.playerStyle"><span class="radio-option__display">悬浮胶囊<span>网易云样式</span></span></label></div></fieldset>
           <div class="setting-group"><h3>主题与配色</h3><ThemePackages v-model="localSettings.custom" /></div>
           <Transition name="ui-fade" @before-leave="$event.inert = true" @before-enter="$event.inert = false" @leave-cancelled="$event.inert = false"><div v-if="localSettings.custom.theme === 'custom'" class="custom-color-panel"><label v-for="color in customColors" :key="color.id" class="color-setting"><span>{{ color.label }}</span><input type="color" v-model="localSettings.custom.customTheme[color.id]"></label></div></Transition>
@@ -177,7 +257,12 @@
           <div class="setting-item"><div class="setting-info"><label class="setting-label" for="default-page">启动页面</label><p class="setting-desc">默认打开推荐；收藏页需要登录账号。</p></div><AnimatedSelect id="default-page" class="setting-select" v-model="localSettings.software.defaultPage" label="启动页面" :options="defaultPageOptions" /></div>
         </section>
 
-        <section class="settings-section" id="privacy-section" :ref="sectionRefs.privacy" data-section="privacy" :hidden="!isSectionVisible('privacy')" :inert="!isSectionVisible('privacy') || isImporting" :class="{ 'is-active': isSectionVisible('privacy') }" aria-labelledby="privacy-heading">
+        <section class="settings-section" id="network-section" :ref="sectionRefs.network" data-section="network" :hidden="!isSectionVisible('network')" :inert="!isSectionVisible('network') || isImporting" :class="{ 'is-active': isSectionVisible('network') }" aria-labelledby="network-heading">
+          <header class="section-header"><div><p class="eyebrow">{{ activeCategory }}</p><h2 id="network-heading" tabindex="-1">代理设置</h2><p>选择酷狗服务、媒体与应用更新的连接方式。</p></div></header>
+          <NetworkProxySettings v-model="localSettings.software.proxy" :before-action="flushEditableSettings" />
+        </section>
+
+        <section class="settings-section" id="privacy-section" :ref="sectionRefs.privacy" data-section="privacy" :hidden="!isSectionVisible('privacy') || isImporting" :inert="!isSectionVisible('privacy') || isImporting" :class="{ 'is-active': isSectionVisible('privacy') }" aria-labelledby="privacy-heading">
           <header class="section-header"><div><p class="eyebrow">{{ activeCategory }}</p><h2 id="privacy-heading" tabindex="-1">隐私与使用统计</h2></div></header>
           <div class="setting-item">
             <div class="setting-info">
@@ -204,7 +289,21 @@
         <section class="settings-section" id="about-section" :ref="sectionRefs.about" data-section="about" :hidden="!isSectionVisible('about')" :inert="!isSectionVisible('about')" :class="{ 'is-active': isSectionVisible('about') }" aria-labelledby="about-heading">
           <header class="section-header"><div><p class="eyebrow">{{ activeCategory }}</p><h2 id="about-heading" tabindex="-1">更新与备份</h2><p>检查应用更新，备份设置与获取帮助。</p></div></header>
           <AppUpdates v-model="localSettings.software.updates" :before-action="flushEditableSettings" @current-version="appVersion = $event" />
-          <div class="setting-group"><div class="group-heading"><div><h3>备份与迁移</h3><p class="setting-desc">导入或导出完整设置。分享配色请前往“外观与主题”导出主题包。</p></div></div><div class="setting-actions"><button class="outline-btn" :class="{ 'is-busy': isExporting }" :aria-busy="isExporting" type="button" @click="handleExportSettings" :disabled="isExporting || isImporting">{{ isExporting ? '导出中…' : '导出设置' }}</button><button class="outline-btn" :class="{ 'is-busy': isImporting }" :aria-busy="isImporting" type="button" @click="handleImportSettings" :disabled="isImporting || isExporting">{{ isImporting ? '导入中…' : '导入设置' }}</button></div></div>
+          <div class="setting-group"><div class="group-heading"><div><h3>备份与迁移</h3><p class="setting-desc">备份应用设置，播放会话和缓存留在本机。分享配色请前往“外观与主题”导出主题包。</p></div></div><div class="setting-actions"><button class="outline-btn" :class="{ 'is-busy': isExporting }" :aria-busy="isExporting" type="button" @click="handleExportSettings" :disabled="isExporting || isImporting">{{ isExporting ? '导出中…' : '导出设置' }}</button><button class="outline-btn" :class="{ 'is-busy': isImporting }" :aria-busy="isImporting" type="button" @click="handleImportSettings" :disabled="isExporting || isImporting">{{ isImporting ? '导入中…' : '导入设置' }}</button></div></div>
+          <div class="setting-group">
+            <div class="group-heading"><div><h3>日志与诊断</h3><p class="setting-desc">将诊断日志保存为本地文件，反馈问题时可附上。</p></div></div>
+            <div class="setting-actions">
+              <button class="outline-btn" :class="{ 'is-busy': logExportScope === 'current' }" :aria-busy="logExportScope === 'current'" type="button"
+                data-settings-search="导出当前日志" :disabled="!logExportAvailable || Boolean(logExportScope)" @click="handleExportLogs('current')">
+                {{ logExportScope === 'current' ? '导出中…' : '导出当前日志' }}
+              </button>
+              <button v-if="hasPreviousLogs" class="outline-btn" :class="{ 'is-busy': logExportScope === 'previous' }" :aria-busy="logExportScope === 'previous'" type="button"
+                data-settings-search="导出上次日志" :disabled="Boolean(logExportScope)" @click="handleExportLogs('previous')">
+                {{ logExportScope === 'previous' ? '导出中…' : '导出上次日志' }}
+              </button>
+            </div>
+            <p v-if="!logExportAvailable" class="note-text">请在 BetterKuGou 桌面客户端导出日志。</p>
+          </div>
           <div class="about-links"><button type="button" @click="openFeedbackUrl">反馈与建议 ↗</button><button type="button" @click="openLicenseUrl">使用协议 ↗</button><button type="button" @click="openProjectUrl">项目主页 ↗</button></div>
         </section>
       </main>
@@ -221,11 +320,16 @@ import { cloneDeep, mergeDeep, replaceReactive } from '../utils/objectUtils.js'
 import { normalizeShortcut, shortcutFromEvent } from '../utils/keyboardShortcuts.js'
 import ThemePackages from '../components/common/ThemePackages.vue'
 import ThemeAdjustments from '../components/common/ThemeAdjustments.vue'
+import LocalFontPicker from '../components/common/LocalFontPicker.vue'
 import AppUpdates from '../components/common/AppUpdates.vue'
+import NetworkProxySettings from '../components/common/NetworkProxySettings.vue'
 import PlaylistCacheSettings from '../components/common/PlaylistCacheSettings.vue'
 import MusicDownloadSettings from '../components/common/MusicDownloadSettings.vue'
 import AudioEffectsSettings from '../components/common/AudioEffectsSettings.vue'
+import AudioVisualizerSettings from '../components/common/AudioVisualizerSettings.vue'
+import AudioOutputSettings from '../components/common/AudioOutputSettings.vue'
 import LyricSettings from '../components/common/LyricSettings.vue'
+import LyricTimingControl from '../components/player/LyricTimingControl.vue'
 import DesktopLyricSettings from '../components/common/DesktopLyricSettings.vue'
 import IslandLyricSettings from '../components/common/IslandLyricSettings.vue'
 import TaskbarLyricSettings from '../components/common/TaskbarLyricSettings.vue'
@@ -236,7 +340,8 @@ import AnimatedSlider from '../components/common/AnimatedSlider.vue'
 import packageInfo from '../../package.json'
 import { applyTheme } from '../utils/themeManager.js'
 
-const emit = defineEmits(['close', 'settings-changed', 'open-theme-studio', 'play'])
+defineProps({ lyricTiming: Object })
+const emit = defineEmits(['close', 'settings-changed', 'open-theme-studio', 'play', 'change-lyric-timing', 'retry-lyric-timing'])
 
 async function openThemeStudio() {
   if (await flushEditableSettings()) emit('open-theme-studio')
@@ -248,11 +353,11 @@ const appVersion = ref(typeof packageInfo === 'object' ? packageInfo.version : '
 const sections = [
   { id: 'playback', label: '播放', description: '音质、播放队列与聆听习惯。', group: '聆听',
     icon: 'M9 5v14l11-7z' },
-  { id: 'audioEffects', label: '音频效果', description: 'VST3 插件、串联效果链、分析窗口与自动 BPM。', group: '聆听',
+  { id: 'audioEffects', label: '音频效果', description: '调整播放音效和实时信号显示。', group: '聆听',
     icon: 'M4 4v16M12 4v16M20 4v16M1 9h6M9 15h6M17 7h6' },
-  { id: 'lyrics', label: '歌词内容', description: '翻译、文字偏好与已保存的歌词。', group: '聆听',
+  { id: 'lyrics', label: '歌词内容', description: '歌词同步、翻译、文字偏好与已保存的歌词。', group: '聆听',
     icon: 'M4 5h16M4 10h12M4 15h16M4 20h8' },
-  { id: 'fullscreen', label: '全屏歌词', description: '调整播放界面的歌词、控件和背景。', group: '歌词窗口',
+  { id: 'fullscreen', label: '全屏歌词', description: '调整歌词动画、轮盘弧度、开口方向、换句节奏、轮盘间距、播放控件和背景。', group: '歌词窗口',
     icon: 'M8 3H3v5m13-5h5v5M3 16v5h5m13-5v5h-5M8 9h8m-8 6h5' },
   { id: 'desktop', label: '桌面歌词', description: '在桌面上跟随每一句，自由调整显示方式。', group: '歌词窗口',
     icon: 'M3 4h18v13H3zM8 21h8M12 17v4' },
@@ -268,6 +373,8 @@ const sections = [
     icon: 'M12 3v11m-4-4 4 4 4-4M4 16v5h16v-5' },
   { id: 'software', label: '启动与应用', description: '启动页面、系统托盘与播放恢复。', group: '应用',
     icon: 'M12 3v9M6 5a9 9 0 1 0 12 0' },
+  { id: 'network', label: '代理设置', description: '自动判断出口地区、直连、系统代理或自定义代理服务器。', group: '应用',
+    icon: 'M5 12a7 7 0 0 1 14 0M8 12a4 4 0 0 1 8 0m-4 0v.01M12 16v5m-3-2h6' },
   { id: 'privacy', label: '隐私与使用统计', description: '遥测、活跃安装、软件版本、系统与架构、待发送数据。', group: '应用',
     icon: 'M12 3 4 6v6c0 5 4 8 8 10 4-2 8-5 8-10V6zM9 12l2 2 4-5' },
   { id: 'about', label: '更新与备份', description: '检查应用更新，备份设置与获取帮助。', group: '应用',
@@ -303,8 +410,25 @@ const softwareOptions = [
 ]
 const fullscreenLyricToggles = [
   { key: 'karaokeEnabled', id: 'fullscreen-karaoke', label: '逐字变亮', description: '按演唱进度填亮歌词。关闭后高亮整句。' },
-  { key: 'showControls', id: 'fullscreen-controls', label: '显示播放控件', description: '显示播放进度、音量和曲目操作。' },
   { key: 'blurEnabled', id: 'fullscreen-blur', label: '歌词模糊', description: '让当前句之外的歌词更柔和。' }
+]
+const fullscreenLineAnimations = [
+  { value: 'scroll', label: '平滑滚动（默认）' },
+  { value: 'wheel', label: '轮盘' }
+]
+const fullscreenWheelOpenings = [
+  { value: 'left', label: '向左' },
+  { value: 'right', label: '向右' }
+]
+const fullscreenWheelPaces = [
+  { value: 'old', label: '原节奏' },
+  { value: 'soft', label: '柔和' },
+  { value: 'brisk', label: '轻快（默认）' }
+]
+const fullscreenControlsModes = [
+  { value: 'full', label: '完整（默认）' },
+  { value: 'compact', label: '精简' },
+  { value: 'hidden', label: '关闭' }
 ]
 const fullscreenLyricPositions = [
   { value: 'right', label: '右侧（默认）' },
@@ -336,6 +460,8 @@ const customColors = [{ id: 'primary', label: '主题色' }, { id: 'hover', labe
 const activeSection = ref('playback')
 const lyricSettingsRef = ref(null)
 const settingsMain = ref(null)
+const audioEffectsRef = ref(null)
+const audioVisualizerRef = ref(null)
 const sectionRefs = Object.fromEntries(sections.map(section => [section.id, ref(null)]))
 const searchInput = ref(null)
 const searchQuery = ref('')
@@ -354,13 +480,13 @@ const searchResults = computed(() => {
 
 function isSectionVisible(id) { return activeSection.value === id && !isSearching.value }
 
-/** 从真实表单标签建立本页索引，包含折叠选项，不读取输入值或歌词正文。 */
+/** 从表单标签、标题和显式标注的操作建立索引，不读取输入值或歌词正文。 */
 function refreshSearchIndex() {
   searchIndex.value = sections.map(section => {
-    const labels = sectionRefs[section.id].value?.querySelectorAll?.('label[for], .setting-label, .shortcut-label, .token-field > span:first-child, .radio-option__display, .island-label, .taskbar-label, h3, h4, summary') || []
+    const labels = sectionRefs[section.id].value?.querySelectorAll?.('label[for], .setting-label, .shortcut-label, .token-field > span:first-child, .radio-option__display, .island-label, .taskbar-label, h3, h4, summary, [data-settings-search]') || []
     const seen = new Set()
     const entries = [...labels].flatMap(element => {
-      const label = (element.querySelector?.('strong')?.textContent || element.childNodes?.[0]?.textContent?.trim() || element.textContent)?.trim()
+      const label = (element.getAttribute?.('data-settings-search') || element.querySelector?.('strong')?.textContent || element.childNodes?.[0]?.textContent?.trim() || element.textContent)?.trim()
       if (!label || seen.has(label)) return []
       seen.add(label)
       return [{ label, element }]
@@ -411,7 +537,7 @@ async function openSearchResult(result) {
   target.scrollIntoView?.({ block: 'center', behavior: 'instant' })
   const controlId = target.getAttribute('for')
   const control = controlId ? document.getElementById(controlId)
-    : target.closest('summary') || target.closest('label')?.querySelector('input') || target.closest('.shortcut-card')?.querySelector('button') || sectionRefs[result.id].value?.querySelector('h2')
+    : target.closest('[data-settings-search][tabindex]') || target.closest('[data-settings-search]:enabled') || target.closest('summary') || target.closest('label')?.querySelector('input') || target.closest('.shortcut-card')?.querySelector('button') || sectionRefs[result.id].value?.querySelector('h2')
   control?.focus({ preventScroll: true })
 }
 
@@ -462,6 +588,17 @@ const ensureDefaults = (source) => {
 }
 
 const localSettings = reactive(ensureDefaults(settings))
+const fullscreenWheelOpening = computed({
+  get: () => localSettings.fullscreenLyrics.wheelOpening ?? (localSettings.fullscreenLyrics.position === 'left' ? 'left' : 'right'),
+  set: opening => { localSettings.fullscreenLyrics.wheelOpening = opening }
+})
+const fullscreenControlsMode = computed({
+  get: () => localSettings.fullscreenLyrics.showControls === false ? 'hidden' : localSettings.fullscreenLyrics.controlsLayout || 'full',
+  set(mode) {
+    localSettings.fullscreenLyrics.showControls = mode !== 'hidden'
+    if (mode !== 'hidden') localSettings.fullscreenLyrics.controlsLayout = mode
+  }
+})
 let syncedSettings = cloneDeep(localSettings)
 const isSyncingFromStore = ref(false)
 let saveTimer = null
@@ -473,6 +610,17 @@ const settingsSaveRevision = ref(0)
 const actionMessage = ref('')
 const actionMessageType = ref('success')
 const actionMessageRevision = ref(0)
+const logsApi = window.electronAPI?.logs
+const logExportAvailable = typeof logsApi?.export === 'function'
+const hasPreviousLogs = ref(false)
+const logExportScope = ref('')
+let logViewDisposed = false
+const logExportNotices = {
+  saved: { type: 'success', message: '日志已导出。' },
+  unavailable: { type: 'warning', message: '所选日志当前不可用。' },
+  busy: { type: 'warning', message: '已有日志导出正在进行。' },
+  failed: { type: 'error', message: '日志导出失败，请重试。' }
+}
 const telemetryApi = window.electronAPI?.telemetry
 const pendingReports = ref(null)
 const telemetryAction = ref('')
@@ -641,6 +789,20 @@ async function flushEditableSettings() {
   return true
 }
 
+/** 音效有独立的保存队列。只在离开或备份时等待，避免参数写入反向等待自身。 */
+async function flushBeforeLeave() {
+  if (!await flushEditableSettings()) return false
+  for (const panel of [audioEffectsRef, audioVisualizerRef]) {
+    if (await panel.value?.flushPending?.() === false) {
+      if (!isSectionVisible('audioEffects')) scrollToSection('audioEffects')
+      await nextTick()
+      panel.value?.focusPending?.()
+      return false
+    }
+  }
+  return true
+}
+
 /** 离页及整份设置替换共用正文保护，不能将未保存歌词当作偏好自动覆盖。 */
 function prepareLyricLibraryLeave() {
   const allowed = lyricSettingsRef.value?.prepareLeave?.() !== false
@@ -722,7 +884,7 @@ async function handleExportSettings() {
   if (isExporting.value) return
   isExporting.value = true
   try {
-    if (!await flushEditableSettings()) return
+    if (!await flushBeforeLeave()) return
     const result = await exportSettings()
     if (result?.error) throw result.error
     if (result?.reason === 'unsupported') throw new Error('Export is unavailable')
@@ -740,11 +902,44 @@ async function handleExportSettings() {
   }
 }
 
+async function readLogStatus() {
+  if (!logExportAvailable || typeof logsApi.getStatus !== 'function') return
+  try {
+    const result = await logsApi.getStatus()
+    if (!logViewDisposed) hasPreviousLogs.value = result?.hasPrevious === true
+  } catch (error) {
+    if (!logViewDisposed) logger.warn('SettingsView', '读取诊断日志状态失败', { name: error?.name, code: error?.code })
+  }
+}
+
+/** 保存日志快照，设置草稿的保存状态不影响诊断。 */
+async function handleExportLogs(scope) {
+  if (!logExportAvailable || logExportScope.value || (scope === 'previous' && !hasPreviousLogs.value)) return
+  logExportScope.value = scope
+  try {
+    const result = await logsApi.export(scope)
+    if (logViewDisposed || result?.status === 'canceled') return
+    if (scope === 'previous' && result?.status === 'unavailable') hasPreviousLogs.value = false
+    const notice = Object.hasOwn(logExportNotices, result?.status) ? logExportNotices[result.status] : logExportNotices.failed
+    actionMessageType.value = notice.type
+    actionMessage.value = notice.message
+    actionMessageRevision.value++
+  } catch (error) {
+    if (logViewDisposed) return
+    actionMessageType.value = logExportNotices.failed.type
+    actionMessage.value = logExportNotices.failed.message
+    actionMessageRevision.value++
+    logger.warn('SettingsView', '日志导出请求失败', { scope, name: error?.name, code: error?.code })
+  } finally {
+    logExportScope.value = ''
+  }
+}
+
 async function handleImportSettings() {
   if (isImporting.value || !prepareLyricLibraryLeave()) return
   isImporting.value = true
   try {
-    if (!await flushEditableSettings()) return
+    if (!await flushBeforeLeave()) return
     if (!prepareLyricLibraryLeave()) return
     const result = await importSettings()
     if (result?.error) throw result.error
@@ -937,9 +1132,14 @@ function openLicenseUrl() {
   }
 }
 
-onMounted(() => { nextTick(refreshSearchIndex) })
+watch(hasPreviousLogs, refreshSearchIndex, { flush: 'post' })
+onMounted(() => {
+  nextTick(refreshSearchIndex)
+  void readLogStatus()
+})
 
 onBeforeUnmount(() => {
+  logViewDisposed = true
   telemetryRequest++
   navigationRevision++
   stopEditingShortcut() // 清理快捷键编辑监听器
@@ -956,7 +1156,7 @@ defineExpose({
   scrollToSection,
   async flushEditableSettings() {
     if (!prepareLyricLibraryLeave()) return false
-    return flushEditableSettings()
+    return flushBeforeLeave()
   },
   prepareThemeRecovery
 })

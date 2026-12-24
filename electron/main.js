@@ -16,7 +16,7 @@ if (ownsAppInstance && process.platform === 'win32' && !process.env.BK_SKIP_CHCP
 }
 const path = require('path')
 const { existsSync, readFileSync } = require('fs')
-const { pathToFileURL } = require('url')
+const { pathToFileURL, URL } = require('url')
 const { randomUUID } = require('node:crypto')
 const { createBackendService } = require('./services/backendService')
 const { createUpdateService } = require('./services/updateService')
@@ -30,6 +30,7 @@ const {
   getSettings,
   setSettings,
   setOfflineCacheDirectory,
+  setUpdateMirror,
   getDefaultSettings,
   normalizeDesktopLyrics,
   getDefaultPaths,
@@ -41,6 +42,11 @@ const {
 
 // 检查是否在开发环境中（手动检测，避免 ESM 依赖问题）
 const isDev = !app.isPackaged
+const mainWindowEntry = isDev
+  ? (process.env.VITE_DEV_SERVER_URL || 'http://localhost:5173')
+  : pathToFileURL(path.join(__dirname, '../dist/index.html')).href
+const mainWindowUrl = URL.canParse(mainWindowEntry) ? new URL(mainWindowEntry).href : mainWindowEntry
+const logDocumentUrl = mainWindowUrl.split('#')[0]
 
 // 本地媒体协议在 ready 前注册，开发页面和打包页面共用受限的资源入口。
 protocol?.registerSchemesAsPrivileged([{
@@ -68,10 +74,15 @@ let isQuitting = false
 let cleanupPromise = null
 let cleanupComplete = false
 let mainWindowReady = false
+let mainWindowDocumentGeneration = 0
+let logExportInProgress = false
 let startupFailure = null
 let startupFailureTimer = null
 let unsubscribeSettings = null
 let updateService = null
+let networkProxyService = null
+let mediaProxyServer = ''
+let mediaProxyModules = null
 let telemetryService = null
 let telemetryEnabled = null
 let countNextWindowReady = false
@@ -79,6 +90,8 @@ let countNextRefocus = false
 let playlistCacheService = null
 let musicDownloadService = null
 let audioEffectsIntegration = null
+let audioVisualizerService = null
+let audioOutputIntegration = null
 let downloadDirectorySelection = false
 let lyricLibraryService = null
 let cacheDirectorySelection = false
@@ -173,8 +186,9 @@ function showAppNotice(payload, { reveal = false } = {}) {
 }
 
 /** 启动失败时只显示 Fue 错误界面，关闭后仍走统一清理。 */
-function showStartupFailure(message = '无法读取或保存设置，请检查目录权限后重新启动。') {
+function showStartupFailure(message = '无法读取或保存设置，请检查目录权限后重新启动。', reason = 'settings') {
   if (isQuitting || startupFailure) return
+  logger.diagnostic?.('main', 'error', 'main', 'app.startup-failed', { reason })
   startupFailure = { title: '启动失败', message }
   createWindow()
   startupFailureTimer = setTimeout(() => {
@@ -208,7 +222,7 @@ const backendService = createBackendService({
   onProgress: (progress, message, type) => updateLoadingProgress(progress, message, type),
   onStatus: (payload) => {
     if (payload.code === 'EADDRINUSE') {
-      showStartupFailure('本地服务端口 6500 仍被占用，请关闭占用端口的程序后重启 BetterKuGou。')
+      showStartupFailure('本地服务端口 6500 仍被占用，请关闭占用端口的程序后重启 BetterKuGou。', 'backend')
     }
     if (mainWindow && !mainWindow.isDestroyed()) {
       mainWindow.webContents.send('backend-status', payload)
@@ -299,6 +313,7 @@ function updateTrayMenu() {
   const playPauseLabel = isPlaying ? '暂停' : '播放'
   const desktopLyricLabel = `${desktopLyricEnabled ? '禁用' : '启用'}桌面歌词`
   const islandLyricLabel = `${islandLyricEnabled ? '禁用' : '启用'}灵动岛歌词`
+  const visualizer = audioVisualizerService?.state()
 
   const contextMenu = Menu.buildFromTemplate([
     { label: currentTrack.title, icon: albumImg, enabled: false, tooltip: currentTrack.title },
@@ -314,6 +329,20 @@ function updateTrayMenu() {
     { label: '解锁桌面歌词', enabled: desktopLyricEnabled, click: () => { void runDesktopTrayAction(() => saveDesktopPreference({ desktopLyrics: { locked: false } }), '解锁桌面歌词失败，请重试。') } },
     { label: '找回桌面歌词', click: () => { void runDesktopTrayAction(resetDesktopLyricPosition, '找回桌面歌词失败，请重试。') } },
     { label: islandLyricLabel, click: () => { void runIslandTrayAction(() => saveIslandEnabled(!islandLyricEnabled, true)) } },
+    ...(visualizer?.capabilities.floating ? [
+      { label: `${visualizer.visible ? '关闭' : '显示'}音频可视化`, click: () => {
+        void runVisualizerTrayAction(() => visualizer.visible ? audioVisualizerService.hide() : audioVisualizerService.show())
+      } },
+      { label: '解锁音频可视化', enabled: visualizer.preferences.clickThrough,
+        click: () => { void runVisualizerTrayAction(() => audioVisualizerService.setPreferences({ clickThrough: false })) } },
+      { label: '找回音频可视化', click: () => {
+        void runVisualizerTrayAction(async () => {
+          await audioVisualizerService.setPreferences({ clickThrough: false })
+          await audioVisualizerService.resetPosition()
+          await audioVisualizerService.show()
+        })
+      } }
+    ] : []),
     ...(process.platform === 'win32' ? [
       { label: `${taskbarLyricEnabled ? '禁用' : '启用'}任务栏歌词`, click: () => { void runTaskbarTrayAction(() => saveTaskbarEnabled(!taskbarLyricEnabled, true)) } },
       { label: '找回任务栏歌词', click: () => { void runTaskbarTrayAction(resetTaskbarLyricPosition) } }
@@ -1014,12 +1043,14 @@ function subscribeToSettingsUpdates() {
   unsubscribeSettings?.()
   unsubscribeSettings = onSettingsChange((nextSettings) => {
     syncTelemetryConsent(nextSettings)
+    void networkProxyService?.configure(nextSettings.software.proxy).catch(error => logger.warn('network-proxy', '应用已保存的代理设置失败', { code: error.code || error.name }))
     BrowserWindow.getAllWindows().forEach((win) => {
       if (!win.isDestroyed()) win.webContents.send('settings:updated', nextSettings)
     })
     syncDesktopLyricSettings(nextSettings)
     syncIslandLyricSettings(nextSettings)
     syncTaskbarLyricSettings(nextSettings)
+    audioVisualizerService?.apply(nextSettings.audioVisualizer)
     updateService?.configure(nextSettings.software.updates)
     playlistCacheService?.configure(nextSettings)
     lyricLibraryService?.configure(nextSettings)
@@ -1086,9 +1117,67 @@ function getInstalledUpdateFormat() {
   }
 }
 
-/** 更新网络、文件和校验在 Worker 中执行，窗口启动无需等待。 */
+async function runVisualizerTrayAction(action) {
+  try { await action() }
+  catch (error) {
+    logger.warn('audio-visualizer', '托盘可视化操作失败', error)
+    showAppNotice({ type: 'error', title: '音频可视化', message: '可视化窗口操作失败。' }, { reveal: true })
+  }
+}
+
+function initializeAudioVisualizer() {
+  const { createAudioVisualizerService } = require('./services/audioVisualizerService')
+  audioVisualizerService = createAudioVisualizerService({
+    BrowserWindow, screen, platform: process.platform, ozone: app.commandLine.getSwitchValue?.('ozone-platform'),
+    preload: path.join(__dirname, 'preload.js'), page: path.join(__dirname, 'audioVisualizer.html'),
+    getMainWindow: () => mainWindow, canShow: () => !isQuitting && !installPreparation,
+    setSettings, setFocusable: setLyricWindowFocusable, logger, onWindowChange: updateTrayMenu,
+    onError: message => showAppNotice({ id: 'audio-visualizer', title: '音频可视化', type: 'error', message })
+  })
+  ipcMain.handle('audio-visualizer:get-state', event => isMainWindowSender(event) || audioVisualizerService.isSender(event)
+    ? audioVisualizerService.state() : null)
+  ipcMain.handle('audio-visualizer:set-preferences', (event, value) => isMainWindowSender(event) && !isQuitting
+    ? audioVisualizerService.setPreferences(value) : null)
+  ipcMain.handle('audio-visualizer:show', event => isMainWindowSender(event) && !isQuitting ? audioVisualizerService.show() : null)
+  ipcMain.handle('audio-visualizer:hide', async event => {
+    if (isQuitting) return null
+    if (isMainWindowSender(event)) return audioVisualizerService.hide()
+    if (!audioVisualizerService.isSender(event)) return null
+    await runVisualizerTrayAction(() => audioVisualizerService.hide())
+    return audioVisualizerService.state()
+  })
+  ipcMain.handle('audio-visualizer:reset-position', event => isMainWindowSender(event) && !isQuitting
+    ? audioVisualizerService.resetPosition() : null)
+  ipcMain.on('audio-visualizer:preview', (event, active) => {
+    if (isMainWindowSender(event) && !isQuitting) audioVisualizerService.setPreview(active)
+  })
+  ipcMain.on('audio-visualizer:theme', (event, theme) => {
+    if (isMainWindowSender(event) && !isQuitting) audioVisualizerService.setTheme(theme)
+  })
+  ipcMain.on('audio-visualizer:frame', (event, frame) => {
+    if (isMainWindowSender(event) && !isQuitting) audioVisualizerService.acceptFrame(frame)
+  })
+  audioVisualizerService.apply(getSettings().audioVisualizer)
+  updateTrayMenu()
+}
+
+/** Keep device ownership separate from plugin processing and bind it to the main renderer lifecycle. */
+function initializeAudioOutput() {
+  const { utilityProcess, MessageChannelMain } = require('electron')
+  const { createAudioOutputIntegration } = require('./services/audioOutputIntegration')
+  audioOutputIntegration = createAudioOutputIntegration({ app, ipcMain, utilityProcess, MessageChannelMain,
+    getMainWindow: () => mainWindow, isMainWindowSender, isQuitting: () => isQuitting, logger })
+}
+
+function resetAudioOutput() {
+  void audioOutputIntegration?.reset().catch(error => logger.warn('audio-output', '释放 Windows 音频设备失败', error))
+}
+
+/** 更新进程使用 Chromium 网络栈和系统代理，启动窗口无需等待。 */
 function initializeUpdateService() {
+  const { utilityProcess } = require('electron')
   updateService = createUpdateService({
+    utilityProcess,
     workerPath: app.isPackaged
       ? path.join(process.resourcesPath, 'updater', 'updateWorker.cjs')
       : path.join(app.getAppPath(), 'electron', 'services', 'updateWorker.cjs'),
@@ -1105,6 +1194,24 @@ function initializeUpdateService() {
     }
   })
   updateService.configure(getSettings().software.updates)
+}
+
+function initializeNetworkProxy() {
+  const { session } = require('electron')
+  if (!session?.fromPartition || typeof app.setProxy !== 'function') return
+  const { createNetworkProxyService } = require('./services/networkProxy.js')
+  const { configureMediaProxy } = require('./services/mediaProxy.cjs')
+  mediaProxyModules = { http: require.resolve('http-proxy-agent'), https: require.resolve('https-proxy-agent') }
+  networkProxyService = createNetworkProxyService({ app, session, logger, onRoutes(server) {
+    mediaProxyServer = server
+    configureMediaProxy(server)
+    backendService.configureProxy?.(server, mediaProxyModules)
+    playlistCacheService?.configureProxy?.(server, mediaProxyModules)
+    musicDownloadService?.configureProxy?.(server, mediaProxyModules)
+  } })
+  const settings = getSettings().software.proxy
+  const configure = networkProxyService.configure(settings).catch(error => logger.warn('network-proxy', '初始化代理设置失败', { code: error.code || error.name }))
+  if (settings?.mode === 'custom' || settings?.mode === 'direct') return configure
 }
 
 /** 持久化与缓存下载在独立 Worker 执行，初始化不等待外网。 */
@@ -1126,6 +1233,7 @@ function initializePlaylistCacheService() {
       if (!isQuitting && mainWindow && !mainWindow.isDestroyed()) mainWindow.webContents.send('playlist-cache:source-ready', source)
     }
   })
+  playlistCacheService.configureProxy?.(mediaProxyServer, mediaProxyModules)
   playlistCacheService.configure(getSettings())
   protocol?.handle('bk-cache', request => playlistCacheService.handleRequest(request))
 }
@@ -1168,6 +1276,7 @@ function initializeMusicDownloadService() {
       return data?.decodeContent ? { content: data.decodeContent } : null
     }
   })
+  musicDownloadService.configureProxy?.(mediaProxyServer, mediaProxyModules)
   void musicDownloadService.configure(getSettings()).catch(error => logger.error('music-download', '初始化下载设置失败', error))
 }
 
@@ -1270,9 +1379,45 @@ function getUpdatesForSender(event) {
 }
 
 ipcMain.handle('updates:get-state', (event) => getUpdatesForSender(event).getState())
+ipcMain.handle('network-proxy:get-state', event => isMainWindowSender(event) && !isQuitting ? networkProxyService?.getState() ?? null : null)
+ipcMain.handle('network-proxy:refresh', async (event, testServer) => {
+  if (!isMainWindowSender(event) || isQuitting || !networkProxyService) return null
+  return networkProxyService.refresh(testServer === true)
+})
 ipcMain.handle('updates:check', (event) => getUpdatesForSender(event).check())
 ipcMain.handle('updates:download', (event, assetId) => getUpdatesForSender(event).download(assetId))
 ipcMain.handle('updates:cancel', (event) => getUpdatesForSender(event).cancel())
+let mirrorConfirmation = null
+/** Only the exact URL presented in the confirmation can become the active mirror. */
+ipcMain.handle('updates:configure-mirror', async (event, request) => {
+  try {
+    getUpdatesForSender(event)
+    if (mirrorConfirmation) return { canceled: true }
+    const { normalizeMirrorUrl } = require('./services/updateWorker.cjs')
+    const url = normalizeMirrorUrl(request?.url)
+    if (!url || typeof request?.enabled !== 'boolean') throw new Error('请填写有效的公开 HTTPS 加速源。')
+    const generation = mainWindowDocumentGeneration
+    mirrorConfirmation = (async () => {
+      if (request.enabled) {
+        const { action } = await requestAppDialog(mainWindow, {
+          eyebrow: '应用更新', title: '信任此加速源？',
+          message: `${url}\n此服务器可提供版本列表和更新包。BetterKuGou 仍会使用 GitHub 的官方信息验证安装包。`,
+          actions: [
+            { id: 'cancel', label: '取消', variant: 'secondary' },
+            { id: 'trust', label: '信任并启用', variant: 'primary' }
+          ], defaultAction: 'cancel'
+        })
+        if (action !== 'trust' || generation !== mainWindowDocumentGeneration) return { canceled: true }
+      }
+      getUpdatesForSender(event)
+      await setUpdateMirror({ url, enabled: request.enabled })
+      return { success: true }
+    })()
+    try { return await mirrorConfirmation } finally { mirrorConfirmation = null }
+  } catch (error) {
+    return { success: false, error: error.message }
+  }
+})
 ipcMain.handle('updates:reveal', async (event) => {
   try {
     const updates = getUpdatesForSender(event)
@@ -1492,8 +1637,15 @@ function performApplicationCleanup() {
   sendDesktopLyric('desktop-lyric:playback-update', desktopPlaybackSnapshot())
   islandLyricService?.close()
   void closeTaskbarLyricWindow()
-  cleanupPromise = Promise.resolve().then(cleanupApplicationResources).finally(() => {
-    cleanupComplete = true
+  cleanupPromise = Promise.resolve().then(cleanupApplicationResources).finally(async () => {
+    try {
+      logger.diagnostic?.('main', 'info', 'main', 'app.stop')
+      await logger.stopSession?.()
+    } catch (error) {
+      logger.warn('main', '关闭本机诊断日志失败', error)
+    } finally {
+      cleanupComplete = true
+    }
   })
   return cleanupPromise
 }
@@ -1501,6 +1653,7 @@ function performApplicationCleanup() {
 async function cleanupApplicationResources() {
   unsubscribeSettings?.()
   unsubscribeSettings = null
+  networkProxyService?.stop()
   try { await telemetryService?.dispose() }
   catch (error) { logger.warn('telemetry', '退出时保存统计队列失败', error) }
   releaseIslandDisplayNotifications?.()
@@ -1511,6 +1664,7 @@ async function cleanupApplicationResources() {
   try { await islandFullscreenMonitor?.stop() }
   catch (error) { logger.error('island-lyrics', '退出时关闭全屏检测失败', error) }
   await islandPositionSave
+  if (audioVisualizerService) await audioVisualizerService.dispose()
   logger.trace('main', '🗑️ 开始应用退出清理流程...')
 
   try {
@@ -1524,6 +1678,9 @@ async function cleanupApplicationResources() {
       logger.error('installer', '关闭安装退出协作管道失败', error)
     }
     releaseInstallPreparation()
+
+    try { if (audioOutputIntegration) await audioOutputIntegration.stop() }
+    catch (error) { logger.warn('audio-output', '退出时关闭 Windows 音频输出失败', error) }
 
     try {
       await audioEffectsIntegration?.stop()
@@ -1714,12 +1871,17 @@ function createWindow() {
   const window = mainWindow
   const syncLyricPolicy = () => { if (mainWindow === window) { updateDesktopLyricPolicy(); syncIslandLyricView() } }
   for (const event of ['show', 'hide', 'minimize', 'restore', 'move', 'resize']) mainWindow.on(event, syncLyricPolicy)
+  for (const event of ['show', 'hide', 'minimize', 'restore']) {
+    mainWindow.on(event, () => { if (mainWindow === window) audioVisualizerService?.refreshPreview() })
+  }
   const resetTaskbarPlayback = () => {
     if (mainWindow !== window) return
     clearWindowShortcuts()
     mainWindowReady = false
     cancelAppDialogs(window, true)
     audioEffectsIntegration?.reset()
+    audioVisualizerService?.resetSource()
+    resetAudioOutput()
     isPlaying = false
     syncPlaybackScheduling()
     mainLyricViewVisible = false
@@ -1729,9 +1891,21 @@ function createWindow() {
     updateDesktopLyricPolicy()
   }
   mainWindow.webContents.on('did-start-navigation', (_event, _url, isInPlace, isMainFrame) => {
-    if (isMainFrame && !isInPlace) resetTaskbarPlayback()
+    if (mainWindow !== window || !isMainFrame || isInPlace) return
+    mainWindowDocumentGeneration += 1
+    resetTaskbarPlayback()
   })
-  mainWindow.webContents.on('render-process-gone', resetTaskbarPlayback)
+  mainWindow.webContents.on('did-navigate', () => {
+    if (mainWindow === window) mainWindowDocumentGeneration += 1
+  })
+  mainWindow.webContents.on('render-process-gone', (_event, details) => {
+    if (mainWindow !== window) return
+    mainWindowDocumentGeneration += 1
+    if (!isQuitting) logger.diagnostic?.('main', 'error', 'main', 'renderer.exited', {
+      reason: details?.reason, exitCode: details?.exitCode
+    })
+    resetTaskbarPlayback()
+  })
   mainWindow.webContents.on('destroyed', () => cancelAppDialogs(window))
 
   // 监听窗口最大化/还原事件，通知渲染进程
@@ -1743,11 +1917,7 @@ function createWindow() {
   })
 
   // 加载应用的URL或本地文件
-  const urlLocation = isDev
-    ? (process.env.VITE_DEV_SERVER_URL || 'http://localhost:5173')
-    : pathToFileURL(path.join(__dirname, '../dist/index.html')).href
-
-  mainWindow.loadURL(urlLocation).catch(error => {
+  mainWindow.loadURL(mainWindowUrl).catch(error => {
     if (!isQuitting) logger.error('main', '加载主窗口失败', error)
     if (startupFailure && !isQuitting) { userRequestedQuit = true; app.quit() }
   })
@@ -1778,6 +1948,8 @@ function createWindow() {
     clearWindowShortcuts()
     cancelAppDialogs(window)
     audioEffectsIntegration?.reset()
+    audioVisualizerService?.resetSource()
+    resetAudioOutput()
     mainWindow = null
     syncIslandLyricView()
     mainWindowReady = false
@@ -1822,6 +1994,14 @@ function restoreMainWindowOnActivate() {
 /** 只有持有应用锁的实例会创建窗口、初始化设置并启动后台服务。 */
 async function initializeApplication() {
   if (isQuitting) return
+  try {
+    void logger.startSession?.(path.join(app.getPath('userData'), 'diagnostic-logs'), {
+      version: app.getVersion(), platform: process.platform, arch: process.arch
+    })
+    logger.diagnostic?.('main', 'info', 'main', 'app.start')
+  } catch (error) {
+    logger.warn('main', '初始化本机诊断日志失败', error)
+  }
   app.on('activate', restoreMainWindowOnActivate)
   // 与安装快捷方式使用同一身份，避免任务栏将窗口归入默认 Electron 分组。
   if (process.platform === 'win32') app.setAppUserModelId('com.betterkugou.app')
@@ -1843,6 +2023,8 @@ async function initializeApplication() {
 
   if (isQuitting) return
   subscribeToSettingsUpdates()
+  try { await initializeNetworkProxy() }
+  catch (error) { logger.warn('network-proxy', '启动代理服务失败', { code: error.code || error.name }) }
   try { initializeTelemetry() }
   catch (error) { logger.warn('telemetry', '初始化本机统计服务失败', error) }
   try {
@@ -1850,6 +2032,10 @@ async function initializeApplication() {
   } catch (error) {
     logger.error('audio-effects', '初始化音频效果服务失败', error)
   }
+  try { initializeAudioOutput() }
+  catch (error) { logger.warn('audio-output', '初始化 Windows 音频输出服务失败', error) }
+  try { initializeAudioVisualizer() }
+  catch (error) { logger.error('audio-visualizer', '初始化音频可视化服务失败', error) }
   syncDesktopLyricSettings(getSettings())
   syncIslandLyricSettings(getSettings())
   syncTaskbarLyricSettings(getSettings())
@@ -1927,6 +2113,7 @@ ipcMain.on('renderer:ready', (event) => {
   mainWindow.focus()
   closeLoadingWindow()
   if (startupFailure) { pendingPlayerControls.length = 0; return }
+  logger.diagnostic?.('main', 'info', 'main', 'app.ready')
   if (countNextWindowReady) {
     countNextWindowReady = false
     markTelemetryActivity()
@@ -2292,47 +2479,44 @@ ipcMain.handle('desktop-lyric:hide', event => {
 })
 ipcMain.handle('desktop-lyric:reset-position', event => isMainWindowSender(event) ? resetDesktopLyricPosition() : false)
 
-// 日志 API 处理
-ipcMain.handle('logger:init', async () => {
-  try {
-    logger.trace('main', '📝 日志系统初始化')
-    return {
-      success: true,
-      logLevel: logger.logLevel
-    }
-  } catch (error) {
-    logger.error('main', '❌ 日志初始化失败:', error)
-    return { success: false, error: error.message }
-  }
+function isLogSender(event) {
+  return !isQuitting && !installPreparation && isMainWindowSender(event) &&
+    event.senderFrame?.url?.split('#')[0] === logDocumentUrl
+}
+
+ipcMain.handle('logger:init', event => ({ success: isLogSender(event), logLevel: logger.logLevel }))
+ipcMain.handle('logger:write', (event, payload) => ({ success: isLogSender(event) && logger.writeRenderer(payload) }))
+ipcMain.handle('logger:status', async event => {
+  if (!isLogSender(event)) return { hasPrevious: false }
+  const generation = mainWindowDocumentGeneration
+  const hasPrevious = await logger.previousAvailable()
+  return { hasPrevious: generation === mainWindowDocumentGeneration && isLogSender(event) && hasPrevious }
 })
 
-ipcMain.handle('logger:write', async (_event, payload) => {
+/** The current document may export a fixed snapshot to a path selected in its native dialog. */
+ipcMain.handle('logger:export', async (event, scope) => {
+  if (!isLogSender(event) || !['current', 'previous'].includes(scope)) return { status: 'unavailable' }
+  if (logExportInProgress) return { status: 'busy' }
+  const window = mainWindow
+  const generation = mainWindowDocumentGeneration
+  const canPublish = () => mainWindow === window && generation === mainWindowDocumentGeneration && isLogSender(event)
+  logExportInProgress = true
   try {
-    // 处理不同的参数形式
-    let level = 'info'
-    let message = ''
-    let data = null
-    let moduleName = 'renderer'
-
-    if (typeof payload === 'string') {
-      // 如果直接传递字符串，视为 message
-      message = payload
-    } else if (payload && typeof payload === 'object') {
-      // 如果是对象，提取各个字段
-      level = payload.level || payload.type || 'info'
-      message = payload.message || ''
-      moduleName = payload.module || moduleName
-      data = payload.data ?? (payload.error ? { error: payload.error, stack: payload.stack } : null)
-    }
-
-    // 确保 level 是字符串
-    const levels = ['trace', 'debug', 'info', 'warn', 'error']
-    const method = levels.includes(level) ? level : 'info'
-    logger[method](moduleName, message, ...(data == null ? [] : [data]))
-    return { success: true }
+    const snapshot = await logger.snapshot(scope)
+    if (!snapshot || !canPublish()) return { status: 'unavailable' }
+    const { canceled, filePath } = await dialog.showSaveDialog(window, {
+      title: scope === 'current' ? '导出当前日志' : '导出上次日志',
+      defaultPath: `BetterKuGou-${scope}-${snapshot.exportedAt.replace(/[:.]/g, '-')}.log`,
+      filters: [{ name: '日志文件', extensions: ['log'] }]
+    })
+    if (canceled || !filePath || !canPublish()) return { status: 'canceled' }
+    const saved = await logger.exportSnapshot(filePath, snapshot, canPublish)
+    return { status: saved ? 'saved' : 'canceled' }
   } catch (error) {
-    logger.error('main', '❌ 写入日志失败:', error)
-    return { success: false, error: error.message }
+    logger.diagnostic?.('main', 'error', 'main', 'logs.export-failed', { error })
+    return { status: 'failed' }
+  } finally {
+    logExportInProgress = false
   }
 })
 
@@ -2501,6 +2685,7 @@ ipcMain.on('player:track-update', (event, payload, instance) => {
   if (payload === null) {
     isPlaying = false
     syncPlaybackScheduling()
+    audioVisualizerService?.clearPlayback()
   }
   currentTrack = next
   updateTrayMenu()
@@ -2621,6 +2806,9 @@ ipcMain.handle('island-lyric:close', event => islandLyricService?.isSender(event
   ? saveIslandEnabled(false) : { success: false, error: '无效的窗口请求。' })
 ipcMain.on('island-lyric:open-main', event => {
   if (islandLyricService?.canOpenMainWindow(event)) restoreMainWindowOnActivate()
+})
+ipcMain.on('island-lyric:raise', event => {
+  if (islandLyricService?.isSender(event)) islandLyricService.requestRaise()
 })
 ipcMain.handle('island-lyric:control', (event, action) => {
   if (!islandLyricService?.isSender(event) || !desktopPlaybackSnapshot().available || !['prev', 'toggle', 'next'].includes(action)) {

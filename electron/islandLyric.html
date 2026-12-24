@@ -658,7 +658,10 @@
       if (['none', 'logo', 'cover'].includes(value.leftContent)) leftContent = value.leftContent
       if (['none', 'logo', 'cover'].includes(value.rightContent)) rightContent = value.rightContent
       if (typeof value.boldText === 'boolean') island.classList.toggle('bold-text', value.boldText)
-      if (typeof value.fontFamily === 'string') currentLyric.style.fontFamily = nextLyric.style.fontFamily = value.fontFamily.slice(0, 200)
+      if (typeof value.fontFamily === 'string') {
+        const font = value.fontFamily.slice(0, 200)
+        currentLyric.style.fontFamily = nextLyric.style.fontFamily = font ? `${JSON.stringify(font)}, system-ui, sans-serif` : ''
+      }
       Object.keys(colors).forEach(key => {
         if (typeof value.colors?.[key] === 'string' && /^#[\da-f]{6}$/i.test(value.colors[key])) colors[key] = value.colors[key]
       })
@@ -969,7 +972,10 @@
       listen(notchToggle, 'click', onNotchClick)
       listen(notchToggle, 'dblclick', openMainOnDoubleClick)
       listen(notchToggle, 'contextmenu', event => { if (mode === 'floating') { event.preventDefault(); expand() } })
-      listen(island, 'pointerdown', beginPointerDrag)
+      listen(island, 'pointerdown', event => {
+        if (event.isTrusted) api.requestRaise()
+        beginPointerDrag(event)
+      })
       listen(island, 'pointermove', movePointerDrag)
       listen(island, 'pointerup', endDrag)
       listen(island, 'pointercancel', endDrag)

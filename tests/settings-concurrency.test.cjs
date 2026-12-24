@@ -28,7 +28,7 @@ async function fixture() {
       } }
       if (name === './logger') return silent
       if (name === './autoLaunch') return { isAutoLaunchSupported: () => false }
-      if (name === './audioEffectsConfig.cjs') return require('../electron/audioEffectsConfig.cjs')
+      if (name.startsWith('./')) return require(path.join(root, 'electron', name))
       return require(name)
     } }
   vm.runInNewContext(fs.readFileSync(path.join(root, 'electron/settingsStore.js'), 'utf8'), context)

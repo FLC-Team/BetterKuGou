@@ -21,6 +21,22 @@ test('desktop LRC expands repeated timestamps, applies signed offsets and preser
   assert.equal(parse('[00:01.00]At [00:02.00] tomorrow')[0].text, 'At [00:02.00] tomorrow')
 })
 
+test('calibration combines source and user offsets before clipping KRC words and binds annotations by row', () => {
+  const body = '[offset:1000]\n[100,1500]<0,800,0>早<800,700,0>い\n[500,1800]<0,800,0>遅<800,1000,0>い'
+  const timing = { offsetMs: -400, rate: 1050 }
+  const romanizationRows = ['hayai', 'osoi']
+  const [first, second] = parse(body, { language: language(['早', '迟']) }, { timing, romanizationRows })
+  assert.equal(first.time, 0)
+  assert.equal(second.time, 0)
+  assert.deepEqual([first.translation, second.translation], ['早', '迟'])
+  assert.deepEqual([first.romanization, second.romanization], romanizationRows)
+  assert.equal(first.duration, 1000000 / 1050)
+  assert.equal(first.words[0].startTime, 0)
+  assert.equal(first.words[0].duration, 300000 / 1050)
+  assert.equal(first.words[1].endTime, first.duration)
+  assert.equal(parse('[offset:1000]\n[00:00.60]原文', null, { timing: { offsetMs: -1000 } })[0].time, 600)
+})
+
 test('desktop KRC preserves literal angle brackets, spaces and complete Unicode codepoints', () => {
   const result = plain(parse('[offset:500]\n[1000,3000]<0,1000,0> A < B & 😀 <1000,2000,0>世界  '))
   assert.equal(result[0].time, 500)

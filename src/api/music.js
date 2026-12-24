@@ -152,6 +152,39 @@ export const getAIRecommend = (album_audio_id, { priority = 'interactive', shoul
     { priority, key: `${route}:${album_audio_id}`, shouldStart })
 }
 
+/** 随机播放只匿名读取曲库 ID 对应的曲风和情绪。排队及取消仍跟随当前账号。 */
+export const getShuffleGenres = async (ids, { shouldStart } = {}) => {
+  const requested = new Set()
+  const result = new Map()
+  if (!Array.isArray(ids)) return result
+  for (const id of ids) {
+    if (typeof id === 'string' && /^[1-9]\d{0,15}$/.test(id) && Number.isSafeInteger(Number(id))) requested.add(id)
+    if (requested.size === 50) break
+  }
+  if (!requested.size) return result
+  const route = '/krm/audio'
+  const response = await scheduleMusicRead(route, signal => apiClient.get(route, {
+    signal, skipKugouAuth: true, withCredentials: false,
+    params: { album_audio_id: [...requested].join(','), fields: 'base,tags' }
+  }), { priority: 'background', shouldStart })
+  if (![1, '1'].includes(response?.status) || !Array.isArray(response.data)) return result
+  for (const row of response.data) {
+    const rawId = row?.base?.album_audio_id
+    const id = typeof rawId === 'number' ? String(rawId) : rawId
+    if (!requested.has(id) || !Array.isArray(row.tags)) continue
+    const names = result.get(id) || []
+    for (const tag of row.tags) {
+      if (names.length >= 8) break
+      if (![3, 4, '3', '4'].includes(tag?.pid) || typeof tag.name !== 'string' ||
+          (tag.is_publish != null && ![1, '1', true].includes(tag.is_publish))) continue
+      const name = tag.name.trim()
+      if (name && name.length <= 128 && !names.includes(name)) names.push(name)
+    }
+    if (names.length) result.set(id, names)
+  }
+  return result
+}
+
 /**
  * 获取歌曲详情
  * @param {string} hash - 歌曲 hash

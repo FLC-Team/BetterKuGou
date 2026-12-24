@@ -42,6 +42,32 @@ function plain(value) {
   return JSON.parse(JSON.stringify(value))
 }
 
+test('local font families keep punctuation and an explicit fallback without accepting CSS functions', () => {
+  const packages = loadPackages()
+  const value = '"Curlz MT", "Example var(Text), Sans", system-ui, sans-serif'
+  assert.equal(packages.normalizeThemePackage(themePackage({ tokens: { '--font-family': value } })).tokens['--font-family'], value)
+  assert.throws(() => packages.normalizeThemePackage(themePackage({ tokens: { '--font-family': 'url(https://example.invalid/font)' } })))
+})
+
+test('font enumeration retries denied access and shares sorted unique family names', async () => {
+  let count = 0
+  const { localFontFamilies, matchesFont } = loadModule('src/utils/localFonts.js', {
+    async queryLocalFonts() {
+      if (++count === 1) throw new Error('Permission denied')
+      return [{ family: 'Example 10' }, { family: 'Example 2' }, { family: 'EXAMPLE 2' }, { family: '测试字体' }, { family: '\u0001invalid' }]
+    }
+  }, ['localFontFamilies', 'matchesFont'])
+  await assert.rejects(localFontFamilies(), /Permission denied/)
+  const first = localFontFamilies()
+  assert.equal(localFontFamilies(), first)
+  const names = Array.from(await first)
+  assert.deepEqual(names.filter(name => name.startsWith('Example')), ['Example 2', 'Example 10'])
+  assert.ok(names.includes('测试字体'))
+  assert.equal(names.length, 3)
+  assert.equal(matchesFont('Example 2', 'ＥＸＡＭＰＬＥ'), true)
+  assert.equal(count, 2)
+})
+
 test('visual adjustments preserve an imported theme and enforce practical input and package boundaries', () => {
   const packages = loadPackages()
   const manager = loadModule('src/utils/themeManager.js', { ...packages }, ['createThemePackage'])
@@ -300,7 +326,7 @@ function themeFixture(dark = true, globals = {}) {
   const manager = loadManager({
     ...globals,
     document: { documentElement: root },
-    window: { matchMedia: query => {
+    window: { ...globals.window, matchMedia: query => {
       assert.equal(query, '(prefers-color-scheme: dark)')
       return media
     } }
@@ -313,6 +339,32 @@ function themeFixture(dark = true, globals = {}) {
     }
   }
 }
+
+test('visualizer follows system colors, custom palettes and preview cancellation without publishing user CSS', () => {
+  const published = []
+  const { manager, changeSystem } = themeFixture(true, { window: {
+    electronAPI: { audioVisualizer: { publishTheme: theme => published.push(plain(theme)) } },
+    getComputedStyle: root => ({ getPropertyValue: name => root.style.getPropertyValue(name) === 'var(--color-info)'
+      ? root.style.getPropertyValue('--color-info') : root.style.getPropertyValue(name) })
+  } })
+  manager.applyTheme({ custom: { theme: 'system' } })
+  manager.applyTheme({ custom: { theme: 'system' } })
+  changeSystem(false)
+  assert.deepEqual(published.map(theme => theme.base), ['dark', 'light'])
+  manager.applyTheme({ custom: { theme: 'custom', customTheme: { primary: '#ab2791' } } })
+  assert.equal(published.at(-1).tokens['--color-primary'], '#ab2791')
+  const preview = manager.previewThemePackage(themePackage({ tokens: {
+    '--color-primary': 'var(--color-info)', '--color-info': '#abcdef', '--font-family': '"Example var(Text)", sans-serif'
+  } }))
+  const exported = published.at(-1)
+  assert.equal(exported.tokens['--color-primary'], '#abcdef')
+  assert.equal(exported.tokens['--font-family'], '"Example var(Text)", sans-serif')
+  assert.equal(exported.tokens['--color-info'], undefined)
+  assert.deepEqual(Object.keys(exported).sort(), ['base', 'tokens'])
+  assert.deepEqual(require('../electron/audioVisualizerConfig.cjs').normalizeVisualizerTheme(exported), exported)
+  manager.cancelThemePreview(preview)
+  assert.equal(published.at(-1).tokens['--color-primary'], '#ab2791')
+})
 
 test('wallpaper effects are independent of automatic colors and removed with the visible image', () => {
   const { manager, properties, root } = themeFixture()

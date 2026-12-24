@@ -49,7 +49,8 @@ if (process.platform === 'win32' && (!generator || generator.startsWith('Visual 
 if (process.platform === 'darwin') configure.push(`-DCMAKE_OSX_ARCHITECTURES=${arch === 'x64' ? 'x86_64' : 'arm64'}`)
 if (process.platform === 'linux' && arch !== process.arch) throw new Error('Linux cross-compilation requires a configured native toolchain; build on a matching runner')
 run(cmake, configure)
-run(cmake, ['--build', build, '--config', 'Release', '--target', 'bk-audio-host', '--parallel'])
+const targets = process.platform === 'win32' ? ['bk-audio-host', 'bk-audio-output'] : ['bk-audio-host']
+run(cmake, ['--build', build, '--config', 'Release', '--target', ...targets, '--parallel'])
 fs.mkdirSync(output, { recursive: true })
 const notices = dependencies.map(([name, , tag]) => {
   const file = name === 'vst3sdk' ? 'LICENSE.txt' : name === 'kissfft' ? 'LICENSES/BSD-3-Clause' : 'LICENSE.MIT'

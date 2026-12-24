@@ -49,7 +49,7 @@ export function normalizePlaylistResource(raw, { userId, source } = {}) {
   const item = raw && typeof raw === 'object' ? raw : {}
   const globalCollectionId = first(item.globalCollectionId, item.global_collection_id, item.GlobalCollectionId, item.gid)
   const listId = first(item.listId, item.listid, item.list_id)
-  const ownerId = first(item.ownerId, item.userid, item.user_id, item.create_userid, item.list_create_userid, item.suid)
+  const ownerId = first(item.ownerId, item.list_create_userid, item.create_userid, item.userid, item.user_id, item.suid)
   const name = text(first(item.name, item.list_name, item.specialname, item.special_name, item.SpecialName, item.collection_name))
   return {
     ...item,

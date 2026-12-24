@@ -8,6 +8,7 @@ const dns = require('node:dns')
 const net = require('node:net')
 const { Readable } = require('node:stream')
 const { parentPort, workerData, isMainThread } = require('node:worker_threads')
+const { configureMediaProxy, mediaRequestRoute } = require('./mediaProxy.cjs')
 
 const API_BASE = 'http://localhost:6500'
 const CACHE_LIMITS = [2048, 4096, 6144, 8192, 10240, -1]
@@ -131,26 +132,32 @@ function requestStream(rawUrl, { signal, localApi = false, artwork = false, allo
         })
       }
     }
-    const req = (url.protocol === 'https:' ? https : http).get(url, options, response => {
-      if ([301, 302, 303, 307, 308].includes(response.statusCode)) {
-        response.resume()
-        if (localApi || !response.headers.location) { reject(cacheError('INVALID_REDIRECT', '缓存来源重定向无效')); return }
-        let target
-        try { target = new URL(response.headers.location, url) } catch { reject(cacheError('INVALID_REDIRECT', '缓存来源重定向无效')); return }
-        requestStream(target.href, { signal, artwork, allowLocalTestUrls, redirects: redirects + 1 }).then(resolve, reject)
-        return
-      }
-      // The local API intentionally returns business errors (including 20017) as HTTP 502.
-      if (response.statusCode !== 200 && !localApi) {
-        response.resume()
-        reject(cacheError(response.statusCode === 401 || response.statusCode === 403 ? 'PERMISSION' : 'NETWORK', '暂时无法下载缓存'))
-        return
-      }
-      response.on('error', () => {})
-      resolve(response)
-    })
-    req.setTimeout(15_000, () => req.destroy(cacheError('NETWORK', '缓存请求超时')))
-    req.on('error', error => reject(error.name === 'AbortError' ? cacheError('CANCELLED', '缓存任务已停止') : cacheError(error.code === 'INVALID_URL' ? 'INVALID_URL' : 'NETWORK', '缓存网络请求失败')))
+    mediaRequestRoute(url, options, localApi || loopbackTest).then(route => {
+      const req = (url.protocol === 'https:' ? https : http).get(route.url, route.options, response => {
+        if ([301, 302, 303, 307, 308].includes(response.statusCode)) {
+          response.resume()
+          if (localApi || !response.headers.location) { reject(cacheError('INVALID_REDIRECT', '缓存来源重定向无效')); return }
+          let target
+          try { target = new URL(response.headers.location, url) } catch { reject(cacheError('INVALID_REDIRECT', '缓存来源重定向无效')); return }
+          requestStream(target.href, { signal, artwork, allowLocalTestUrls, redirects: redirects + 1 }).then(resolve, reject)
+          return
+        }
+        // The local API intentionally returns business errors (including 20017) as HTTP 502.
+        if (response.statusCode !== 200 && !localApi) {
+          response.resume()
+          reject(cacheError(response.statusCode === 401 || response.statusCode === 403 ? 'PERMISSION' : 'NETWORK', '暂时无法下载缓存'))
+          return
+        }
+        response.on('error', () => {})
+        resolve(response)
+      })
+      req.setTimeout(15_000, () => req.destroy(cacheError('NETWORK', '缓存请求超时')))
+      req.on('error', reject)
+    }, reject).catch(reject)
+  }).catch(error => {
+    if (error.name === 'AbortError') throw cacheError('CANCELLED', '缓存任务已停止')
+    if (['INVALID_URL', 'INVALID_REDIRECT', 'PERMISSION', 'NETWORK', 'CANCELLED'].includes(error.code)) throw error
+    throw cacheError('NETWORK', '缓存网络请求失败')
   })
 }
 
@@ -1668,6 +1675,7 @@ function createCacheEngine({ cacheRoot, apiBase = API_BASE, allowLocalTestUrls =
 }
 
 if (!isMainThread && parentPort) {
+  configureMediaProxy(workerData.proxyServer, workerData.proxyModules || undefined)
   let nextStreamId = 0
   const pendingStreams = new Map()
   function openPlaybackStream(request) {
@@ -1683,6 +1691,10 @@ if (!isMainThread && parentPort) {
     onSourceReady: source => parentPort.postMessage({ type: 'sourceReady', ...source }) })
   let commands = Promise.resolve()
   parentPort.on('message', message => {
+    if (message.type === 'networkProxy') {
+      configureMediaProxy(message.server, message.modules || workerData.proxyModules || undefined)
+      return
+    }
     if (message.type === 'playbackStreamResult') {
       const resolve = pendingStreams.get(message.id)
       if (resolve) { pendingStreams.delete(message.id); resolve(message) }

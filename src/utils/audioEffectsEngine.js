@@ -1,6 +1,10 @@
+import { createNativeAudioOutput } from './nativeAudioOutput.js'
+import { createAudioVisualizerTap } from './audioVisualizerAnalysis.js'
+
 const BLOCK_FRAMES = 512
 const PORT_TIMEOUT_MS = 10000
 const BUFFER_OPTIONS_MS = [64, 128, 256, 512]
+const OUTPUT_FADE_SECONDS = 0.005
 let connectionSequence = 0
 
 /** Transfer the one-use audio capability without exposing Electron IPC to the page. */
@@ -50,19 +54,26 @@ function bounded(value, fallback = 0) {
  */
 export function createAudioEffectsEngine({ api = globalThis.window?.electronAPI?.audioEffects, onStatus = () => {}, onTempo = () => {},
   onPresentation = () => {}, bufferMs = 128, AudioContextClass = globalThis.AudioContext || globalThis.webkitAudioContext,
-  AudioWorkletNodeClass = globalThis.AudioWorkletNode, page = globalThis.window,
-  workletUrl = new URL('audio-effects-worklet.js', globalThis.document?.baseURI || 'http://localhost/').href } = {}) {
+  AudioWorkletNodeClass = globalThis.AudioWorkletNode, page = globalThis.window, nativeEffects = true,
+  workletUrl = new URL('audio-effects-worklet.js', globalThis.document?.baseURI || 'http://localhost/').href,
+  outputWorkletUrl = new URL('audio-output-worklet.js', globalThis.document?.baseURI || 'http://localhost/').href } = {}) {
   const decks = new Map()
   const sources = new WeakMap()
   let context = null
   let worklet = null
   let mix = null
+  let dryOutput = null
+  let wetOutput = null
+  let output = null
   let master = null
   let beatTap = null
   let beatSample = null
+  let visualizerTap = null
+  let visualizerMode = null
   let initialized = null
   let disposed = false
   let desiredEnabled = false
+  let feedingEffects = false
   let desiredBufferMs = BUFFER_OPTIONS_MS.includes(bufferMs) ? bufferMs : 128
   let volume = 1
   let muted = false
@@ -83,6 +94,20 @@ export function createAudioEffectsEngine({ api = globalThis.window?.electronAPI?
   const initializationAbort = typeof globalThis.AbortController === 'function' ? new globalThis.AbortController() : null
   let status = { ready: false, enabled: false, latencySamples: 0, sampleRate: 0 }
 
+  async function setSharedOutput(deviceId) {
+    if (typeof context?.setSinkId !== 'function') {
+      if (deviceId) throw new Error('当前音频图无法指定输出设备')
+      return
+    }
+    if (context.sinkId !== deviceId) await context.setSinkId(deviceId)
+  }
+
+  const nativeOutput = page?.electronAPI?.audioOutput?.connectExclusive ? createNativeAudioOutput({
+    api: page.electronAPI.audioOutput, page, AudioWorkletNodeClass, workletUrl: outputWorkletUrl,
+    getContext: () => context, getMaster: () => master, setSharedOutput
+  }) : null
+  const actualPosition = position => Math.max(0, position - (nativeOutput?.latency || 0))
+
   const emitStatus = patch => { status = { ...status, ...patch }; onStatus({ ...status }) }
   const send = message => { if (!disposed && worklet) worklet.port.postMessage(message) }
   const gainValue = (node, value, instant = false) => {
@@ -92,6 +117,27 @@ export function createAudioEffectsEngine({ api = globalThis.window?.electronAPI?
     else node.gain.setTargetAtTime(value, context.currentTime, 0.005)
   }
 
+  /** Keep the original signal on native Web Audio nodes while no effect is applied. */
+  const routeOutput = (wet, instant = false) => {
+    if (!context || !dryOutput || !wetOutput) return
+    const now = context.currentTime
+    for (const [node, value] of [[dryOutput, wet ? 0 : 1], [wetOutput, wet ? 1 : 0]]) {
+      if (instant || !node.gain.cancelAndHoldAtTime || !node.gain.linearRampToValueAtTime) gainValue(node, value, true)
+      else {
+        node.gain.cancelAndHoldAtTime(now)
+        node.gain.linearRampToValueAtTime(value, now + OUTPUT_FADE_SECONDS)
+      }
+    }
+  }
+
+  /** The Worklet's second input continues to receive BPM samples during dry playback. */
+  const feedEffectsInput = enabled => {
+    if (!mix || !worklet || feedingEffects === enabled) return
+    if (enabled) mix.connect(worklet, 0, 0)
+    else mix.disconnect(worklet, 0, 0)
+    feedingEffects = enabled
+  }
+
   /** Release the silent analysis branch without disturbing any audible connection. */
   const stopBackgroundBeat = () => {
     if (beatTap) beatTap.input.disconnect(beatTap.analyser)
@@ -99,13 +145,19 @@ export function createAudioEffectsEngine({ api = globalThis.window?.electronAPI?
     beatSample = null
   }
 
-  /** A failed worklet is permanently silent, so reconnect the dry graph explicitly. */
+  const stopVisualizer = () => {
+    visualizerTap?.close()
+    visualizerTap = null
+    visualizerMode = null
+  }
+
+  /** A failed worklet is permanently silent; the original signal already has a native output path. */
   const failGraph = error => {
     if (disposed || graphFailed) return
     graphFailed = true
     stopBackgroundBeat()
-    mix?.disconnect()
-    mix?.connect(master)
+    routeOutput(false, !desiredEnabled)
+    feedEffectsInput(false)
     worklet?.disconnect()
     presentation = null
     emitStatus({ ready: false, enabled: false, error: error?.message || String(error) })
@@ -158,16 +210,36 @@ export function createAudioEffectsEngine({ api = globalThis.window?.electronAPI?
   }
 
   const engine = {
+    setSharedOutput,
+    configureExclusiveOutput(value) { return nativeOutput?.configure(value) },
+    stopExclusiveOutput() { return nativeOutput?.stop() },
     async init() {
       if (disposed) throw new Error('音频效果引擎已关闭')
       if (initialized) return initialized
       initialized = (async () => {
-        if (!AudioContextClass || !AudioWorkletNodeClass) throw new Error('当前环境不支持音频效果处理')
+        if (!AudioContextClass || nativeEffects && !AudioWorkletNodeClass) throw new Error('当前环境不支持音频效果处理')
         context = new AudioContextClass({ latencyHint: 'playback' })
-        await context.audioWorklet.addModule(workletUrl)
+        if (nativeEffects) await context.audioWorklet.addModule(workletUrl)
         if (disposed) throw new Error('音频效果初始化已取消')
         mix = context.createGain()
+        mix.channelCount = 2
+        mix.channelCountMode = 'explicit'
+        mix.channelInterpretation = 'speakers'
+        dryOutput = context.createGain()
+        wetOutput = context.createGain()
+        output = context.createGain()
         master = context.createGain()
+        mix.connect(dryOutput)
+        dryOutput.connect(output)
+        wetOutput.connect(output)
+        output.connect(master)
+        master.connect(context.destination)
+        gainValue(master, muted ? 0 : volume, true)
+        if (!nativeEffects) {
+          routeOutput(false, true)
+          emitStatus({ sampleRate: context.sampleRate })
+          return engine
+        }
         worklet = new AudioWorkletNodeClass(context, 'bk-audio-effects', {
           numberOfInputs: 2, numberOfOutputs: 1, outputChannelCount: [2],
           channelCount: 2, channelCountMode: 'explicit', channelInterpretation: 'speakers',
@@ -181,23 +253,27 @@ export function createAudioEffectsEngine({ api = globalThis.window?.electronAPI?
                 (message.sourceToken != null && message.sourceToken !== activeTrackToken) ||
                 (message.epoch != null && message.epoch !== presentationEpoch)) return
             presentation = message
+            const wasDraining = draining
             draining = message.draining === true
+            if (activeAudio?.ended && wasDraining && !draining) nativeOutput?.finish()
             onPresentation({ ...message })
           } else if (message?.type === 'tempo') onTempo(message)
-          else if (message?.type === 'status') emitStatus(message)
+          else if (message?.type === 'status') {
+            if (message.enabled === false && !desiredEnabled) feedEffectsInput(false)
+            emitStatus(message)
+          }
         }
         worklet.onprocessorerror = () => failGraph(new Error('音频处理器异常，已恢复原声播放'))
-        mix.connect(worklet, 0, 0)
-        worklet.connect(master)
-        master.connect(context.destination)
-        gainValue(master, muted ? 0 : volume, true)
+        feedEffectsInput(desiredEnabled)
+        worklet.connect(wetOutput)
+        routeOutput(desiredEnabled, true)
         const port = await connectAudioEffectsPort(api, page, PORT_TIMEOUT_MS, initializationAbort?.signal)
         if (disposed) { port.close(); throw new Error('音频效果初始化已取消') }
         // MessagePort must be transferred, not cloned.
         worklet.port.postMessage({ type: 'connect', port }, [port])
         send({ type: 'enabled', value: desiredEnabled, epoch: presentationEpoch })
         unsubscribe = api?.onStatus?.(handleStatus) || null
-        emitStatus({ ready: true, enabled: desiredEnabled, bufferMs: desiredBufferMs, sampleRate: context.sampleRate })
+        emitStatus({ ready: !graphFailed, enabled: desiredEnabled && !graphFailed, bufferMs: desiredBufferMs, sampleRate: context.sampleRate })
         Promise.resolve(api?.getStatus?.()).then(handleStatus, error => emitStatus({ error: error.message }))
         return engine
       })().catch(async error => {
@@ -206,6 +282,8 @@ export function createAudioEffectsEngine({ api = globalThis.window?.electronAPI?
           master?.disconnect()
           await context?.close?.().catch(() => {})
           context = null; worklet = null; mix = null; master = null
+          dryOutput = null; wetOutput = null; output = null
+          feedingEffects = false
           initialized = null
         }
         emitStatus({ ready: false, error: error.message })
@@ -234,7 +312,7 @@ export function createAudioEffectsEngine({ api = globalThis.window?.electronAPI?
       decks.set(audio, deck)
       try { source.connect(gain) } catch (error) {
         gain.disconnect()
-        source.connect(master)
+        source.connect(output)
         failGraph(error)
         throw error
       }
@@ -268,57 +346,90 @@ export function createAudioEffectsEngine({ api = globalThis.window?.electronAPI?
       gainValue(master, muted ? 0 : volume)
     },
 
-    setActiveTrack({ audio, trackId, position = audio?.currentTime || 0, playing: nextPlaying = false, continuous = false } = {}) {
+    /** Apply transport gain to both dry and wet playback before shared or exclusive output. */
+    setPlaybackGain(value, rampMs = 0) {
+      if (!output || !context) return false
+      const { gain } = output
+      const target = bounded(value)
+      if (rampMs > 0) {
+        if (context.state !== 'running' || !gain.linearRampToValueAtTime) return false
+        gain.linearRampToValueAtTime(target, context.currentTime + rampMs / 1000)
+      } else gainValue(output, target, true)
+      return true
+    },
+
+    /** Commit a new track to the output, optionally dropping audio frozen by the outgoing pause. */
+    setActiveTrack({ audio, trackId, position = audio?.currentTime || 0, playing: nextPlaying = false,
+      continuous = false, resetBufferedAudio = false } = {}) {
       if (!audio) { engine.clearActiveTrack(); return true }
       if (!decks.has(audio)) return false
-      if (activeAudio && activeAudio !== audio) {
+      if (worklet && activeAudio && activeAudio !== audio) {
         try { decks.get(activeAudio)?.source.disconnect(worklet, 0, 1) } catch { /* The old analysis tap may already be detached. */ }
       }
-      const changed = continuous || activeAudio !== audio || activeTrackId !== String(trackId || '')
-      if (changed && activeAudio && !presentation) presentation = { trackId: activeTrackId, token: activeTrackToken,
+      const changed = resetBufferedAudio || continuous || activeAudio !== audio || activeTrackId !== String(trackId || '')
+      if (resetBufferedAudio) {
+        presentation = null
+        presentationEpoch++
+        beatSample = null
+        nativeOutput?.flush()
+      } else if (changed && activeAudio && !presentation) presentation = { trackId: activeTrackId, token: activeTrackToken,
         position: Math.max(0, Number(activeAudio.currentTime) || 0), contextTime: context?.currentTime || 0, advancing: false }
-      if (activeAudio !== audio) decks.get(audio).source.connect(worklet, 0, 1)
+      if (worklet && activeAudio !== audio && !graphFailed) decks.get(audio).source.connect(worklet, 0, 1)
       activeAudio = audio
       activeTrackId = String(trackId || '')
       playing = nextPlaying === true
       draining = false
-      if (changed) { activeTrackToken++; automaticTempo = true }
+      nativeOutput?.transport(playing)
+      if (changed) { activeTrackToken++; automaticTempo = true; stopVisualizer() }
       send({ type: 'track', trackId: activeTrackId, token: activeTrackToken,
-        position: Math.max(0, Number(position) || 0), playing, changed })
+        position: Math.max(0, Number(position) || 0), playing, changed, resetBufferedAudio, epoch: presentationEpoch })
       if (playing) context?.resume?.().catch(error => emitStatus({ error: error.message }))
       return true
     },
 
     clearActiveTrack() {
-      if (activeAudio) {
+      if (worklet && activeAudio) {
         try { decks.get(activeAudio)?.source.disconnect(worklet, 0, 1) } catch { /* The deck can already be detached during stop. */ }
       }
       activeAudio = null; activeTrackId = ''; playing = false; draining = false; presentation = null; automaticTempo = true
       beatSample = null
+      stopVisualizer()
       activeTrackToken++
+      nativeOutput?.transport(false)
       send({ type: 'clear' })
     },
 
-    /** Pausing freezes queued samples; only an explicit seek invalidates old packets. */
-    transport({ playing: nextPlaying = playing, seeking = false, ended = false, position = activeAudio?.currentTime || 0 } = {}) {
+    /** Pause freezes the effects queue and lets already faded hardware frames finish. */
+    transport({ playing: nextPlaying = playing, paused = !nextPlaying, seeking = false, ended = false,
+      drainOutput = false, position = activeAudio?.currentTime || 0 } = {}) {
       if (!nextPlaying && playing && presentation) {
-        presentation = { ...presentation, position: engine.getPresentedPlayback().position,
+        presentation = { ...presentation, position: engine.getPresentedPlayback().position + (nativeOutput?.latency || 0),
           contextTime: context?.currentTime || 0, advancing: false }
       }
       playing = nextPlaying === true
       if (!playing || seeking) beatSample = null
-      draining = !playing && ended === true && desiredEnabled
-      if (seeking) { presentation = null; presentationEpoch++ }
+      draining = !playing && ended === true && desiredEnabled && !graphFailed
+      if (seeking) { presentation = null; presentationEpoch++; stopVisualizer() }
+      if (seeking) nativeOutput?.flush()
+      if ((ended && !draining) || (paused && drainOutput && !seeking)) nativeOutput?.finish()
+      else nativeOutput?.transport(!paused || draining)
       send({ type: 'transport', playing, seeking: seeking === true, ended: ended === true,
         epoch: presentationEpoch, position: Math.max(0, Number(position) || 0) })
       if (playing) context?.resume?.().catch(error => emitStatus({ error: error.message }))
     },
 
     setEnabled(value) {
-      desiredEnabled = value === true
+      const enabled = nativeEffects && value === true
+      if (desiredEnabled === enabled) return
+      desiredEnabled = enabled
       presentation = null
       presentationEpoch++
-      send({ type: 'enabled', value: desiredEnabled, epoch: presentationEpoch, position: activeAudio?.currentTime || 0 })
+      if (!graphFailed) {
+        if (enabled) feedEffectsInput(true)
+        routeOutput(enabled)
+        send({ type: 'enabled', value: enabled, epoch: presentationEpoch, position: activeAudio?.currentTime || 0,
+          effectiveAt: !enabled && context ? context.currentTime + OUTPUT_FADE_SECONDS : undefined })
+      }
       emitStatus({ enabled: desiredEnabled && !graphFailed })
       onPresentation(engine.getPresentedPlayback())
     },
@@ -342,8 +453,9 @@ export function createAudioEffectsEngine({ api = globalThis.window?.electronAPI?
 
     getPresentationTime(audio, rawTime = audio?.currentTime || 0) {
       const raw = Math.max(0, Number(rawTime) || 0)
-      if (!desiredEnabled || graphFailed || audio !== activeAudio || !presentation) return raw
-      if (presentation.token != null && presentation.token !== activeTrackToken) return raw
+      if (audio !== activeAudio) return raw
+      if (!desiredEnabled || graphFailed || !presentation ||
+        presentation.token != null && presentation.token !== activeTrackToken) return actualPosition(raw)
       return Math.max(0, Math.min(raw, engine.getPresentedPlayback().position))
     },
 
@@ -351,7 +463,7 @@ export function createAudioEffectsEngine({ api = globalThis.window?.electronAPI?
     readBackgroundBeat() {
       if (disposed || !playing || !activeAudio || !context?.createAnalyser) return 0
       if (!beatTap) {
-        const input = graphFailed ? mix : worklet
+        const input = output
         if (!input) return 0
         const analyser = context.createAnalyser()
         // Keep about 20 Hz per bin even with high sample-rate devices.
@@ -391,15 +503,31 @@ export function createAudioEffectsEngine({ api = globalThis.window?.electronAPI?
 
     stopBackgroundBeat,
 
+    /** Sample actual post-master audio without adding a node to the audible path. */
+    readVisualizer(mode, smoothing) {
+      if (disposed || !(playing || draining) || !context || !master) {
+        stopVisualizer()
+        return null
+      }
+      if (visualizerMode !== mode) {
+        stopVisualizer()
+        visualizerTap = createAudioVisualizerTap(context, master, mode)
+        visualizerMode = mode
+      }
+      return visualizerTap?.read(smoothing) || null
+    },
+
+    stopVisualizer,
+
     /** Output identity follows buffered samples, independently of the host's current input identity. */
     getPresentedPlayback() {
       if (!activeAudio) return null
       if (!desiredEnabled || graphFailed || !presentation) return { trackId: activeTrackId, token: activeTrackToken,
-        position: Math.max(0, Number(activeAudio.currentTime) || 0), advancing: playing }
+        position: actualPosition(Number(activeAudio.currentTime) || 0), advancing: playing }
       const elapsed = (playing || draining) && presentation.advancing
         ? Math.max(0, (context?.currentTime || 0) - presentation.contextTime) : 0
       const maximum = Number.isFinite(presentation.maxPosition) ? presentation.maxPosition : Infinity
-      return { ...presentation, position: Math.max(0, Math.min(maximum, presentation.position + elapsed)) }
+      return { ...presentation, position: actualPosition(Math.min(maximum, presentation.position + elapsed)) }
     },
 
     get activePresentationToken() { return activeTrackToken },
@@ -415,6 +543,7 @@ export function createAudioEffectsEngine({ api = globalThis.window?.electronAPI?
       if (disposed) return
       disposed = true
       stopBackgroundBeat()
+      stopVisualizer()
       initializationAbort?.abort()
       unsubscribe?.()
       unsubscribe = null
@@ -422,7 +551,9 @@ export function createAudioEffectsEngine({ api = globalThis.window?.electronAPI?
       for (const deck of decks.values()) { deck.source.disconnect(); deck.gain.disconnect() }
       decks.clear()
       mix?.disconnect(); worklet?.disconnect(); master?.disconnect()
+      dryOutput?.disconnect(); wetOutput?.disconnect(); output?.disconnect()
       worklet?.port.close?.()
+      await nativeOutput?.close()
       await context?.close?.()
       activeAudio = null; presentation = null
     }

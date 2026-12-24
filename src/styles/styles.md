@@ -24,6 +24,7 @@
 - 视觉变量白名单与默认值以 `themes/default-dark.json` 为准，格式、分享和制作说明见 [themes.md](../themes/themes.md)。
 - 页面专用样式保留 scoped，不在全局入口堆积单页选择器。
 - 公共加载状态使用 CSS spinner，应用 Logo 由 public 维护。
+- 歌名、歌手名和专辑名链接悬停时保持文字位置，沿用对应组件的颜色、下划线和键盘焦点样式。
 - 共享过渡使用独立 translate/scale 保留组件 transform；ui-list 的 move 使用 Vue FLIP。只有显式 ui-list-container 容器启用绝对离场，网格离场由页面冻结原坐标与尺寸。scoped 控件显式 transition 清单必须包含 scale，系统减少动态效果时清除位移并缩短全部 CSS 过渡。
 
 ## 运行

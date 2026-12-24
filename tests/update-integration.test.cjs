@@ -76,7 +76,9 @@ function loadMain({ packaged = false, platform = 'linux', arch = 'x64', appImage
       if (name === './services/musicDownloadService') return { createMusicDownloadService: () => ({ configure: async () => {}, setSession: async () => {}, stop: async () => {} }) }
       if (name === './services/backendService') return { createBackendService: () => ({ start() {}, stop: async () => {} }) }
       if (name === './services/updateService') return { createUpdateService: opts => { options = opts; return service } }
+      if (name === './services/updateWorker.cjs') return require('../electron/services/updateWorker.cjs')
       if (name === './settingsStore') return { normalizeDesktopLyrics: require('../electron/settingsStore').normalizeDesktopLyrics,
+        setUpdateMirror: async value => timeline.push(['mirror', value]),
         getSettings: () => settings, onSettingsChange: callback => { listener = callback; return () => {} } }
       return require(name)
     },
@@ -157,6 +159,30 @@ test('saved policies are passed to the update service and main-window checks ret
   assert.equal(f.timeline.at(-1)[1], policy)
   assert.equal(f.invoke('get-state').currentVersion, '0.1.6-alpha-pre1')
   assert.equal(f.invoke('check').status, 'downloaded')
+})
+
+test('each custom accelerator URL is shown for confirmation before any trust is committed', async () => {
+  const f = loadMain()
+  const url = 'https://accelerator.example.org/forward/'
+  const request = { url: url.slice(0, -1), enabled: true }
+  const cancelled = f.invoke('configure-mirror', f.event, request)
+  await flush()
+  const oldPrompt = f.prompt()
+  assert.match(oldPrompt.message, /https:\/\/accelerator\.example\.org\/forward\//)
+  assert.equal(oldPrompt.defaultAction, 'cancel')
+  assert.equal((await f.invoke('configure-mirror', f.event, { url: 'https://another.example.org/', enabled: true })).canceled, true)
+  f.respond(oldPrompt, 'cancel')
+  assert.equal((await cancelled).canceled, true)
+  assert.equal(f.timeline.some(([name]) => name === 'mirror'), false)
+  const accepted = f.invoke('configure-mirror', f.event, request)
+  await flush()
+  f.respond(oldPrompt, 'trust')
+  f.respond(f.prompt(), 'trust')
+  assert.equal((await accepted).success, true)
+  assert.equal(f.timeline.at(-1)[1].url, url)
+  assert.equal(f.timeline.at(-1)[1].enabled, true)
+  assert.equal((await f.invoke('configure-mirror', f.event, { url, enabled: false })).success, true)
+  assert.equal(f.timeline.at(-1)[1].enabled, false)
 })
 
 test('manual installation requires explicit in-app confirmation, verifies again, and leaves the app running', async () => {

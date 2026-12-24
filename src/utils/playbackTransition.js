@@ -100,20 +100,58 @@ export function createPlaybackTransition({ getVolume, getMuted, setGain, release
   }
 }
 
+/** Reversible play/pause gain, independent of the crossfade and the saved volume. */
+export function createPlaybackFade(applyGain, { duration = 150, now = () => performance.now(),
+  schedule = (callback, delay) => setTimeout(callback, delay), cancelSchedule = clearTimeout } = {}) {
+  let gain = 1
+  let timer = null
+  let ramp = null
+  const readGain = () => ramp ? ramp.from + (ramp.to - ramp.from) *
+    Math.min(1, Math.max(0, (now() - ramp.started) / ramp.duration)) : gain
+  function reset(value = 1) {
+    if (timer !== null) cancelSchedule(timer)
+    timer = null
+    ramp = null
+    gain = value
+    applyGain(value)
+  }
+  return {
+    get active() { return ramp !== null },
+    reset,
+    start(to, { complete, automate } = {}) {
+      const from = readGain()
+      const time = duration * Math.abs(to - from)
+      reset(from)
+      if (!time) { reset(to); complete?.(); return }
+      const started = now()
+      const automated = automate?.(from, to, time) === true
+      const current = ramp = { from, to, started, duration: time }
+      function tick() {
+        if (ramp !== current) return
+        const remaining = started + time - now()
+        if (remaining <= 0) { reset(to); complete?.(); return }
+        if (!automated) applyGain(readGain())
+        timer = schedule(tick, automated ? remaining : Math.min(16, remaining))
+      }
+      timer = schedule(tick, automated ? time : Math.min(16, time))
+    }
+  }
+}
+
 /** Read-only navigation shared by preparation and navigation; priority entries are consumed by callers. */
-export function selectPlaybackCandidate({ playlist, shuffledPlaylist, playMode, priority = [], target, direction = 1,
-  attempted = [], key }) {
+export function selectPlaybackCandidate({ playlist, shuffle, priority = [], target, direction = 1,
+  attempted = [], key, pending }) {
   const rejected = new Set(attempted)
   if (direction > 0) {
     const queued = priority.find(song => key(song) && !rejected.has(key(song)))
     if (queued) return { song: queued, priority: true }
   }
-  const ordered = playMode === 'shuffle' && shuffledPlaylist.length ? shuffledPlaylist : playlist
-  const targetIndex = findQueueSongIndex(ordered, target, -1, key)
-  for (let offset = 1; offset <= ordered.length; offset++) {
-    const index = (Math.max(0, targetIndex) + direction * offset + ordered.length) % ordered.length
-    const song = ordered[index]
-    if (key(song) && !rejected.has(key(song)) && playlist.some(item => key(item) === key(song))) {
+  if (shuffle) return shuffle.peek(direction, rejected, pending)
+  const targetIndex = findQueueSongIndex(playlist, target, -1, key)
+  for (let offset = 1; offset <= playlist.length; offset++) {
+    const index = (Math.max(0, targetIndex) + direction * offset + playlist.length) % playlist.length
+    const song = playlist[index]
+    if (key(song) && !rejected.has(key(song))) {
       return { song, priority: false }
     }
   }

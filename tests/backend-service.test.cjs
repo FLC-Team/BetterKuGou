@@ -13,6 +13,10 @@ function createService({ exitsOnKill = true, platform = 'win32', signalError = n
   const requests = []
   const killers = []
   const signals = []
+  const logs = []
+  const diagnostics = []
+  const logger = Object.fromEntries(['trace', 'debug', 'info', 'warn', 'error'].map(level => [level, (...args) => logs.push(args)]))
+  logger.diagnostic = (source, level, module, event, fields) => diagnostics.push({ source, level, module, event, fields: { ...fields } })
   const context = {
     module: { exports: {} },
     process: {
@@ -31,7 +35,7 @@ function createService({ exitsOnKill = true, platform = 'win32', signalError = n
     },
     clearTimeout(timer) { timers.delete(timer) },
     require(name) {
-      if (name === '../logger') return Object.fromEntries(['trace', 'debug', 'info', 'warn', 'error'].map(level => [level, () => {}]))
+      if (name === '../logger') return logger
       if (name === 'fs') return { existsSync: () => entryExists }
       if (name === 'electron') return {
         utilityProcess: {
@@ -82,7 +86,7 @@ function createService({ exitsOnKill = true, platform = 'win32', signalError = n
     onStatus: (status) => statuses.push(status)
   })
   return {
-    service, timers, statuses, processes, requests, killers, signals,
+    service, timers, statuses, processes, requests, killers, signals, logs, diagnostics,
     startListening() {
       const child = service.start()
       child.emit('message', 'backend:listening')
@@ -144,6 +148,34 @@ test('startup waits for its own listener before probing and all callers share HT
   assert.equal(fixture.statuses.at(-1).status, 'connected')
   assert.equal(fixture.requests[0].destroyed, true)
   assert.equal(fixture.timers.size, 0)
+  await fixture.service.stop()
+})
+
+test('typed request diagnostics from the active API continue after HTTP readiness', async () => {
+  const fixture = createService()
+  const previous = fixture.service.start()
+  await fixture.service.stop()
+  const active = fixture.startListening()
+  fixture.requests[0].respond(200)
+  assert.equal(await fixture.service.waitUntilReady(), true)
+
+  const failure = { type: 'backend:diagnostic', level: 'warn', route: '/song/url', status: 504, code: 'UPSTREAM_TIMEOUT', elapsedMs: 7500 }
+  previous.emit('message', failure)
+  active.emit('message', { ...failure, route: '/song/url?token=private-query' })
+  active.emit('message', { ...failure, elapsedMs: -1 })
+  active.stderr.emit('data', Buffer.from('private-stderr'))
+  active.stdout.emit('data', Buffer.from('private-stdout'))
+  active.emit('message', { ...failure, request: 'private-request' })
+
+  const requests = fixture.diagnostics.filter(diagnostic => diagnostic.event === 'request.failed')
+  assert.deepEqual(requests, [{
+    source: 'backend',
+    level: 'warn',
+    module: 'kugou-api',
+    event: 'request.failed',
+    fields: { route: '/song/url', status: 504, code: 'UPSTREAM_TIMEOUT', elapsedMs: 7500 }
+  }])
+  assert.doesNotMatch(JSON.stringify(fixture.logs), /private-/)
   await fixture.service.stop()
 })
 

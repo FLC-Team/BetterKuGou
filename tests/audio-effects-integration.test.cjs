@@ -9,7 +9,8 @@ const { createAudioEffectsMedia } = require('../electron/services/audioEffectsMe
 
 const root = path.join(__dirname, '..')
 const operations = ['getStatus', 'listPlugins', 'scan', 'cancelScan', 'addPlugin', 'removePlugin', 'movePlugin',
-  'setBypass', 'setEnabled', 'setBufferMs', 'openEditor', 'closeEditor', 'setTempoOverride', 'retry', 'retrySave']
+  'setBypass', 'setEnabled', 'setBufferMs', 'openEditor', 'closeEditor', 'setTempoOverride', 'retry', 'retrySave',
+  'setBuiltinParameters', 'setBuiltinSpectrum']
 const capabilities = [...operations, 'chooseDirectory', 'acquireMedia', 'releaseMedia', 'connectAudio']
 const quiet = Object.fromEntries(['trace', 'debug', 'info', 'warn', 'error'].map(name => [name, () => {}]))
 const flush = () => new Promise(resolve => setImmediate(resolve))
@@ -141,6 +142,9 @@ test('only the current main top frame can invoke a fixed audio capability', asyn
   assert.equal(f.handlers.has('audio-effects:constructor'), false)
   f.publish(f.state)
   assert.equal(f.windows[0].sent.at(-1)[0], 'audio-effects:status')
+  const spectrum = { instanceId: 'example', generation: 1 }
+  f.options().onBuiltinSpectrum(spectrum)
+  assert.deepEqual(f.windows[0].sent.at(-1), ['audio-effects:builtin-spectrum', spectrum])
   f.windows[0].close(); f.api.createWindow()
   await assert.rejects(f.invoke('getStatus', undefined, event), /此窗口不能/)
   f.publish(f.state)
@@ -275,7 +279,7 @@ test('preload exposes fixed commands, hides IPC events and forwards only the aud
     window, console: quiet
   })
   const api = exposed.electronAPI.audioEffects
-  assert.deepEqual(Object.keys(api).sort(), [...capabilities, 'onStatus'].sort())
+  assert.deepEqual(Object.keys(api).sort(), [...capabilities, 'onStatus', 'onBuiltinSpectrum'].sort())
   for (const name of capabilities) {
     const value = { id: 'opaque', operation: 'constructor' }
     assert.equal(await api[name](value), 'reply')
@@ -289,6 +293,12 @@ test('preload exposes fixed commands, hides IPC events and forwards only the aud
   assert.equal(received.length, 1)
   assert.equal(ipc.listenerCount('audio-effects:status'), 0)
   api.onStatus(null)()
+  const spectrum = { instanceId: 'eq-1', before: [-12], after: [-9] }
+  const releaseSpectrum = api.onBuiltinSpectrum((...args) => received.push(args))
+  ipc.emit('audio-effects:builtin-spectrum', event, spectrum)
+  assert.deepEqual(received.at(-1), [spectrum])
+  releaseSpectrum()
+  assert.equal(ipc.listenerCount('audio-effects:builtin-spectrum'), 0)
   const port = { closed: 0, close() { this.closed++ } }
   ipc.emit('audio-effects:port', { ports: [port] }, { connectionId: 'token-1' })
   assert.equal(posted[0][0].type, 'bk-audio-effects-port')

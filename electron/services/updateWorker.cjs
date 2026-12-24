@@ -1,10 +1,9 @@
-const https = require('node:https')
 const fs = require('node:fs')
 const path = require('node:path')
 const crypto = require('node:crypto')
+const { isIP } = require('node:net')
 const { Transform } = require('node:stream')
 const { pipeline } = require('node:stream/promises')
-const { isMainThread, parentPort, workerData } = require('node:worker_threads')
 const { selectAssets } = require('./updateAssets.cjs')
 
 const REPOSITORY = 'FLC-Team/BetterKuGou'
@@ -13,11 +12,32 @@ const RELEASE_API = `https://api.github.com/repos/${REPOSITORY}/releases`
 const PAGE_SIZE = 100
 const MAX_PAGES = 10
 const MAX_METADATA_BYTES = 8 * 1024 * 1024
-const REDIRECT_HOSTS = new Set(['git.tangbai.cc', 'api.github.com', 'github.com', 'release-assets.githubusercontent.com', 'objects.githubusercontent.com', 'github-releases.githubusercontent.com'])
+const UPDATE_HOSTS = new Set(['api.github.com', 'github.com'])
+const ASSET_CDN_HOSTS = new Set(['release-assets.githubusercontent.com', 'objects.githubusercontent.com', 'github-releases.githubusercontent.com'])
 const DISK_ERROR_CODES = new Set(['EACCES', 'EPERM', 'ENOSPC', 'EIO', 'EROFS', 'EMFILE', 'ENFILE', 'EDQUOT', 'ENOENT', 'EISDIR', 'ENOTDIR', 'EBADF', 'EFBIG', 'EEXIST', 'EINVAL'])
 
 function updateError(code, message) {
   return Object.assign(new Error(message), { code })
+}
+
+/** An accelerator is a public HTTPS prefix followed by the original fixed-repository URL. */
+function normalizeMirrorUrl(value) {
+  if (typeof value !== 'string' || value.length > 2048 || /[\\\s?#]/u.test(value.trim())) return ''
+  try {
+    const url = new URL(value.trim())
+    const hostname = url.hostname.replace(/\.$/, '').toLowerCase()
+    if (url.protocol !== 'https:' || url.port || url.username || url.password || isIP(hostname.replace(/^\[|\]$/g, ''))
+      || !hostname.includes('.') || /\.(?:localhost|local|internal|lan|home|test|invalid|example)$/i.test(hostname)
+      || UPDATE_HOSTS.has(hostname) || ASSET_CDN_HOSTS.has(hostname)) return ''
+    url.hostname = hostname
+    if (!url.pathname.endsWith('/')) url.pathname += '/'
+    return url.href
+  } catch { return '' }
+}
+
+function getMirrorRoute(preferences) {
+  const custom = preferences?.enabled === true ? normalizeMirrorUrl(preferences.url) : ''
+  return { prefix: custom || PROXY, source: custom ? 'custom-mirror' : 'proxy' }
 }
 
 function assertNotCancelled(signal) {
@@ -99,51 +119,88 @@ function normalizeRelease(raw, target) {
   }
 }
 
-/** 网络传输仅接受固定 HTTPS 主机，限制跳转次数，并在 DNS、响应和流读取阶段均可取消。 */
-function createTransport({ request = https.request, metadataTimeout = 15000, downloadTimeout = 30 * 60 * 1000, idleTimeout = 30000 } = {}) {
-  async function open(url, { signal, metadata = false, allowRedirect = true, redirects = 0 } = {}) {
+/** 通过 Chromium 网络栈使用系统代理，重定向交给更新器按请求用途校验。 */
+function createChromiumRequest(net) {
+  return (url, options, onResponse) => {
+    const request = net.request({ ...options, url: url.href, redirect: 'manual', cache: 'no-store' })
+    request.once('response', onResponse)
+    return request
+  }
+}
+
+/** 只在请求来源校验通过后建立连接，接收响应和下载期间均可取消。 */
+function createTransport({ request, metadataTimeout = 15000, responseTimeout = 15000, downloadTimeout = 30 * 60 * 1000 }) {
+  async function open(url, { signal, metadata = false, allowRedirect, mirror, redirects = 0,
+    headerDeadline = performance.now() + responseTimeout } = {}) {
     assertNotCancelled(signal)
     const parsed = new URL(url)
-    if (parsed.protocol !== 'https:' || parsed.port || parsed.username || parsed.password || !REDIRECT_HOSTS.has(parsed.hostname)) throw updateError('NETWORK', '更新服务器跳转到不受支持的地址')
+    if (parsed.protocol !== 'https:' || parsed.port || parsed.username || parsed.password || parsed.hash
+      || (!UPDATE_HOSTS.has(parsed.hostname) && !ASSET_CDN_HOSTS.has(parsed.hostname)
+        && !(redirects === 0 && mirror && parsed.href.startsWith(mirror)))) throw updateError('NETWORK', '更新服务器跳转到不受支持的地址')
     if (redirects > 5) throw updateError('NETWORK', '更新服务器跳转次数过多')
-    const response = await new Promise((resolve, reject) => {
+    const remainingHeaderTime = headerDeadline - performance.now()
+    if (remainingHeaderTime <= 0) throw updateError('TIMEOUT', '更新连接长时间没有响应')
+    const { response, location } = await new Promise((resolve, reject) => {
       let responseRef
       let requestRef
       let timer
+      let headerTimer
       const cleanup = () => {
         clearTimeout(timer)
+        clearTimeout(headerTimer)
         signal?.removeEventListener('abort', cancel)
+      }
+      const stopRequest = error => {
+        if (requestRef?.abort) requestRef.abort()
+        else requestRef?.destroy(error)
       }
       const fail = error => {
         const failure = error?.code === 'CANCELLED' || error?.code === 'TIMEOUT' ? error : updateError('NETWORK', `更新网络请求失败：${error?.message || '连接中断'}`)
         responseRef?.destroy(failure)
-        requestRef?.destroy(failure)
+        stopRequest(failure)
+        cleanup()
         reject(failure)
       }
       const cancel = () => fail(updateError('CANCELLED', '更新任务已取消'))
+      const redirect = location => {
+        cleanup()
+        resolve({ location })
+        stopRequest()
+      }
       try {
         requestRef = request(parsed, { method: 'GET', headers: { 'User-Agent': 'BetterKuGou-Updater', Accept: metadata ? 'application/vnd.github+json' : 'application/octet-stream', 'Accept-Encoding': 'identity' } }, incoming => {
+          clearTimeout(headerTimer)
+          if ([301, 302, 303, 307, 308].includes(incoming.statusCode)) {
+            incoming.destroy()
+            redirect(incoming.headers.location ?? '')
+            return
+          }
           responseRef = incoming
           incoming.once('end', cleanup)
-          incoming.once('close', cleanup)
+          incoming.once('close', () => {
+            cleanup()
+            if (!incoming.readableEnded) stopRequest()
+          })
           incoming.once('error', cleanup)
           // 保留响应错误监听，避免在 pipeline 尚未接管时出现未处理异常。
           incoming.on('error', () => {})
-          resolve(incoming)
+          resolve({ response: incoming })
         })
+        // Electron 手动重定向先发出 redirect，Node 测试传输则返回 3xx 响应。
+        requestRef.on('redirect', (_status, _method, location) => redirect(location))
         requestRef.on('error', error => { cleanup(); reject(error?.code === 'CANCELLED' || error?.code === 'TIMEOUT' ? error : updateError('NETWORK', `更新网络请求失败：${error.message}`)) })
         timer = setTimeout(() => fail(updateError('TIMEOUT', '更新请求超时')), metadata ? metadataTimeout : downloadTimeout)
-        requestRef.setTimeout?.(idleTimeout, () => fail(updateError('TIMEOUT', '更新连接长时间没有响应')))
+        headerTimer = setTimeout(() => fail(updateError('TIMEOUT', '更新连接长时间没有响应')), remainingHeaderTime)
         signal?.addEventListener('abort', cancel, { once: true })
         if (signal?.aborted) cancel()
-        requestRef.end()
+        else requestRef.end()
       } catch (error) { cleanup(); reject(error) }
     })
-    if ([301, 302, 303, 307, 308].includes(response.statusCode)) {
-      const location = response.headers.location
-      response.destroy()
-      if (!allowRedirect || !location) throw updateError('NETWORK', '更新服务器返回无效跳转')
-      return open(new URL(location, parsed).href, { signal, metadata, allowRedirect, redirects: redirects + 1 })
+    if (!response) {
+      let next
+      try { if (typeof location === 'string' && location) next = new URL(location, parsed) } catch { /* 无效 Location 会在下方报错。 */ }
+      if (!next || !allowRedirect?.(next)) throw updateError('NETWORK', '更新服务器跳转到不受支持的地址')
+      return open(next.href, { signal, metadata, allowRedirect, redirects: redirects + 1, headerDeadline })
     }
     if (response.statusCode !== 200) {
       response.destroy()
@@ -155,14 +212,15 @@ function createTransport({ request = https.request, metadataTimeout = 15000, dow
 }
 
 /** Worker 内执行分页、流式落盘及哈希，主进程仅接收小型状态对象。测试依赖只能由此导出接口注入。 */
-function createUpdateEngine({ downloadRoot, request, now = Date.now, fsApi = fs, ...timeouts }) {
+function createUpdateEngine({ downloadRoot, request, now = Date.now, fsApi = fs,
+  idleTimeout = 30000, speedWindowMs = 15000, minimumBytesPerSecond = 128 * 1024, ...timeouts }) {
   if (typeof downloadRoot !== 'string' || !path.isAbsolute(downloadRoot)) throw updateError('INVALID_PATH', '更新下载目录必须为绝对路径')
   const root = path.resolve(downloadRoot)
   const transport = createTransport({ request, ...timeouts })
 
   /** 发布列表与官方核验共用有大小上限的 JSON 读取，取消时立即停止流。 */
-  async function readMetadata(url, { signal, maxBytes = MAX_METADATA_BYTES, allowRedirect = true } = {}) {
-    const response = await transport.open(url, { signal, metadata: true, allowRedirect })
+  async function readMetadata(url, { signal, maxBytes = MAX_METADATA_BYTES, mirror } = {}) {
+    const response = await transport.open(url, { signal, metadata: true, mirror })
     if (!/\b(?:application\/json|application\/[\w.+-]+\+json)\b/i.test(response.headers['content-type'] || '')) {
       response.destroy()
       throw updateError('INVALID_METADATA', '更新服务器未返回版本 JSON')
@@ -186,7 +244,8 @@ function createUpdateEngine({ downloadRoot, request, now = Date.now, fsApi = fs,
     if (!current || !['stable', 'beta'].includes(target.channel) || !['win32', 'darwin', 'linux'].includes(target.platform) || !['x64', 'ia32', 'arm64', 'armv7l'].includes(target.arch)) throw updateError('INVALID_INPUT', '检查更新参数无效')
     const preferredFormat = target.platform === 'linux' ? target.preferredFormat : null
     let lastError
-    for (const source of ['proxy', 'github']) {
+    const mirror = getMirrorRoute(target.mirror)
+    for (const source of ['github', mirror.source]) {
       try {
         let latest = null
         let latestCompatible = null
@@ -195,8 +254,9 @@ function createUpdateEngine({ downloadRoot, request, now = Date.now, fsApi = fs,
         for (let page = 1; page <= MAX_PAGES; page += 1) {
           assertNotCancelled(signal)
           const original = `${RELEASE_API}?per_page=${PAGE_SIZE}&page=${page}`
-          const { value: raw, bytes } = await readMetadata(source === 'proxy' ? PROXY + original : original, {
-            signal, maxBytes: Math.min(MAX_METADATA_BYTES, MAX_METADATA_BYTES * 2 - totalBytes)
+          const mirrored = source === mirror.source
+          const { value: raw, bytes } = await readMetadata(mirrored ? mirror.prefix + original : original, {
+            signal, maxBytes: Math.min(MAX_METADATA_BYTES, MAX_METADATA_BYTES * 2 - totalBytes), mirror: mirrored ? mirror.prefix : undefined
           })
           totalBytes += bytes
           if (!Array.isArray(raw) || raw.length > PAGE_SIZE || raw.some(item => !item || typeof item !== 'object' || typeof item.tag_name !== 'string' || !Array.isArray(item.assets) || !Number.isSafeInteger(item.id))) throw updateError('INVALID_METADATA', '更新版本数据结构无效')
@@ -212,6 +272,7 @@ function createUpdateEngine({ downloadRoot, request, now = Date.now, fsApi = fs,
         }
         assertNotCancelled(signal)
         const next = [latestPreferred, latestCompatible, latest].find(candidate => candidate && compareVersions(candidate.version, current) > 0)
+        if (source === mirror.source && !next) throw updateError('UNCONFIRMED_RELEASE', 'GitHub 暂时无法访问，镜像结果不足以确认是否为最新版')
         return { release: next ?? null, hasReleases: Boolean(latest), latestVersion: latest?.version ?? null, source, checkedAt: new Date(now()).toISOString() }
       } catch (error) {
         assertNotCancelled(signal)
@@ -226,7 +287,7 @@ function createUpdateEngine({ downloadRoot, request, now = Date.now, fsApi = fs,
   async function authenticateAsset(release, asset, signal) {
     let official
     try {
-      const { value } = await readMetadata(`${RELEASE_API}/tags/${encodeURIComponent(release.tag)}`, { signal, allowRedirect: false })
+      const { value } = await readMetadata(`${RELEASE_API}/tags/${encodeURIComponent(release.tag)}`, { signal })
       official = value
     } catch (error) {
       assertNotCancelled(signal)
@@ -285,7 +346,7 @@ function createUpdateEngine({ downloadRoot, request, now = Date.now, fsApi = fs,
     } finally { signal?.removeEventListener('abort', cancel) }
   }
 
-  async function download({ release, asset }, { signal, onProgress = () => {} } = {}) {
+  async function download({ release, asset, mirror: mirrorPreferences }, { signal, onProgress = () => {} } = {}) {
     assertNotCancelled(signal)
     const version = parseVersion(release?.tag)
     if (!version || version.version !== release.version || !['stable', 'beta'].includes(release.channel)
@@ -309,23 +370,52 @@ function createUpdateEngine({ downloadRoot, request, now = Date.now, fsApi = fs,
       // 仅本服务按资产身份生成的缓存可失效重下；不会读取或覆盖任意用户路径。
     }
     let lastError
-    for (const source of ['proxy', 'github']) {
+    const mirror = getMirrorRoute(mirrorPreferences)
+    // 与浏览器下载同一个官方包地址；镜像仅在首选传输失败或持续过慢时接手。
+    for (const source of ['github', mirror.source]) {
       const temporary = containedFile(`${filename}.${crypto.randomBytes(6).toString('hex')}.part`)
       let response
       let output
       let outputClosed
+      let idleTimer
+      let speedTimer
       try {
         assertNotCancelled(signal)
-        response = await transport.open(source === 'proxy' ? PROXY + published.url : published.url, { signal })
+        onProgress({ received: 0, total: published.size, percent: 0, source })
+        const mirrored = source === mirror.source
+        response = await transport.open(mirrored ? mirror.prefix + published.url : published.url, {
+          signal, mirror: mirrored ? mirror.prefix : undefined,
+          allowRedirect: target => ASSET_CDN_HOSTS.has(target.hostname)
+            || (mirrored && target.href === published.url)
+        })
         if (/text\/html|application\/json/i.test(response.headers['content-type'] || '') || (response.headers['content-encoding'] && response.headers['content-encoding'] !== 'identity')) throw updateError('SIZE_MISMATCH', '更新下载未返回安装包')
         const contentLength = response.headers['content-length']
         if (contentLength !== undefined && (!/^\d+$/.test(String(contentLength)) || Number(contentLength) !== published.size)) throw updateError('SIZE_MISMATCH', '更新包响应大小与发布信息不一致')
         const hash = crypto.createHash('sha256')
         let received = 0
         let lastProgress = now()
-        onProgress({ received: 0, total: published.size, percent: 0, source })
+        const refreshIdle = () => {
+          clearTimeout(idleTimer)
+          idleTimer = setTimeout(() => response.destroy(updateError('TIMEOUT', '更新包连接长时间没有收到数据')), idleTimeout)
+        }
+        const minimumWindowBytes = minimumBytesPerSecond * speedWindowMs / 1000
+        if (source === 'github' && published.size > minimumWindowBytes) {
+          let previousBytes = 0
+          let previousTime = performance.now()
+          speedTimer = setInterval(() => {
+            const time = performance.now()
+            if (published.size - received > minimumWindowBytes
+              && (received - previousBytes) * 1000 < minimumBytesPerSecond * (time - previousTime)) {
+              response.destroy(updateError('SLOW_DOWNLOAD', 'GitHub 更新包传输持续过慢'))
+            }
+            previousBytes = received
+            previousTime = time
+          }, speedWindowMs)
+        }
         assertNotCancelled(signal)
+        refreshIdle()
         const counter = new Transform({ transform(chunk, _encoding, callback) {
+          refreshIdle()
           received += chunk.length
           if (received > published.size) { callback(updateError('SIZE_MISMATCH', '更新包超过发布大小')); return }
           hash.update(chunk)
@@ -340,6 +430,8 @@ function createUpdateEngine({ downloadRoot, request, now = Date.now, fsApi = fs,
         // pipeline 会把网络错误转发到写流，不能把所有写流 error 都误判成磁盘故障。
         output.on('error', error => { if (DISK_ERROR_CODES.has(error.code)) error.updateDiskError = true })
         await pipeline(response, counter, output, { signal })
+        clearTimeout(idleTimer)
+        clearInterval(speedTimer)
         assertNotCancelled(signal)
         if (received !== published.size) throw updateError('SIZE_MISMATCH', '更新包下载不完整')
         const digest = `sha256:${hash.digest('hex')}`
@@ -365,8 +457,11 @@ function createUpdateEngine({ downloadRoot, request, now = Date.now, fsApi = fs,
         assertNotCancelled(signal)
         if (error.code === 'CANCELLED' || error.code === 'INVALID_PATH' || error.code === 'DISK_ERROR') throw error
         if (error.updateDiskError) throw updateError('DISK_ERROR', `无法写入更新包：${error.message}`)
-        lastError = ['NETWORK', 'TIMEOUT', 'HTTP_ERROR', 'SIZE_MISMATCH', 'HASH_MISMATCH'].includes(error.code)
+        lastError = ['NETWORK', 'TIMEOUT', 'HTTP_ERROR', 'SIZE_MISMATCH', 'HASH_MISMATCH', 'SLOW_DOWNLOAD'].includes(error.code)
           ? error : updateError('NETWORK', `更新包传输失败：${error.message}`)
+      } finally {
+        clearTimeout(idleTimer)
+        clearInterval(speedTimer)
       }
     }
     throw lastError
@@ -376,13 +471,25 @@ function createUpdateEngine({ downloadRoot, request, now = Date.now, fsApi = fs,
 }
 
 /** 普通命令串行；取消和停止立即中断当前任务，旧任务结果始终携带原请求 ID。 */
-function attachWorker(port, engine) {
+function attachWorker(port, engine, exit) {
   let queue = Promise.resolve()
   let active = null
   let stopping = false
   const pending = new Map()
   const sendError = (id, error) => port.postMessage({ id, type: 'error', error: { message: error.message || '更新任务失败', code: error.code || 'NETWORK' } })
-  const listener = message => {
+  const stop = id => {
+    if (stopping) return
+    stopping = true
+    active?.controller.abort()
+    const finish = () => {
+      if (id != null) port.postMessage({ id, type: 'result', result: { stopped: true } })
+      port.off('message', listener)
+      port.off('close', parentClosed)
+      exit()
+    }
+    void queue.then(finish, finish)
+  }
+  const listener = ({ data: message }) => {
     if (!message || (typeof message.id !== 'number' && typeof message.id !== 'string')) return
     const { id, action } = message
     if (action === 'cancel') {
@@ -395,9 +502,7 @@ function attachWorker(port, engine) {
       return
     }
     if (action === 'stop') {
-      stopping = true
-      active?.controller.abort()
-      queue.finally(() => { port.postMessage({ id, type: 'result', result: { stopped: true } }); port.off('message', listener); port.close() })
+      stop(id)
       return
     }
     if (!['check', 'download', 'verify'].includes(action)) { sendError(id, updateError('INVALID_INPUT', '不支持的更新操作')); return }
@@ -424,9 +529,15 @@ function attachWorker(port, engine) {
       }
     })
   }
+  const parentClosed = () => stop()
   port.on('message', listener)
+  port.once('close', parentClosed)
 }
 
-if (!isMainThread && parentPort) attachWorker(parentPort, createUpdateEngine({ downloadRoot: workerData?.downloadRoot }))
+if (process.parentPort) {
+  const { net } = require('electron')
+  const engine = createUpdateEngine({ downloadRoot: process.argv.at(-1), request: createChromiumRequest(net) })
+  attachWorker(process.parentPort, engine, () => setImmediate(() => process.exit(0)))
+}
 
-module.exports = { parseVersion, compareVersions, selectAssets, normalizeRelease, createTransport, createUpdateEngine, attachWorker }
+module.exports = { parseVersion, compareVersions, selectAssets, normalizeRelease, normalizeMirrorUrl, createChromiumRequest, createTransport, createUpdateEngine, attachWorker }

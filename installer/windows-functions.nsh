@@ -133,11 +133,14 @@ FunctionEnd
 !macroend
 
 !macro BKRootLabel X Y W H TEXT FONT FG BG
-  System::Call 'user32::CreateWindowExW(i 0, w "STATIC", w "${TEXT}", i 0x54000000, i 0, i 0, i 0, i 0, p $HWNDPARENT, p 0, p 0, p 0)p.r0'
+  ; WS_CHILD | WS_CLIPSIBLINGS. MoveWindow can paint a visible control before
+  ; SetCtlColors supplies its palette, so show it only after initialization.
+  System::Call 'user32::CreateWindowExW(i 0, w "STATIC", w "${TEXT}", i 0x44000000, i 0, i 0, i 0, i 0, p $HWNDPARENT, p 0, p 0, p 0)p.r0'
   StrCpy $BKProgressControls "$BKProgressControls$0."
   !insertmacro BKMove $0 ${X} ${Y} ${W} ${H}
   SendMessage $0 ${WM_SETFONT} ${FONT} 1
   !insertmacro BKSetColors $0 ${FG} ${BG}
+  ShowWindow $0 ${SW_SHOWNA}
 !macroend
 
 ; Use explicit CJK sans-serif and ClearType at the current DPI. Relying on the

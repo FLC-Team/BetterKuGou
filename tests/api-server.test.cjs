@@ -8,8 +8,8 @@ const { constructServer, startService } = require('../KuGouMusicApi/server')
 const apiCache = require('../KuGouMusicApi/util/apicache')
 const songUrlModule = require('../KuGouMusicApi/module/song_url')
 
-async function createServer(t, handler, route = '/test', identifier) {
-  const app = await constructServer([{ identifier, route, module: handler }])
+async function createServer(t, handler, route = '/test', identifier, options) {
+  const app = await constructServer([{ identifier, route, module: handler }], options)
   const server = http.createServer(app)
   await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
   t.after(async () => {
@@ -215,6 +215,32 @@ test('API error logs retain exception context while redacting query credentials 
   assert.ok(diagnostics[0][2].exception.stack)
 })
 
+test('desktop API diagnostics do not include request text or an arbitrary upstream error code', async t => {
+  const diagnostics = []
+  const consoleError = t.mock.method(console, 'error', () => {})
+  let code = 'PRIVATE_UPSTREAM_VALUE'
+  const url = await createServer(t, async () => {
+    const error = new Error('private-error-message')
+    error.status = 429
+    error.body = { error_code: code }
+    throw error
+  }, '/test', undefined, { onDiagnostic: event => diagnostics.push(event) })
+
+  for (const errorCode of ['PRIVATE_UPSTREAM_VALUE', 'UPSTREAM_RATE_LIMITED', '429']) {
+    code = errorCode
+    const response = await fetch(`${url}/private-suffix?keywords=private-search`, { headers: { Cookie: 'token=private-cookie' } })
+    assert.equal(response.status, 429)
+    assert.deepEqual(await response.json(), { error_code: errorCode })
+  }
+  assert.equal(consoleError.mock.callCount(), 0)
+  assert.equal(diagnostics.length, 3)
+  for (const [index, expectedCode] of [undefined, 'UPSTREAM_RATE_LIMITED', 429].entries()) {
+    const { elapsedMs, ...event } = diagnostics[index]
+    assert.deepEqual(event, { type: 'backend:diagnostic', level: 'warn', route: '/test', status: 429, code: expectedCode })
+    assert.ok(Number.isSafeInteger(elapsedMs) && elapsedMs >= 0)
+  }
+})
+
 test('known reads expose only genuine upstream HTTP 429 and the bounded Retry-After delay', async t => {
   t.mock.method(console, 'error', () => {})
   const values = ['8', '600', 'Thu, 01 Jan 1970 00:00:00 GMT', 'invalid-delay']
@@ -260,14 +286,15 @@ test('unrelated requests retain their existing upstream error response handling'
 
 test('known reads stop a partial upstream response at the whole-request deadline', { timeout: 5000 }, async t => {
   t.mock.timers.enable({ apis: ['setTimeout'] })
-  t.mock.method(console, 'warn', () => {})
+  const diagnostics = []
   let calls = 0
   const upstream = await createUpstream(t, (_req, res) => {
     calls++
     res.writeHead(200, { 'Content-Type': 'application/json' })
     res.write('{"status":1,')
   })
-  const url = await createServer(t, (_params, request) => request({ baseURL: upstream.url, url: '/', method: 'get' }), '/playlist/track/all/new')
+  const url = await createServer(t, (_params, request) => request({ baseURL: upstream.url, url: '/', method: 'get' }),
+    '/playlist/track/all/new', undefined, { onDiagnostic: event => diagnostics.push(event) })
   const upstreamStarted = once(upstream.server, 'request')
   const pending = fetch(url)
   const [, upstreamResponse] = await upstreamStarted
@@ -278,6 +305,10 @@ test('known reads stop a partial upstream response at the whole-request deadline
   assert.equal((await response.json()).error_code, 'UPSTREAM_TIMEOUT')
   await upstreamClosed
   assert.equal(calls, 1)
+  assert.equal(diagnostics.length, 1)
+  const [{ elapsedMs, ...event }] = diagnostics
+  assert.deepEqual(event, { type: 'backend:diagnostic', level: 'warn', route: '/playlist/track/all/new', status: 504, code: 'UPSTREAM_TIMEOUT' })
+  assert.ok(Number.isSafeInteger(elapsedMs) && elapsedMs >= 0)
 })
 
 test('disconnecting a known read aborts its upstream request without logging an error', { timeout: 5000 }, async t => {

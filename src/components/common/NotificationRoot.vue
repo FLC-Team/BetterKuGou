@@ -12,6 +12,31 @@ let readyFrame
 let disposed = false
 let previousFocus
 const quitAfterStartupFailure = () => window.electronAPI?.quitAfterStartupFailure?.()
+const startupLogsApi = window.electronAPI?.logs
+const startupLogExportRevision = ref(0)
+const startupFailureActions = [
+  ...(typeof startupLogsApi?.export === 'function' ? [{ label: '导出当前日志', run: exportStartupLogs }] : []),
+  { label: '退出程序', run: quitAfterStartupFailure }
+]
+
+/** 启动失败时复用主进程导出，失败后由 AppNotice 保留原操作供重试。 */
+async function exportStartupLogs() {
+  let status = 'failed'
+  try {
+    status = (await startupLogsApi.export('current'))?.status
+  } catch {
+    // IPC 失败也使用下面的统一提示，不把系统错误详情展示在启动界面。
+  }
+  if (disposed || status === 'canceled') return
+  if (status === 'saved') {
+    startupLogExportRevision.value++
+    return
+  }
+  if (status === 'busy') throw new Error('已有日志导出正在进行。')
+  if (status === 'unavailable') throw new Error('当前日志不可用。')
+  throw new Error('日志导出失败，请重试。')
+}
+
 /** F8 进入最新通知，全屏业务确认期间优先保留弹窗焦点。 */
 function focusNotifications(event) {
   if (event.key !== 'F8' || event.ctrlKey || event.altKey || event.metaKey) return
@@ -74,6 +99,7 @@ onMounted(async () => {
     .bk-notice-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
     .fue-alert .bk-notice-actions button{width:auto;height:auto;font-size:12px}
     .fue-alert-leave-active,.fue-message-leave-active{pointer-events:none}
+    :host-context(html[data-bk-default-cursor]) *, :host-context(html[data-bk-default-cursor]) *::before, :host-context(html[data-bk-default-cursor]) *::after{cursor:default!important}
     .fue-alert:focus-visible{outline:2px solid var(--fue-color-primary,#63e6be);outline-offset:-2px}
     @media(max-height:400px){.notification-config .fue-message-list{bottom:16px;max-height:calc(100dvh - 56px)}}`
   const container = document.createElement('div')
@@ -104,8 +130,10 @@ onBeforeUnmount(() => {
   <FueConfigProvider class="notification-config" :locale="zhCN" :theme-overrides="themeOverrides">
     <FueMessageProvider :to="false" :max="20">
       <NotificationEvents />
-      <AppNotice v-if="startupFailure" :message="startupFailure.message" :title="startupFailure.title || '启动失败'" type="error" :closable="false"
-        :actions="[{ label: '退出程序', run: quitAfterStartupFailure }]" />
+      <template v-if="startupFailure">
+        <AppNotice :message="startupFailure.message" :title="startupFailure.title || '启动失败'" type="error" :closable="false" :actions="startupFailureActions" />
+        <AppNotice :message="startupLogExportRevision ? '日志已导出。' : ''" :revision="startupLogExportRevision" type="success" />
+      </template>
       <Teleport v-else to="#app"><slot /></Teleport>
     </FueMessageProvider>
   </FueConfigProvider>

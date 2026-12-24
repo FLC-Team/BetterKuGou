@@ -2984,13 +2984,24 @@ export function song_ranking_filter(params: SongRankingFilterParams): Promise<Ap
 //  导出函数 —— 服务器管理（来自 server 模块）
 // ============================================================
 
+interface BackendDiagnosticOptions {
+  onDiagnostic?: (diagnostic: {
+    type: 'backend:diagnostic';
+    level: 'warn' | 'error';
+    route: string;
+    status: number;
+    code?: string | number;
+    elapsedMs: number;
+  }) => void;
+}
+
 /**
  * 启动 KuGouMusic API HTTP 服务
  * @returns Express 应用实例（含 service 属性指向 HTTP Server）
  */
-export function startService(options?: { retryBind?: boolean; onBindConflict?: () => void }): Promise<import('express').Express & ServerExtension>;
+export function startService(options?: BackendDiagnosticOptions & { retryBind?: boolean; onBindConflict?: () => void }): Promise<import('express').Express & ServerExtension>;
 
-export function constructServer(moduleDefs?: ModuleDefinition[]): Promise<import('express').Express>;
+export function constructServer(moduleDefs?: ModuleDefinition[], options?: BackendDiagnosticOptions): Promise<import('express').Express>;
 
 export function user_update(params: RequestBaseConfig & {
   token?: string;

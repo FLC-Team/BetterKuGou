@@ -1,12 +1,14 @@
 
 import { logger } from '../../utils/logger.js'
 import { computed } from 'vue'
-import { createPlaybackTransition, waitForPlaybackOperation, waitForPlaybackReady, selectPlaybackCandidate } from '../../utils/playbackTransition.js'
+import { createPlaybackFade, createPlaybackTransition, waitForPlaybackOperation, waitForPlaybackReady, selectPlaybackCandidate } from '../../utils/playbackTransition.js'
 import { createTrailingSilenceAnalyzer } from '../../utils/trailingSilence.js'
 import { createAudioEffectsEngine } from '../../utils/audioEffectsEngine.js'
-import { getSongUrl, getLyric, getSongDetail } from '../../api/music.js'
+import { audioOutput } from '../../utils/audioOutput.js'
+import { getSongUrl, getLyric, getSongDetail, getShuffleGenres } from '../../api/music.js'
 import { getCloudSongUrl, uploadPlayHistory } from '../../api/library.js'
 import { createListeningHistory } from '../../utils/listeningHistory.js'
+import { createShufflePlayback } from '../../utils/shufflePlayback.js'
 import { findQueueSongIndex, librarySongKey } from '../../utils/libraryMetadata.js'
 import PlaylistDrawer from './PlaylistDrawer.vue'
 import ContextMenu from '../common/ContextMenu.vue'
@@ -22,8 +24,9 @@ import { useSettingsStore } from '../../stores/settingsStore.js'
 import { PLAYBACK_QUALITY_OPTIONS, normalizePlaybackQuality, readPlaybackQuality, confirmedCacheQuality } from '../../utils/playbackQuality.js'
 import { getPlaylistCacheAPI, waitForPlaylistCacheSession, getPlaylistCacheSessionVersion } from '../../utils/playlistCache.js'
 import { cloneDeep } from '../../utils/objectUtils.js'
-import { parseDesktopLyrics } from '../../utils/desktopLyrics.js'
-import { processLyricContent, readLyricRomanization } from '../../utils/lyricProcessing.js'
+import { normalizeLyricTiming, parseDesktopLyrics } from '../../utils/desktopLyrics.js'
+import { lyricTimingKey, readLyricTiming, writeLyricTiming } from '../../utils/lyricTiming.js'
+import { processLyricContent, readLyricRomanizationRows } from '../../utils/lyricProcessing.js'
 import { getSongArtists, getSongSearchKeyword } from '../../utils/songMetadata.js'
 
 // 动态导入 SVG 图标
@@ -33,6 +36,19 @@ import repeatOneIcon from '../../assets/icons/repeat_one.svg'
 import shuffleIcon from '../../assets/icons/shuffle.svg'
 
 const OPTIONAL_CACHE_WAIT_MS = 200
+
+/** Keep playback diagnostics independent of track metadata and request payloads. */
+function reportPlaybackIssue(type, event, source, reason, error, mediaCode) {
+  const status = error?.response?.status
+  const code = error?.response?.data?.error_code ?? error?.code
+  logger.diagnostic?.(type, 'MusicPlayer', event, {
+    source,
+    reason: code == null && status == null && [3, 4].includes(mediaCode) ? 'decode' : reason,
+    code: code ?? (status == null ? mediaCode : undefined),
+    status,
+    error
+  })
+}
 
 export default {
   name: 'MusicPlayer',
@@ -93,9 +109,14 @@ export default {
       deckMediaLeases: [null, null],
       mediaSourceLeases: new Set(),
       audioEffectsEngine: null,
+      audioOutputError: '',
+      audioOutputCleanup: null,
       audioEffectsInit: null,
       audioEffectsInitializing: false,
       audioEffectsUnsubscribe: null,
+      audioVisualizerUnsubscribe: null,
+      audioVisualizerTimer: null,
+      audioVisualizerState: null,
       audioEffectsStatus: null,
       audioEffectsError: '',
       audioEffectsWet: false,
@@ -105,6 +126,9 @@ export default {
       presentedPlaybackSnapshot: null,
       naturalLoopSeek: null,
       audioTransition: null,
+      playbackFade: null,
+      playbackGain: 1,
+      playbackResumeVersion: null,
       preparedNext: null,
       preloadRevision: 0,
       playbackIntentVersion: 0,
@@ -137,11 +161,8 @@ export default {
       playMode: 'loop', // loop: 列表循环, single: 单曲循环, shuffle: 随机播放
       currentIndex: 0, // 当前播放索引
       showPlaylist: false, // 是否显示播放列表
-      playedHistory: [], // 已播放历史（用于随机播放）
-      shuffledPlaylist: [], // 随机播放列表（预先打乱的播放顺序）
-      playOrderHistory: [], // 播放顺序历史（用于上一首功能）
-      historyPointer: -1, // 播放历史指针，-1表示在最新位置
-      isNavigatingHistory: false, // 是否正在历史记录中导航
+      shuffleSession: null,
+      replacingShuffleQueue: false,
       playNextQueue: [], // 下一首播放队列
       playNextTurns: new WeakMap(), // A playlist row can be cancelled and inserted again while its source is loading.
       playModeMenuVisible: false, // 播放模式菜单显示状态
@@ -203,6 +224,7 @@ export default {
       songRequestId: 0,
       lyricRequestId: 0,
       lyricViewRequestId: 0,
+      lyricTimingOverride: null,
       pendingLyricView: false,
       pendingTimers: new Map()
     }
@@ -222,6 +244,30 @@ export default {
     },
     presentedTrackTransition() { return this.presentedPlaybackSnapshot?.transition || this.trackTransition },
     presentedLyricPlaceholder() { return this.presentedPlaybackSnapshot?.placeholder ?? this.isLyricPlaceholder },
+    presentedLyricTimingKey() {
+      if (this.presentedLyricPlaceholder) return ''
+      return lyricTimingKey(librarySongKey(this.presentedSong), this.presentedPlaybackSnapshot?.lyrics ?? this.currentLyrics)
+    },
+    presentedLyricTiming() {
+      const key = this.presentedLyricTimingKey
+      if (!key) return normalizeLyricTiming()
+      if (this.lyricTimingOverride?.key === key) return this.lyricTimingOverride.value
+      try { return readLyricTiming(key) } catch (error) {
+        logger.warn('MusicPlayer', '读取歌词同步设置失败', error)
+        return normalizeLyricTiming()
+      }
+    },
+    hasCalibratableLyrics() {
+      if (!this.presentedLyricTimingKey || this.presentedPlaybackSnapshot) return false
+      const { content, rawData } = this.displayLyric
+      return parseDesktopLyrics(content, rawData).some(line => line.text.trim())
+    },
+    lyricTimingSettings() {
+      if (!this.hasCalibratableLyrics) return null
+      const key = this.presentedLyricTimingKey
+      const error = this.lyricTimingOverride?.key === key ? this.lyricTimingOverride.error : ''
+      return { key, timing: this.presentedLyricTiming, error, songName: getSongSearchKeyword(this.presentedSong) }
+    },
     displayLyric() {
       const snapshot = this.presentedPlaybackSnapshot
       return processLyricContent(snapshot?.lyrics ?? this.currentLyrics, snapshot?.lyricData ?? this.currentLyricData,
@@ -293,12 +339,12 @@ export default {
     }
   },
   watch: {
+    'settingsStore.settings.playback.audioOutput': { deep: true, handler(value) { void audioOutput.configure(value) } },
     'settingsStore.settings.playback.preloadNextTrack'() { this.invalidateNextPreparation() },
     'settingsStore.settings.playback.quality'() { this.invalidateNextPreparation() },
     'settingsStore.settings.playback.skipTrailingSilence'() { this.requestTailAnalysis() },
     'settingsStore.settings.playback.smoothTrackSwitch'(enabled) { if (!enabled) this.audioTransition?.settle() },
     playNextQueue: { deep: true, handler() { this.$nextTick(() => this.refreshNextPreparation()) } },
-    shuffledPlaylist() { this.$nextTick(() => this.refreshNextPreparation()) },
     playMode() { this.$nextTick(() => this.refreshNextPreparation()) },
     'settingsStore.settings.playback.syncPlayHistory'() {
       this.listeningHistory?.syncEnabled()
@@ -350,8 +396,6 @@ export default {
           if (newPlaylist.length === 0) {
             this.stopPlayback()
             this.currentIndex = 0
-            this.playedHistory = []
-            this.shuffledPlaylist = []
             // 安全地停止当前播放并清理音频状态
             if (this.getActiveAudio()) {
               this.getActiveAudio().pause()
@@ -369,66 +413,28 @@ export default {
           const songIndex = findQueueSongIndex(newPlaylist, this.currentSong, this.currentIndex)
           if (songIndex !== -1) this.currentIndex = songIndex
           this.$nextTick(() => this.refreshNextPreparation())
-          // 同长度替换也可能改变歌曲顺序，随机队列需同步更新。
-          const oldLength = oldPlaylist ? oldPlaylist.length : 0
-          if (oldLength !== newPlaylist.length || oldPlaylist !== newPlaylist) {
-            // 播放列表变化时不重置历史记录,只确保 currentIndex 在有效范围内
-            if (this.currentIndex >= newPlaylist.length) {
-              this.currentIndex = Math.max(0, newPlaylist.length - 1)
-              if (process.env.NODE_ENV === 'development') {
-                logger.trace('MusicPlayer', '调整 currentIndex 到有效范围:', this.currentIndex)
-              }
-            }
-            
-            // 如果在随机播放模式下，重新生成随机播放列表
-            if (this.playMode === 'shuffle' && newPlaylist.length > 0) {
-              // 使用 nextTick 异步处理，避免阻塞UI
-              this.$nextTick(() => {
-                if (this.isDisposed) return
-                this.generateShuffledPlaylist()
-                if (process.env.NODE_ENV === 'development') {
-                  logger.trace('MusicPlayer', '播放列表变化，重新生成随机播放列表')
-                }
-              })
-            }
-          }
+          if (this.currentIndex >= newPlaylist.length) this.currentIndex = newPlaylist.length - 1
+          if (this.playMode === 'shuffle') this.getShuffleSession(this.replacingShuffleQueue)
+          this.replacingShuffleQueue = false
         } catch (error) {
           logger.error('MusicPlayer', '处理播放列表变化时出错:', error)
         }
       },
-      deep: false // 改为浅比较，提高性能
-    },
-    // 监听当前播放索引变化，记录播放顺序
-    currentIndex: {
-      handler(newIndex, oldIndex) {
-        if (newIndex !== -1 && oldIndex !== newIndex && !this.isNavigatingHistory && !this.isSwitchingSong) {
-          // 如果我们在历史中间，需要截断后面的历史
-          if (this.historyPointer !== -1) {
-            this.playOrderHistory = this.playOrderHistory.slice(0, this.historyPointer + 1)
-          }
-          
-          // 只有真正切换歌曲时才记录（避免重复记录）
-          const lastRecordedIndex = this.playOrderHistory[this.playOrderHistory.length - 1]
-          if (lastRecordedIndex !== newIndex) {
-            this.playOrderHistory.push(newIndex)
-            // 限制历史记录长度为200,避免内存占用过多
-            // 注意:这不会影响播放列表本身,只是限制"上一曲"功能的历史深度
-            if (this.playOrderHistory.length > 200) {
-              this.playOrderHistory.shift()
-            }
-            logger.trace('MusicPlayer', '记录播放顺序历史:', newIndex, '历史长度:', this.playOrderHistory.length)
-          }
-          
-          // 重置指针到最新位置
-          this.historyPointer = -1
-        }
-        
-        // 注意：不在这里通知父组件，避免与 loadSong 中的通知重复触发
-        // 父组件同步由 loadSong 成功后统一通过 'song-changed' 事件进行
-      }
+      deep: false
     }
   },
   mounted() {
+    const visualizer = window.electronAPI?.audioVisualizer
+    if (visualizer) {
+      this.audioVisualizerUnsubscribe = visualizer.onState(state => this.acceptVisualizerState(state))
+      visualizer.getState().then(state => this.acceptVisualizerState(state))
+        .catch(error => logger.warn('MusicPlayer', '读取音频可视化状态失败', error))
+    }
+    const unbindOutput = audioOutput.bind({ decks: [this.getAudioDeck(0), this.getAudioDeck(1)].filter(Boolean),
+      getEngine: () => this.audioEffectsEngine, isPlaying: () => this.isPlaying })
+    const unsubscribeOutput = audioOutput.subscribe(({ error }) => { this.audioOutputError = error })
+    this.audioOutputCleanup = () => { unsubscribeOutput(); unbindOutput() }
+    void audioOutput.configure(this.settingsStore?.settings?.playback?.audioOutput)
     this.playbackLifecycleListener = () => this.checkPlaybackLifecycle()
     window.addEventListener('focus', this.playbackLifecycleListener)
     document.addEventListener('visibilitychange', this.playbackLifecycleListener)
@@ -475,8 +481,6 @@ export default {
         if (savedMode && ['loop', 'single', 'shuffle'].includes(savedMode)) {
           this.playMode = savedMode
         }
-        if (this.playMode === 'shuffle') this.generateShuffledPlaylist()
-        
         // 初始化系统媒体控制
         this.initMediaSessionHandlers()
         
@@ -493,6 +497,9 @@ export default {
     })
   },
   beforeUnmount() {
+    this.audioVisualizerUnsubscribe?.()
+    this.stopVisualizerPublishing()
+    this.audioOutputCleanup?.()
     this.listeningHistory?.dispose()
     this.listeningHistory = null
     window.electronAPI?.setLyricViewVisible?.(false)
@@ -506,6 +513,7 @@ export default {
     this.cacheReadyUnsubscribe?.()
     this.tailAnalyzer?.dispose()
     this.cancelNextPreparation()
+    this.playbackFade?.reset()
     this.audioTransition?.settle()
     this.playbackStopVersion++
     this.seekPreviewTime = null
@@ -552,6 +560,26 @@ export default {
     contextMenuManager.unregisterMenu(this.closePlayModeMenu)
   },
   methods: {
+    acceptVisualizerState(state) {
+      if (this.isDisposed || !Number.isSafeInteger(state?.revision) || state.revision <= (this.audioVisualizerState?.revision ?? -1)) return
+      this.audioVisualizerState = state
+      if (!state.active) { this.stopVisualizerPublishing(); return }
+      if (this.audioVisualizerTimer != null) return
+      const publish = () => {
+        const { revision, preferences: { mode, smoothing } } = this.audioVisualizerState
+        const frame = this.audioEffectsEngine?.readVisualizer?.(mode, smoothing)
+        window.electronAPI.audioVisualizer.publishFrame({ mode, revision, ...(frame || { idle: true }) })
+      }
+      publish()
+      this.audioVisualizerTimer = setInterval(publish, 34)
+    },
+
+    stopVisualizerPublishing() {
+      if (this.audioVisualizerTimer != null) clearInterval(this.audioVisualizerTimer)
+      this.audioVisualizerTimer = null
+      this.audioEffectsEngine?.stopVisualizer?.()
+    },
+
     /** One graph serves both media decks; unavailable native capabilities preserve ordinary playback. */
     ensureAudioEffects() {
       const api = window.electronAPI?.audioEffects
@@ -561,8 +589,9 @@ export default {
       this.audioEffectsInit = (async () => {
         if (!this.audioEffectsUnsubscribe) this.audioEffectsUnsubscribe = api.onStatus?.(state => this.acceptAudioEffectsStatus(state)) || null
         this.acceptAudioEffectsStatus(await api.getStatus())
-        if (this.isDisposed || this.audioEffectsStatus?.supported === false) return null
+        if (this.isDisposed) return null
         const engine = this.audioEffectsEngine || createAudioEffectsEngine({ api,
+          nativeEffects: this.audioEffectsStatus?.supported !== false,
           onStatus: state => {
             if (!this.isDisposed && state.error) this.audioEffectsError = typeof state.error === 'string'
               ? state.error : state.error.message || '音频效果暂不可用，已恢复原声。'
@@ -582,7 +611,11 @@ export default {
           await engine.attach(audio)
           if (this.isDisposed) return null
         }
+        const output = this.settingsStore?.settings?.playback?.audioOutput
+        if (output?.deviceId || output?.exclusive) await audioOutput.apply()
+        if (this.isDisposed) return null
         this.applyDeckVolume()
+        engine.setPlaybackGain?.(this.playbackGain)
         this.applyAudioEffectsStatus()
         this.syncAudioEffectsTrack()
         if (engine.ready !== false) this.audioEffectsError = ''
@@ -625,7 +658,7 @@ export default {
       return `${localStorage.getItem('kugou_userid') || 'guest'}:${librarySongKey(song)}`
     },
     /** Publish only the committed audible deck; a speculative candidate never becomes the BPM source. */
-    syncAudioEffectsTrack() {
+    syncAudioEffectsTrack(resetBufferedAudio = false) {
       const audio = this.getActiveAudio()
       const engine = this.audioEffectsEngine
       if (!engine || !audio || !this.currentSong || this.loadedSongHash !== this.currentSong.hash || !audio.getAttribute('src')) return
@@ -638,18 +671,19 @@ export default {
           this.audioEffectsTrack = null
           return
         }
-        if (engine.setActiveTrack({ audio, trackId, position: audio.currentTime, playing: !this.desktopAudioWaiting }) === false) return
+        if (engine.setActiveTrack({ audio, trackId, position: audio.currentTime, playing: !this.desktopAudioWaiting,
+          resetBufferedAudio }) === false) return
         this.audioEffectsDeck = audio
         this.audioEffectsTrack = trackId
         this.applyAudioEffectsStatus()
       } else this.syncAudioEffectsTransport()
     },
-    syncAudioEffectsTransport(seeking = false) {
+    syncAudioEffectsTransport(seeking = false, drainOutput = false) {
       const audio = this.getActiveAudio()
       if (!audio || this.audioEffectsDeck !== audio) return
       this.audioEffectsEngine?.transport({ position: audio.currentTime,
         playing: !audio.paused && !audio.ended && !audio.seeking && !this.desktopAudioWaiting,
-        ended: audio.ended === true, seeking })
+        paused: audio.paused === true, ended: audio.ended === true, seeking, drainOutput })
     },
     presentationTime(audio = this.getActiveAudio()) {
       const raw = Number.isFinite(audio?.currentTime) ? Math.max(0, audio.currentTime) : this.currentTime
@@ -669,7 +703,7 @@ export default {
       const snapshot = { token, song: this.currentSong, detail: this.loadedSongDetail,
         lyrics: this.currentLyrics, lyricData: this.currentLyricData, placeholder: this.isLyricPlaceholder,
         duration: this.duration, transition: this.trackTransition, playbackInstanceId: this.playbackInstanceId,
-        playbackInstanceNatural: this.playbackInstanceNatural }
+        playbackInstanceNatural: this.playbackInstanceNatural, shuffle: this.shuffleSession?.snapshot() }
       this.presentedPlaybackSnapshots.set(token, snapshot)
       if (!this.presentedPlaybackSnapshot) this.presentedPlaybackSnapshot = snapshot
     },
@@ -703,7 +737,7 @@ export default {
     setDeckGain(audio, amount) {
       if (!audio) return
       if (this.audioEffectsEngine?.setDeckGain(audio, amount)) return
-      audio.volume = Math.max(0, Math.min(1, this.volume / 100 * amount))
+      audio.volume = Math.max(0, Math.min(1, this.volume / 100 * amount * this.playbackGain))
       audio.muted = this.isMuted
     },
     releaseMediaSource(leaseId) {
@@ -759,8 +793,25 @@ export default {
       })
       return this.audioTransition
     },
+    getPlaybackFade() {
+      if (!this.playbackFade) this.playbackFade = createPlaybackFade(gain => {
+        this.playbackGain = gain
+        this.audioEffectsEngine?.setPlaybackGain?.(gain)
+        this.refreshDeckVolumes()
+      })
+      return this.playbackFade
+    },
+    fadePlaybackTo(gain, complete) {
+      this.getPlaybackFade().start(gain, { complete, automate: (_from, target, time) => {
+        const engine = this.audioEffectsEngine
+        return engine?.hasDeck?.(this.getActiveAudio()) && engine.setPlaybackGain?.(target, time)
+      } })
+    },
     applyDeckVolume() {
       this.audioEffectsEngine?.setMaster(this.volume / 100, this.isMuted)
+      this.refreshDeckVolumes()
+    },
+    refreshDeckVolumes() {
       this.getAudioTransition().volumeChanged(this.getActiveAudio(),
         this.candidateAudioSlot === null ? this.preparedNext && this.getAudioDeck(this.preparedNext.slot)
           : this.getAudioDeck(this.candidateAudioSlot))
@@ -778,8 +829,16 @@ export default {
       const audio = this.getAudioDeck(slot)
       const preparation = { song, quality, slot, controller, key: this.preparationKey(song, quality),
         sessionVersion: getPlaylistCacheSessionVersion(), deckVersion: ++this.deckVersions[slot],
-        leaseId: null, mediaLeaseId: null, ready: false, detail: song, committed: false }
+        leaseId: null, mediaLeaseId: null, ready: false, detail: song, committed: false,
+        source: options.cachedNetworkFallback ? 'cache' : undefined, phase: 'lookup' }
       const valid = () => this.isPreparationValid(preparation)
+      const reportFallback = (source, error) => {
+        // Speculative loading is not yet an attempted playback.
+        if (valid() && this.candidateAudioSlot === slot) {
+          const mediaCode = preparation.phase === 'load' ? audio.error?.code : undefined
+          reportPlaybackIssue('warn', 'playback.source-fallback', source, preparation.phase, error, mediaCode)
+        }
+      }
       const wait = (operation, timeout) => waitForPlaybackOperation(operation, { signal: controller.signal, timeout })
       const readCache = async (allowFallback, timeout, excludeQuality) => {
         let lookupActive = true
@@ -795,6 +854,8 @@ export default {
       let attemptedOnline = false
       const onlineSource = async () => {
         attemptedOnline = true
+        preparation.source = 'online'
+        preparation.phase = 'lookup'
         if (song.source !== 'cloud' && !preparation.detail.album_audio_id) {
           const info = await wait(getSongDetail(song.hash, { signal: controller.signal }))
           if (!valid()) throw Object.assign(new Error('歌曲加载已取消'), { name: 'AbortError' })
@@ -805,15 +866,20 @@ export default {
           : getSongUrl(detail.hash, detail.album_id || 0, detail.album_audio_id || 0, quality, { signal: controller.signal }))
       }
       preparation.promise = (async () => {
-        const install = async value => {
+        const install = async (value, source) => {
           if (!valid()) throw Object.assign(new Error('歌曲加载已取消'), { name: 'AbortError' })
+          preparation.source = source
+          preparation.phase = 'lookup'
           if (value?.status !== 1) throw new Error(this.getPlayErrorMessage(value))
           let url = Array.isArray(value.url) ? value.url[0] : value.url
           if (typeof url !== 'string' || !url) throw new Error(this.getPlayErrorMessage(value))
+          preparation.phase = 'load'
           url = url.replace(/^http:\/\//, 'https://')
           preparation.response = value
           preparation.detail = { ...preparation.detail, ...value.detail, hash: song.hash }
           const effectsAPI = window.electronAPI?.audioEffects
+          const output = this.settingsStore?.settings?.playback?.audioOutput
+          if (output?.deviceId || output?.exclusive) await wait(audioOutput.configure(output))
           if (effectsAPI?.acquireMedia) {
             await wait(this.ensureAudioEffects())
             if (!valid()) throw Object.assign(new Error('歌曲加载已取消'), { name: 'AbortError' })
@@ -859,15 +925,20 @@ export default {
             this.releaseCacheSource(preparation.leaseId)
             this.deckLeases[slot] = preparation.leaseId = null
             if (attemptedOnline) throw error
-            try { await install(await onlineSource()); return } catch (onlineError) { error = onlineError }
+            reportFallback('online', error)
+            try { await install(await onlineSource(), 'online'); return } catch (onlineError) { error = onlineError }
           }
           if (!valid() || triedAlternative || !attemptedOnline || !this.isPlaybackNetworkFailure(error)) throw error
           triedAlternative = true
           const alternative = await readCache(true, undefined, failedCacheQuality)
           if (!alternative) throw error
-          try { await install(alternative) } catch (localError) {
+          reportFallback('cache', error)
+          const failedPhase = preparation.phase
+          try { await install(alternative, 'cache') } catch (localError) {
             if (valid()) this.reportUnplayableCache(preparation.leaseId, audio, localError)
             // An unusable fallback does not change the original online failure into a song-specific error.
+            preparation.source = 'online'
+            preparation.phase = failedPhase
             throw error
           }
         }
@@ -877,7 +948,10 @@ export default {
         const cached = getPlaylistCacheAPI()?.getSource && !options.refreshCachedSource ? await readCache(useAnyCachedQuality, budget) : null
         if (!valid()) throw Object.assign(new Error('歌曲加载已取消'), { name: 'AbortError' })
         if (!cached && cacheOnly) throw new Error('在线音源连接中断，尚无可用离线缓存')
-        try { await install(cached || await onlineSource()) } catch (error) { await preparation.recoverSource(error) }
+        try {
+          if (cached) await install(cached, 'cache')
+          else await install(await onlineSource(), 'online')
+        } catch (error) { await preparation.recoverSource(error) }
         preparation.ready = valid()
         return preparation
       })()
@@ -897,9 +971,63 @@ export default {
       this.preparedNext = null
       this.releasePreparation(preparation)
     },
-    peekNavigation(direction = 1, target = this.currentSong, attempted = []) {
-      return selectPlaybackCandidate({ playlist: this.playlist, shuffledPlaylist: this.shuffledPlaylist,
-        playMode: this.playMode, priority: this.playNextQueue, target, direction, attempted, key: librarySongKey })
+    /** An explicit whole-list action starts a round. Ordinary queue edits retain played occurrences. */
+    replaceShuffleQueue() {
+      this.replacingShuffleQueue = true
+    },
+    resetShuffleAccount() {
+      this.shuffleSession = null
+      if (this.playMode === 'shuffle') this.invalidateNextPreparation()
+    },
+    /** Keep tag lookups off the playback path. Offline and missing tags stay neutral. */
+    requestShuffleGenres() {
+      if (this.playMode !== 'shuffle' || navigator.onLine === false || !this.isPlaying || this.isDisposed) return
+      const shuffle = this.getShuffleSession()
+      shuffle.enrichGenres(getShuffleGenres, () => !this.isDisposed && this.shuffleSession === shuffle)
+        .catch(error => {
+          if (error?.code !== 'ERR_CANCELED') logger.trace('MusicPlayer', '随机播放未取得曲风标签', { code: error?.code })
+        })
+    },
+    /** Delayed effects may still be presenting the old song while the input has already advanced. */
+    shuffleSnapshot() {
+      const shuffle = this.getShuffleSession()
+      if (!shuffle) return null
+      if (!this.presentedPlaybackSnapshot) return shuffle.snapshot()
+      const saved = this.presentedPlaybackSnapshot.shuffle
+      return saved?.owner === shuffle.owner ? saved : null
+    },
+    /** Use the existing queue as the source of truth and invalidate previous account feedback. */
+    getShuffleSession(replace = false) {
+      if (this.playMode !== 'shuffle') return null
+      const owner = localStorage.getItem('kugou_userid') || ''
+      if (this.shuffleSession?.owner !== owner) this.shuffleSession = createShufflePlayback({ owner })
+      const keepCurrent = !replace || this.samePlaybackSource(this.currentSong, this.song)
+      this.shuffleSession.sync(this.playlist, keepCurrent ? this.currentSong : null, replace)
+      return this.shuffleSession
+    },
+    /** Feedback belongs to the audible instance that the user left, never a pending candidate. */
+    shuffleFeedback(reason) {
+      const shuffle = this.getShuffleSession()
+      if (!shuffle || this.presentedPlaybackSnapshot || !this.currentSong) return null
+      // Crossfade can begin on a lifecycle tick between two media timeupdate events.
+      this.sampleListeningHistory(true)
+      const tempo = this.audioEffectsStatus?.tempo
+      const bpm = tempo?.trackId === this.audioEffectsIdentity() ? tempo.manualBpm ?? tempo.automaticBpm : null
+      return shuffle.leave(reason, bpm)
+    },
+    /** A retry, a late account response or a canceled switch must not create a second vote. */
+    commitShuffle(song, transition, options, restart = false) {
+      const shuffle = this.getShuffleSession()
+      if (!shuffle) return
+      if (options.restoreState && shuffle.restore(options.restoreState.shuffle, song)) return
+      const navigation = options.navigation?.shuffleToken === shuffle.token ? options.navigation : null
+      const direct = transition === 'select' && !options.restoreState && !options.preservePlaybackIntent &&
+        !options.restartFromBeginning && !options.qualityChange
+      shuffle.commit(song, { selection: navigation?.selection, feedback: navigation?.feedback, direct, restart })
+    },
+    peekNavigation(direction = 1, target = this.currentSong, attempted = [], pending = null) {
+      return selectPlaybackCandidate({ playlist: this.playlist, shuffle: this.getShuffleSession(),
+        priority: this.playNextQueue, target, direction, attempted, pending, key: librarySongKey })
     },
     /** Never consume the priority queue or publish/cache a song while preparing the next source. */
     refreshNextPreparation() {
@@ -929,10 +1057,10 @@ export default {
       this.cancelNextPreparation()
       this.$nextTick(() => this.refreshNextPreparation())
     },
-    publishActivePlayback() {
+    publishActivePlayback(resetBufferedAudio = false) {
       const audio = this.getActiveAudio()
       this.isPlaying = !!audio && !audio.paused
-      this.syncAudioEffectsTrack()
+      this.syncAudioEffectsTrack(resetBufferedAudio)
       if ('mediaSession' in navigator) navigator.mediaSession.playbackState = this.isPlaying ? 'playing' : 'paused'
       window.electronAPI?.updatePlaybackState?.(this.isPlaying)
       this.updatePositionState()
@@ -947,7 +1075,8 @@ export default {
     maybeAdvanceAutomatically(ended = false) {
       const audio = this.getActiveAudio()
       if (this.isDisposed || !audio || !this.currentSong || this.isLoadingSong || this.isSwitchingSong || this.pendingSong ||
-          this.isDragging || this.seekPreviewTime !== null || audio.seeking || this.automaticAdvanceVersion === this.audioSourceVersion) return
+          this.isDragging || this.seekPreviewTime !== null || audio.seeking || this.automaticAdvanceVersion === this.audioSourceVersion ||
+          (this.playbackFade?.active && !this.desiredPlaying)) return
       if (!ended && (audio.paused || audio.readyState < 3 || this.desktopAudioWaiting)) return
       const position = audio.currentTime
       if (Number.isFinite(position) && this.lastNaturalPosition !== null) {
@@ -971,7 +1100,11 @@ export default {
         // Replaying the current track is one queued turn; single-repeat leaves it for a manual skip.
         if (this.playMode !== 'single' && selection?.priority) this.cancelQueuedSong(next)
         this.getAudioTransition().settle()
+        const feedback = this.shuffleFeedback('auto')
         this.capturePresentedPlayback()
+        if (this.playMode === 'shuffle') this.commitShuffle(next, 'auto', {
+          navigation: { selection, feedback, shuffleToken: this.shuffleSession.token }
+        }, true)
         const nextIndex = this.playMode === 'single' ? this.currentIndex : findQueueSongIndex(this.playlist, next, this.currentIndex)
         const rowChanged = nextIndex >= 0 && nextIndex !== this.currentIndex
         if (rowChanged) {
@@ -1067,19 +1200,31 @@ export default {
       })
       this.listeningHistory.begin(snapshot?.detail || snapshot?.song || this.loadedSongDetail || this.currentSong, { preserve })
       this.listeningHistoryInstanceId = instanceId
+      if (this.playMode === 'shuffle') {
+        this.sampleListeningHistory(true)
+        this.requestShuffleGenres()
+      }
     },
-    sampleListeningHistory() {
+    resetListeningClock() {
+      this.listeningHistory?.discontinuity()
+      this.shuffleSession?.discontinuity()
+    },
+    sampleListeningHistory(shuffleOnly = false) {
       if (this.isDisposed || !this.listeningHistory) return
       const audio = this.getActiveAudio()
       const confirmed = !!audio && !!this.currentSong && this.loadedSongHash === this.currentSong.hash &&
         !this.isReplacingQualitySource && !this.replacingPlaybackSnapshot
       const presentation = this.audioEffectsWet && this.audioEffectsEngine?.getPresentedPlayback?.()
-      this.listeningHistory.sample({ position: presentation ? presentation.position : audio?.currentTime,
+      const sample = { position: presentation ? presentation.position : audio?.currentTime,
         duration: presentation ? this.presentedDuration : audio?.duration,
         playing: confirmed && (presentation ? presentation.advancing && (!audio.paused || audio.ended) : !audio.paused && !audio.ended),
         ready: confirmed && (presentation ? true : audio.readyState >= 3),
         seeking: !!audio?.seeking && !this.naturalLoopSeek,
-        waiting: presentation ? false : this.desktopAudioWaiting, rate: audio?.playbackRate || 1 })
+        waiting: presentation ? false : this.desktopAudioWaiting, rate: audio?.playbackRate || 1 }
+      if (!shuffleOnly) this.listeningHistory.sample(sample)
+      if (this.playMode === 'shuffle' && !this.presentedPlaybackSnapshot) {
+        this.shuffleSession?.sample({ ...sample, playing: sample.playing && !this.isMuted && this.volume > 0 })
+      }
     },
     /** 租约独立于账号会话释放；旧音源在成功换源或停止之前始终保持可读。 */
     releaseCacheSource(leaseId) {
@@ -1154,17 +1299,23 @@ export default {
     /** 从失败的已提交音源切换到另一来源，保留播放意图、位置和身份。 */
     handleAudioError() {
       const audio = this.getActiveAudio()
+      const mediaCode = audio?.error?.code
       if (this.isDisposed || this.isLoadingSong || this.pendingSong || this.loadedSongHash !== this.currentSong?.hash ||
-          ![2, 3, 4].includes(audio?.error?.code) || !getPlaylistCacheAPI()?.getSource ||
-          this.loadedCacheSessionVersion !== getPlaylistCacheSessionVersion()) return
+          ![2, 3, 4].includes(mediaCode)) return
       const fromCache = Boolean(this.cacheSourceLeaseId)
-      if (!fromCache && audio.error.code !== 2) return
+      if ((!fromCache && mediaCode !== 2) || !getPlaylistCacheAPI()?.getSource ||
+          this.loadedCacheSessionVersion !== getPlaylistCacheSessionVersion()) {
+        reportPlaybackIssue('error', 'playback.failed', fromCache ? 'cache' : 'online', 'load', undefined, mediaCode)
+        return
+      }
+      reportPlaybackIssue('warn', 'playback.source-fallback', fromCache ? 'online' : 'cache', 'load', undefined, mediaCode)
       if (fromCache) this.reportUnplayableCache(this.cacheSourceLeaseId, audio)
+      const wantsResume = this.playbackFade?.active || this.playbackResumeVersion !== null ? this.desiredPlaying : this.isPlaying
       this.requestSong(this.currentSong, this.trackTransition, {
         quality: this.loadedQualityPreference || this.qualityPreference,
         qualityChange: true,
         ...(fromCache ? { refreshCachedSource: true, excludeQuality: this.loadedQualityPreference } : { cachedNetworkFallback: true }),
-        restoreState: { songHash: this.currentSong.hash, currentTime: audio.currentTime, isPlaying: this.isPlaying }
+        restoreState: { songHash: this.currentSong.hash, currentTime: audio.currentTime, isPlaying: wantsResume }
       })
     },
 
@@ -1252,15 +1403,18 @@ export default {
       const playback = previous?.hash === this.currentSong.hash ? previous : {
         time: this.presentationTime(audio), duration: audio.duration, playing: !audio.paused
       }
+      // A session saved during fade-out must resume paused, even though its last samples are still playing.
+      const pausing = this.playbackFade?.active && !this.desiredPlaying
       return {
         currentSong: this.presentedSong,
         playbackState: {
-          isPlaying: playback.playing,
+          isPlaying: playback.playing && !pausing,
           currentTime: Number.isFinite(this.presentedPlaybackSnapshot ? this.readPresentedTime() : playback.time)
             ? Math.max(0, this.presentedPlaybackSnapshot ? this.readPresentedTime() : playback.time) : 0,
           duration: Number.isFinite(this.presentedDuration) ? Math.max(0, this.presentedDuration) : 0,
           volume: this.volume,
-          playMode: this.playMode
+          playMode: this.playMode,
+          shuffle: this.shuffleSnapshot()
         }
       }
     },
@@ -1271,9 +1425,11 @@ export default {
       if (this.consumeOfflineSelection?.(song)) options = { ...options, preferOffline: true }
       // Retry navigation is still the user's original action: a later pause must survive unavailable tracks.
       if (!options.preservePlaybackIntent) {
+        const wasPlaying = this.wantsPlayback()
         this.playbackIntentVersion++
         this.desiredPlaying = options.restoreState ? options.restoreState.isPlaying === true
-          : options.qualityChange ? !this.getActiveAudio()?.paused : true
+          : options.qualityChange ? wasPlaying : true
+        if (this.desiredPlaying && this.playbackFade?.active) this.fadePlaybackTo(1)
       }
       options = { ...options, playbackIntentVersion: this.playbackIntentVersion }
       if (transition === 'select' && !options.restoreState && !options.qualityChange && !options.preservePlaybackIntent) {
@@ -1324,6 +1480,7 @@ export default {
       const restoreState = options.restoreState?.songHash === song.hash ? options.restoreState : null
       const replaying = !qualityChange && this.samePlaybackSource(this.currentSong, song) &&
         this.loadedSongHash === song.hash && previousAudio.getAttribute('src')
+      const wasPlaying = this.wantsPlayback(previousAudio)
       this.isLoadingSong = true
       this.loadingSongHash = song.hash
       this.loadingSongTarget = song
@@ -1338,7 +1495,8 @@ export default {
       const requestId = ++this.songRequestId
       const intentVersion = options.playbackIntentVersion ?? this.playbackIntentVersion
       if (options.playbackIntentVersion === undefined) {
-        this.desiredPlaying = restoreState ? restoreState.isPlaying === true : qualityChange ? !previousAudio.paused : true
+        this.desiredPlaying = restoreState ? restoreState.isPlaying === true : qualityChange ? wasPlaying : true
+        if (this.desiredPlaying && this.playbackFade?.active) this.fadePlaybackTo(1)
       }
       let preparation = null
       let committed = false
@@ -1354,7 +1512,7 @@ export default {
           }
           if (['loop', 'single', 'shuffle'].includes(restoreState.playMode)) {
             this.playMode = restoreState.playMode
-            if (this.playMode === 'shuffle') this.generateShuffledPlaylist()
+            if (this.playMode !== 'shuffle') this.shuffleSession = null
           }
         }
         if (replaying) {
@@ -1368,11 +1526,18 @@ export default {
             this.resetAutomaticAdvance()
             this.updatePositionState()
           }
-          if (this.desiredPlaying && (previousAudio.paused || previousAudio.ended)) {
+          const starting = this.desiredPlaying && (previousAudio.paused || previousAudio.ended)
+          if (starting) {
+            this.getPlaybackFade().reset(0)
             await waitForPlaybackOperation(previousAudio.play(), { signal: controller.signal, audio: previousAudio })
           }
           if (!this.isCurrentSongRequest(requestId)) return false
+          if ((starting || restarting) && !previousAudio.paused) {
+            if (starting && this.desiredPlaying) this.fadePlaybackTo(1)
+            logger.diagnostic?.('info', 'MusicPlayer', 'playback.start', { source: this.cacheSourceLeaseId ? 'cache' : 'online' })
+          }
           const rowChanged = this.currentSong !== song
+          this.commitShuffle(song, transition, options, restarting)
           if (index !== -1) this.currentIndex = index
           if (rowChanged) this.currentSong = song
           if (restarting) {
@@ -1433,7 +1598,15 @@ export default {
         if (!this.desiredPlaying) incoming.pause()
         const previousLease = this.cacheSourceLeaseId
         const outgoing = this.currentSong && previousAudio !== incoming ? previousAudio : null
-        this.capturePresentedPlayback()
+        if (this.playbackFade?.active && !this.desiredPlaying && outgoing && !outgoing.paused) outgoing.pause()
+        // The effects bus retains paused samples for resume. Start a different song with a clean buffer.
+        const resetBufferedAudio = outgoing?.paused === true && !outgoing.ended && transition !== 'auto' &&
+          !this.samePlaybackSource(this.currentSong, song)
+        if (resetBufferedAudio) this.clearPresentedPlayback()
+        else this.capturePresentedPlayback()
+        this.playbackResumeVersion = null
+        const fadeIn = !incoming.paused && (!outgoing || outgoing.paused)
+        this.getPlaybackFade().reset(fadeIn ? 0 : 1)
         this.activeAudioSlot = preparation.slot
         this.candidateAudioSlot = null
         this.audioSourceVersion++
@@ -1451,9 +1624,11 @@ export default {
         this.duration = Number.isFinite(incoming.duration) && incoming.duration > 0 ? incoming.duration : 0
         committed = true
         preparation.committed = true
+        if (this.isPlaying) logger.diagnostic?.('info', 'MusicPlayer', 'playback.start', { source: preparation.source })
         this.resetAutomaticAdvance()
-        if (qualityChange) this.listeningHistory?.discontinuity()
+        if (qualityChange) this.resetListeningClock()
         else {
+          this.commitShuffle(song, transition, options)
           this.trackTransition = transition
           this.currentSong = song
           const index = findQueueSongIndex(this.playlist, song)
@@ -1470,7 +1645,6 @@ export default {
           this.syncDesktopTrack(preparation.detail)
           this.updateMediaSession(preparation.detail)
           this.checkFavoriteStatus()
-          if (this.playMode === 'shuffle' && !this.playedHistory.includes(this.currentIndex)) this.playedHistory.push(this.currentIndex)
           this.loadLyric(preparation.detail)
           this.$emit('song-changed', this.currentSong)
         }
@@ -1478,14 +1652,17 @@ export default {
         const duration = smooth && !qualityChange ? transition === 'auto' ? 600 : 150 : 0
         this.getAudioTransition().start(incoming, outgoing, duration)
         if (!outgoing && previousLease !== preparation.leaseId) this.releaseCacheSource(previousLease)
-        this.publishActivePlayback()
+        this.publishActivePlayback(resetBufferedAudio)
+        if (fadeIn) this.fadePlaybackTo(1)
         this.refreshPresentedPlayback()
         this.requestTailAnalysis()
         return true
       } catch (error) {
         if (!this.isCurrentSongRequest(requestId) || controller.signal.aborted) return false
         failure = error
-        logger.error('MusicPlayer', '加载歌曲失败:', error)
+        const mediaCode = preparation?.phase === 'load' ? this.getAudioDeck(preparation.slot)?.error?.code : undefined
+        const source = replaying ? (this.cacheSourceLeaseId ? 'cache' : 'online') : preparation?.source
+        reportPlaybackIssue('error', 'playback.failed', source, preparation?.phase || (replaying ? 'load' : 'lookup'), error, mediaCode)
         const message = error.response?.data?.error_msg || error.response?.data?.msg || error.message
         if (qualityChange) this.qualityMessage = `音质切换失败：${message}。已保留原音源。`
         else {
@@ -1493,7 +1670,6 @@ export default {
           this.failedSongOptions = { quality: requestedQuality, ...(restoreState ? { restoreState } : {}),
             ...(options.preferOffline ? { preferOffline: true } : {}) }
           this.songLoadError = `“${getSongSearchKeyword(song) || '所选歌曲'}”加载失败：${message}`
-          this.showError(this.songLoadError)
         }
         return false
       } finally {
@@ -1600,9 +1776,11 @@ export default {
       this.clearPendingTimers()
       this.audioSourceVersion++
       this.playbackIntentVersion++
+      this.playbackResumeVersion = null
       this.desiredPlaying = false
       this.cancelNextPreparation()
       this.audioTransition?.settle()
+      this.playbackFade?.reset()
       this.tailAnalysisVersion++
       this.tailAnalysis = null
       this.tailAnalyzer?.cancel()
@@ -1641,10 +1819,8 @@ export default {
       this.cachedLyricData = null
       this.currentLyricsFromCache = false
       this.clearPlayNextQueue()
-      this.playedHistory = []
-      this.shuffledPlaylist = []
-      this.playOrderHistory = []
-      this.historyPointer = -1
+      this.shuffleSession = null
+      this.replacingShuffleQueue = false
       this.clearDesktopPlayback()
     },
 
@@ -1653,13 +1829,6 @@ export default {
       if (this.failedSong && !this.isSongPending) return this.requestSong(this.failedSong, 'select', this.failedSongOptions || {})
     },
 
-    // 显示错误提示（非弹窗）
-    showError(message) {
-      logger.warn('MusicPlayer', '', message)
-      // TODO: 可以在这里添加一个非阻塞的提示组件
-      // 例如 Toast 提示
-    },
-    
     // 获取播放错误信息
     getPlayErrorMessage(response) {
       if (!response) {
@@ -1912,8 +2081,25 @@ export default {
       this.sendLyricsToDesktop(this.currentLyrics)
     },
 
+    /** Save the current preview under its confirmed lyric version and refresh every lyric window. */
+    setLyricTiming(value, key) {
+      if (this.isDisposed || !this.hasCalibratableLyrics || key !== this.presentedLyricTimingKey) return
+      const timing = normalizeLyricTiming(value)
+      let message = ''
+      try { writeLyricTiming(key, timing) } catch (error) {
+        message = '歌词同步设置保存失败，请重试。'
+        logger.warn('MusicPlayer', '保存歌词同步设置失败', error)
+      }
+      this.lyricTimingOverride = { key, value: timing, error: message }
+      this.sendLyricsToDesktop(this.currentLyrics, this.currentLyricData, true)
+    },
+    retryLyricTiming(key) {
+      const failed = this.lyricTimingOverride
+      if (failed?.error && failed.key === key) this.setLyricTiming(failed.value, key)
+    },
+
     // 发送歌词到桌面歌词窗口
-    sendLyricsToDesktop(lrcContent, rawLyricData = null) {
+    sendLyricsToDesktop(lrcContent, rawLyricData = null, discontinuity = false) {
       const snapshot = this.presentedPlaybackSnapshot
       if (snapshot) { lrcContent = snapshot.lyrics; rawLyricData = snapshot.lyricData }
       if (!window.electronAPI || !window.electronAPI.updateLyrics) {
@@ -1938,7 +2124,7 @@ export default {
         logger.trace('MusicPlayer', '🎵 解析完成，发送', parsedLyrics.length, '行歌词到桌面')
         logger.trace('MusicPlayer', '🎵 前3行歌词预览:', parsedLyrics.slice(0, 3))
         window.electronAPI.updateLyrics(parsedLyrics, this.presentedSong?.hash || this.loadedSongHash)
-        this.syncDesktopTime(true)
+        this.syncDesktopTime(true, { discontinuity })
       } catch (error) {
         logger.error('MusicPlayer', '❌ 发送歌词到桌面歌词窗口失败:', error)
       }
@@ -1947,13 +2133,9 @@ export default {
     // 桌面窗口使用毫秒时间轴，原始译文与文本由纯解析器统一保留。
     parseLyricsForDesktop(lrcContent, rawLyricData = null) {
       const processed = processLyricContent(lrcContent, rawLyricData, this.settingsStore?.settings?.playback || {})
-      const lines = parseDesktopLyrics(processed.content, processed.rawData)
-      if (this.settingsStore?.settings?.playback?.romanization === 'on') {
-        const readings = new Map(readLyricRomanization(processed.content, processed.rawData).map(line => [line.time, line.text]))
-        // 桌面沿用其副行与翻译开关，未开启翻译时仍可独立显示发音。
-        for (const line of lines) if (readings.has(line.time)) line.romanization = readings.get(line.time)
-      }
-      return lines
+      const romanizationRows = this.settingsStore?.settings?.playback?.romanization === 'on'
+        ? readLyricRomanizationRows(processed.content, processed.rawData) : []
+      return parseDesktopLyrics(processed.content, processed.rawData, { timing: this.presentedLyricTiming, romanizationRows })
     },
 
     /** Report the audible play instance so island lyrics can distinguish repeat from seek or metadata changes. */
@@ -1999,7 +2181,7 @@ export default {
       if (this.isDisposed) return
       if (event?.type === 'waiting') this.desktopAudioWaiting = true
       else if (event?.type === 'playing') this.desktopAudioWaiting = false
-      this.listeningHistory?.discontinuity()
+      this.resetListeningClock()
       if (event?.type === 'playing') this.sampleListeningHistory()
       this.syncAudioEffectsTransport(event?.type === 'seeking')
       this.syncDesktopTime(true, { discontinuity: event?.type === 'seeking', freeze: event?.type === 'seeking' })
@@ -2012,34 +2194,83 @@ export default {
       window.electronAPI?.updateTrack?.(null)
     },
 
-    // 播放/暂停
-    togglePlay() {
+    /** Use the latest request while a media load or gain ramp still owns the transition. */
+    wantsPlayback(audio = this.getActiveAudio()) {
+      if (this.isLoadingSong || this.playbackFade?.active || this.playbackResumeVersion !== null) return this.desiredPlaying
+      return Boolean(audio && !audio.paused && !audio.ended)
+    },
+    togglePlay() { return this.setPlaybackIntent(!this.wantsPlayback()) },
+
+    /** Pause after the fade, and reverse an unfinished fade without replaying the media element. */
+    setPlaybackIntent(playing) {
       const audioEl = this.getActiveAudio()
       if (this.isDisposed || !audioEl || (!audioEl.getAttribute('src') && !this.isLoadingSong)) {
         logger.warn('MusicPlayer', '没有设置音频源')
         return
       }
-      this.playbackIntentVersion++
-      this.desiredPlaying = this.isLoadingSong ? !this.desiredPlaying : audioEl.paused
-      this.getAudioTransition().settle()
-      if (!this.desiredPlaying) {
-        audioEl.pause()
+      if (playing === this.wantsPlayback(audioEl)) return
+      const intent = ++this.playbackIntentVersion
+      this.playbackResumeVersion = null
+      this.desiredPlaying = playing
+      const sourceVersion = this.audioSourceVersion
+      const isCurrentDeck = () => !this.isDisposed && this.getActiveAudio() === audioEl && this.audioSourceVersion === sourceVersion
+      if (!playing) {
         if (this.candidateAudioSlot !== null) this.getAudioDeck(this.candidateAudioSlot)?.pause()
         this.cancelNextPreparation()
-      } else {
-        if (!this.currentSong && this.isLoadingSong) return
-        audioEl.play().catch(error => {
-          logger.error('MusicPlayer', '播放失败:', error)
-        })
+        const pause = () => {
+          if (!isCurrentDeck() || this.desiredPlaying) return
+          this.getAudioTransition().settle()
+          audioEl.pause()
+        }
+        if (audioEl.paused || audioEl.ended || this.isMuted || this.volume === 0 || audioEl.readyState < 3 || this.desktopAudioWaiting) {
+          this.getPlaybackFade().reset(0)
+          pause()
+        } else this.fadePlaybackTo(0, pause)
+        return
       }
+      if (!this.currentSong && this.isLoadingSong) return
+      if (!audioEl.paused && !audioEl.ended) { this.fadePlaybackTo(1); return }
+      const source = this.cacheSourceLeaseId ? 'cache' : 'online'
+      this.playbackResumeVersion = intent
+      this.getPlaybackFade().reset(0)
+      return audioEl.play().then(() => {
+        if (!isCurrentDeck() || this.playbackResumeVersion !== intent) return
+        this.playbackResumeVersion = null
+        if (audioEl.paused || !this.desiredPlaying) return
+        this.fadePlaybackTo(1)
+        logger.diagnostic?.('info', 'MusicPlayer', 'playback.start', { source })
+      }, error => {
+        if (!isCurrentDeck() || this.playbackResumeVersion !== intent) return
+        this.playbackResumeVersion = null
+        if (this.playbackIntentVersion === intent) this.desiredPlaying = false
+        if (error?.name !== 'AbortError') reportPlaybackIssue('error', 'playback.failed', source, 'load', error, audioEl.error?.code)
+      })
     },
     
     /** Navigation alone consumes a priority entry; preparation uses the same read-only selector. */
     queueNavigation(direction, transition = 'next', navigation = null) {
       const target = navigation?.target || this.pendingSong || this.loadingSongTarget || this.currentSong || this.song
       const attemptedSongs = new Set(navigation?.attemptedSongs || [])
-      const selection = this.peekNavigation(direction, target, [...attemptedSongs])
+      const inFlight = this.pendingSong ? this.pendingSongOptions : this.loadingSongOptions
+      const shuffleToken = this.getShuffleSession()?.token
+      const pending = !navigation && shuffleToken && inFlight?.navigation?.shuffleToken === shuffleToken
+        ? inFlight.navigation : null
+      if (this.playMode === 'shuffle' && !navigation && target && target !== this.currentSong) {
+        if (pending?.direction === direction) {
+          for (const key of pending.attemptedSongs) attemptedSongs.add(key)
+        }
+        attemptedSongs.add(librarySongKey(target))
+      }
+      const reversing = pending && pending.direction !== direction && this.currentSong
+      const selection = reversing ? { song: this.currentSong }
+        : this.peekNavigation(direction, target, [...attemptedSongs], pending?.selection)
       if (this.isDisposed || !selection) return Promise.resolve(false)
+      let feedback = null
+      if (navigation) {
+        if (navigation.shuffleToken === shuffleToken) feedback = navigation.feedback
+      } else if (shuffleToken && direction > 0 && !reversing) {
+        feedback = this.shuffleFeedback(transition === 'auto' ? 'auto' : 'next')
+      }
       const nextSong = selection.song
       if (selection.priority) {
         const index = this.playNextQueue.findIndex(item => this.samePlaybackSource(item, nextSong))
@@ -2050,7 +2281,8 @@ export default {
       return this.requestSong(nextSong, direction < 0 ? 'previous' : transition, {
         restartFromBeginning: selection.priority && this.samePlaybackSource(nextSong, this.currentSong),
         preservePlaybackIntent: Boolean(navigation),
-        navigation: { direction, transition, attemptedSongs: [...attemptedSongs], stopVersion: this.playbackStopVersion }
+        navigation: { direction, transition, selection, feedback, shuffleToken,
+          attemptedSongs: [...attemptedSongs], stopVersion: this.playbackStopVersion }
       })
     },
 
@@ -2190,10 +2422,11 @@ export default {
     },
     
     // 音频播放事件
-    handlePlay() {
-      if (this.isDisposed) return
-      this.listeningHistory?.discontinuity()
+    handlePlay(event) {
+      if (this.isDisposed || (event && this.getActiveAudio()?.paused)) return
+      this.resetListeningClock()
       this.isPlaying = true
+      this.requestShuffleGenres()
       this.syncAudioEffectsTrack()
       this.cachePlayedSong(true)
       // 更新 MediaSession 播放状态
@@ -2210,15 +2443,19 @@ export default {
     },
     
     // 音频暂停事件
-    handlePause() {
+    handlePause(event) {
       if (this.isDisposed) return
-      if (this.isLoadingSong && this.currentSong && !this.getActiveAudio()?.ended) {
-        this.playbackIntentVersion++
+      const audio = this.getActiveAudio()
+      if (event && !audio?.paused && !audio?.ended) return
+      if (!audio?.ended) {
+        if (this.playbackFade?.active) this.playbackFade.reset(0)
+        if (this.isLoadingSong && this.currentSong) this.playbackIntentVersion++
+        this.playbackResumeVersion = null
         this.desiredPlaying = false
       }
-      this.listeningHistory?.discontinuity()
+      this.resetListeningClock()
       this.isPlaying = false
-      this.syncAudioEffectsTransport()
+      this.syncAudioEffectsTransport(false, this.playbackGain === 0 && !this.desiredPlaying)
       // 更新 MediaSession 播放状态
       if ('mediaSession' in navigator) {
         navigator.mediaSession.playbackState = 'paused'
@@ -2248,45 +2485,15 @@ export default {
       logger.trace('MusicPlayer', '设置播放模式:', mode)
       this.playMode = mode
       
-      // 如果切换到随机播放模式，预先打乱播放列表
       if (mode === 'shuffle') {
-        this.generateShuffledPlaylist()
-        // 初始化播放历史
-        this.playedHistory = [this.currentIndex]
-        this.playOrderHistory = [this.currentIndex]
-        this.historyPointer = -1
-        logger.trace('MusicPlayer', '设置为随机播放模式，已生成随机播放列表')
-      } else {
-        // 切换到其他模式，清空随机播放列表和历史
-        this.shuffledPlaylist = []
-        this.playedHistory = []
-        this.playOrderHistory = [this.currentIndex]
-        this.historyPointer = -1
-      }
-      
+        this.getShuffleSession()
+        this.sampleListeningHistory(true)
+        this.requestShuffleGenres()
+      } else this.shuffleSession = null
       // 保存播放模式到 localStorage
       localStorage.setItem('player_mode', mode)
       
       logger.trace('MusicPlayer', '播放模式已设置为:', this.playModeText)
-    },
-    
-    // 生成随机播放列表
-    generateShuffledPlaylist() {
-      if (this.playlist.length === 0) {
-        this.shuffledPlaylist = []
-        return
-      }
-      
-      // 创建播放列表的副本
-      this.shuffledPlaylist = [...this.playlist]
-      
-      // 使用 Fisher-Yates 洗牌算法打乱列表
-      for (let i = this.shuffledPlaylist.length - 1; i > 0; i--) {
-        const j = Math.floor(Math.random() * (i + 1));
-        [this.shuffledPlaylist[i], this.shuffledPlaylist[j]] = [this.shuffledPlaylist[j], this.shuffledPlaylist[i]]
-      }
-      
-      logger.trace('MusicPlayer', '✅ 生成随机播放列表，共', this.shuffledPlaylist.length, '首歌曲')
     },
     
     // 显示播放模式菜单
@@ -2478,6 +2685,10 @@ export default {
       if (this.isDisposed || updatedPlaylist.length === 0) return
 
       if (wasCurrentSong) {
+        if (this.playMode === 'shuffle') {
+          await this.queueNavigation(1, 'next', { target: removedSong })
+          return
+        }
         const nextIndex = index < updatedPlaylist.length ? index : 0
         this.currentIndex = nextIndex
         await this.requestSong(updatedPlaylist[nextIndex], 'next')
@@ -2583,48 +2794,23 @@ export default {
             || (song.filename && song.filename.includes(' - ') ? song.filename.split(' - ')[0] : null)
             || '未知歌手'
           
-          logger.trace('MusicPlayer', '🎤 歌手信息调试:', {
-            'song.singerinfo': song.singerinfo,
-            'singerinfo[0]': song.singerinfo && song.singerinfo[0] ? song.singerinfo[0] : null,
-            'singerinfo详细内容': song.singerinfo ? JSON.stringify(song.singerinfo) : null,
-            'song.singername': song.singername,
-            'song.author_name': song.author_name,
-            'song.singer_name': song.singer_name,
-            'song.filename': song.filename,
-            'song.name': song.name,
-            '最终使用的歌手名': artistName
-          })
-          
           // 获取封面图片 URL
           let coverUrl = song.img || song.album_cover || song.cover || ''
-          
-          // 调试日志：检查歌曲对象的所有图片相关字段
-          logger.trace('MusicPlayer', '🖼️ 封面图片调试信息:', {
-            'song.img': song.img,
-            'song.album_cover': song.album_cover,
-            'song.cover': song.cover,
-            'song.imgUrl': song.imgUrl,
-            'song.pic': song.pic,
-            '最终使用的URL': coverUrl
-          })
-          
+
           // 如果没有封面，使用占位图
           if (!coverUrl) {
             coverUrl = 'https://p1.music.126.net/6y-UleORITEDbvrOLV0Q8A==/5639395138885805.jpg'
-            logger.warn('MusicPlayer', '⚠️ 未找到封面图片，使用默认占位图')
           }
           
           // 替换封面URL中的 {size} 占位符（酷狗API返回的URL格式）
           // 使用更高分辨率（1000）以获得更清晰的封面显示
           if (coverUrl.includes('{size}')) {
             coverUrl = coverUrl.replace('{size}', '1000')
-            logger.trace('MusicPlayer', '🔧 替换封面URL占位符（高清）:', coverUrl)
           }
           
           // 确保 URL 使用 HTTPS（避免混合内容问题）
           if (coverUrl.startsWith('http://')) {
             coverUrl = coverUrl.replace('http://', 'https://')
-            logger.trace('MusicPlayer', '将封面 URL 转换为 HTTPS:', coverUrl)
           }
           
           // 设置媒体元数据
@@ -2647,16 +2833,8 @@ export default {
             ]
           })
           
-          logger.trace('MusicPlayer', '元数据已更新:', {
-            title: songTitle,
-            artist: artistName,
-            album: song.album_name || '',
-            artwork: coverUrl
-          })
         } catch (error) {
           logger.error('MusicPlayer', '❌ 更新 MediaSession 失败:', error)
-          logger.error('MusicPlayer', '错误详情:', error.message)
-          logger.error('MusicPlayer', '歌曲对象:', song)
         }
       } else {
         logger.warn('MusicPlayer', '⚠️ 浏览器不支持 MediaSession API')
@@ -2689,7 +2867,7 @@ export default {
 
     /** 原生 seeked 同时覆盖歌词、进度条及系统媒体跳转，恢复/换源期间不采集中间值。 */
     handleSeeked() {
-      this.listeningHistory?.discontinuity()
+      this.resetListeningClock()
       if (this.isDisposed) return
       if (this.naturalLoopSeek?.audio === this.getActiveAudio() && this.naturalLoopSeek.version === this.audioSourceVersion) this.naturalLoopSeek = null
       this.resetAutomaticAdvance()
@@ -2725,13 +2903,8 @@ export default {
       if ('mediaSession' in navigator) {
         try {
           // 播放/暂停
-          navigator.mediaSession.setActionHandler('play', () => {
-            if (!this.isPlaying) this.togglePlay()
-          })
-          
-          navigator.mediaSession.setActionHandler('pause', () => {
-            if (this.isPlaying) this.togglePlay()
-          })
+          navigator.mediaSession.setActionHandler('play', () => this.setPlaybackIntent(true))
+          navigator.mediaSession.setActionHandler('pause', () => this.setPlaybackIntent(false))
           
           // 上一曲/下一曲
           navigator.mediaSession.setActionHandler('previoustrack', () => {
@@ -2794,14 +2967,10 @@ export default {
             
             switch (action) {
               case 'play':
-                if (!this.isPlaying) {
-                  this.togglePlay()
-                }
+                this.setPlaybackIntent(true)
                 break
               case 'pause':
-                if (this.isPlaying) {
-                  this.togglePlay()
-                }
+                this.setPlaybackIntent(false)
                 break
               case 'prev':
                 this.playPrevious()

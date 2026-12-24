@@ -22,7 +22,8 @@ module.exports = async function prepareAudioEffects(context) {
   const source = path.join(root, 'native', 'audio-effects', 'bin', platformDirectory)
   const target = path.join(root, 'native', 'audio-effects', 'package', arch, platformDirectory)
   await fs.mkdir(target, { recursive: true })
-  for (const name of [process.platform === 'win32' ? 'bk-audio-host.exe' : 'bk-audio-host', 'THIRD_PARTY_NOTICES.txt']) {
+  const executables = process.platform === 'win32' ? ['bk-audio-host.exe', 'bk-audio-output.exe'] : ['bk-audio-host']
+  for (const name of [...executables, 'THIRD_PARTY_NOTICES.txt']) {
     await fs.copyFile(path.join(source, name), path.join(target, name))
   }
 }

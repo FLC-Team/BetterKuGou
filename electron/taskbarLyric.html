@@ -266,7 +266,7 @@
       if (Number.isFinite(value.fontScale)) options.fontScale = Math.max(.5, Math.min(2, value.fontScale))
       if (Number.isFinite(value.lineGap)) options.lineGap = Math.max(-10, Math.min(40, value.lineGap))
       if (typeof value.fontFamily === 'string') options.fontFamily = value.fontFamily.slice(0, 200)
-      currentLyric.style.fontFamily = secondaryLyric.style.fontFamily = options.fontFamily ? `"${options.fontFamily.replace(/["\\]/g, '\\$&')}"` : ''
+      currentLyric.style.fontFamily = secondaryLyric.style.fontFamily = options.fontFamily ? `${JSON.stringify(options.fontFamily)}, 'Segoe UI', 'Microsoft YaHei', sans-serif` : ''
       if (Object.prototype.hasOwnProperty.call(value, 'logoUrl')) {
         const source = typeof value.logoUrl === 'string' && /^file:\/\//i.test(value.logoUrl) ? value.logoUrl : null
         if (source !== logoSource) {

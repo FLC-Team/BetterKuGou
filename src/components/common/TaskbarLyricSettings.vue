@@ -61,8 +61,8 @@
           </div>
         </div>
         <div class="taskbar-row">
-          <div><label for="taskbar-fontFamily">字体家族</label><p>输入本机已安装的字体名称；留空或字体不可用时使用系统字体。</p></div>
-          <div class="font-controls"><input id="taskbar-fontFamily" type="text" maxlength="100" :value="preferences.fontFamily" placeholder="系统默认字体" @input="setFontFamily($event.target.value)"><button type="button" class="taskbar-button" @click="setPreference('fontFamily', '')">恢复</button></div>
+          <div><label for="taskbar-fontFamily">字体家族</label><p>从本机已安装的字体中选择。</p></div>
+          <LocalFontPicker id="taskbar-fontFamily" label="字体家族" :model-value="preferences.fontFamily" @update:model-value="setPreference('fontFamily', $event)" />
         </div>
         <div class="taskbar-row">
           <div><label for="taskbar-transition">歌词过渡</label><p>选择换句效果；系统减少动态效果时保留即时状态反馈。</p></div>
@@ -97,6 +97,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { logger } from '../../utils/logger.js'
 import AnimatedSelect from './AnimatedSelect.vue'
+import LocalFontPicker from './LocalFontPicker.vue'
 import AnimatedDetails from './AnimatedDetails.vue'
 import AnimatedSlider from './AnimatedSlider.vue'
 
@@ -154,7 +155,6 @@ function setMaxWidth(value) {
   const width = Number(value)
   if (Number.isFinite(width)) setPreference('maxWidth', width > 0 ? Math.round(Math.max(120, Math.min(8192, width))) : 0)
 }
-function setFontFamily(value) { setPreference('fontFamily', value.replace(/[\x00-\x1f\x7f-\x9f]/g, '').slice(0, 100)) }
 
 /** 排空父级草稿后调用受限窗口操作；失败可重试，离页后的回执不修改页面。 */
 async function runAction(action) {
@@ -252,13 +252,12 @@ p { color: var(--color-text-secondary); line-height: 1.7; margin: 6px 0 0; }
 .taskbar-switch input:checked + span { background: var(--color-primary-fill, var(--color-primary)); border-color: var(--color-primary); }
 .taskbar-switch input:checked + span::after { transform: translateX(16px); background: var(--color-on-primary); }
 .taskbar-switch input:focus-visible + span { outline: 2px solid var(--color-primary); outline-offset: 3px; }
-.range-controls, .font-controls, .number-controls { display: flex; align-items: center; gap: 10px; }
+.range-controls, .number-controls { display: flex; align-items: center; gap: 10px; }
 .range-controls { width: 220px; max-width: 100%; }
 .taskbar-range-slider { flex: 1; min-width: 50px; }
 .range-controls output { min-width: 42px; color: var(--color-text); text-align: right; font-variant-numeric: tabular-nums; }
 input[type='text'], input[type='number'] { padding: 8px 10px; color: var(--color-text); background: var(--color-background-light); border: 1px solid var(--color-border); border-radius: 8px; font: inherit; box-sizing: border-box; }
 input:focus-visible { outline: 2px solid var(--color-primary); outline-offset: 2px; }
-.font-controls input { width: 180px; min-width: 0; }
 .number-controls label { display: flex; align-items: center; gap: 7px; white-space: nowrap; }
 .number-controls input, .single-number { width: 84px; }
 @media (max-width: 780px) {
@@ -266,7 +265,6 @@ input:focus-visible { outline: 2px solid var(--color-primary); outline-offset: 2
   .taskbar-row { gap: 14px; flex-wrap: wrap; }
   .taskbar-row > div:first-child { flex-basis: 52%; }
   .taskbar-select { min-width: 150px; max-width: 100%; }
-  .font-controls { flex-wrap: wrap; max-width: 100%; }
   .number-controls { flex-wrap: wrap; }
 }
 @media (prefers-reduced-motion: reduce) { .taskbar-switch span, .taskbar-switch span::after { transition: none; } }

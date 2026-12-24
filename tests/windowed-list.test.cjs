@@ -19,6 +19,7 @@ function fixture(count = 925) {
   const scroller = {
     isConnected: true, scrollTop: 0, clientHeight: 600, clientWidth: 1000, clientTop: 0,
     getBoundingClientRect: () => ({ top: 0, bottom: 600, height: 600 }),
+    scrollTo({ top }) { this.scrollTop = top; scrollListeners.get('scroll')?.() },
     addEventListener: (name, listener) => scrollListeners.set(name, listener),
     removeEventListener: name => scrollListeners.delete(name)
   }
@@ -146,6 +147,45 @@ test('small lists retain all item identities; large lists bound mounted content 
   assert.ok(large.instance.rowFor(700))
   const renderedHeight = large.instance.renderEntries.reduce((sum, entry) => sum + (entry.spacer ? entry.height : 74), 0)
   assert.equal(renderedHeight, 925 * 74)
+})
+
+test('jumping to a distant song mounts a bounded render window and focuses its actual row', async t => {
+  const f = fixture()
+  t.after(() => f.dispose())
+  await f.mount()
+  await f.scrollTo(30)
+  f.scroller.clientWidth = 720
+  assert.equal(f.instance.rowFor(880), undefined)
+  f.realHeights.set(f.instance.keys[880], 108)
+  assert.equal(await f.instance.scrollToIndex(880, { focus: true }), true)
+  await f.frame()
+  const row = f.instance.rowFor(880)
+  assert.ok(f.instance.rows().length < 30)
+  assert.equal(f.doc.activeElement, row.controls[0])
+  const rect = row.getBoundingClientRect()
+  assert.ok(rect.top > 0 && rect.bottom < f.scroller.clientHeight)
+  assert.equal(f.instance.navigationKey, null)
+})
+
+test('a newer jump, filtering or deactivation invalidates a pending song jump', async t => {
+  const f = fixture()
+  t.after(() => f.dispose())
+  await f.mount()
+  const stale = f.instance.scrollToIndex(300)
+  const latest = f.instance.scrollToIndex(700)
+  assert.equal(await stale, false)
+  assert.equal(await latest, true)
+  assert.ok(f.instance.rowFor(700))
+  const position = f.scroller.scrollTop
+  const filtered = f.instance.scrollToIndex(400)
+  f.instance.items = f.instance.items.filter(item => item.index % 2 === 0)
+  component.watch.items.call(f.instance)
+  assert.equal(await filtered, false)
+  const hidden = f.instance.scrollToIndex(50)
+  component.deactivated.call(f.instance)
+  assert.equal(await hidden, false)
+  assert.equal(f.scroller.scrollTop, position)
+  assert.equal(f.instance.navigationKey, null)
 })
 
 test('dynamic row growth above the viewport preserves the same song and intra-row offset', async t => {

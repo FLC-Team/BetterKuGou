@@ -61,6 +61,8 @@ function islandFixture(t, platform = 'linux') {
       this.destroyed = false
       this.shows = 0
       this.focuses = 0
+      this.raises = 0
+      this.windowMessages = new Map()
       this.focused = false
       this.visibleBlurs = 0
       this.hidden = options.show === false
@@ -104,7 +106,13 @@ function islandFixture(t, platform = 'linux') {
     }
     setSkipTaskbar(value) { this.skipTaskbar = value }
     setOpacity(value) { this.opacity = value }
-    setAlwaysOnTop() {}
+    setAlwaysOnTop(top, level) {
+      assert.equal(top, true)
+      assert.equal(level, 'screen-saver')
+      assert.equal(this.isVisible(), true)
+      this.raises++
+    }
+    hookWindowMessage(message, callback) { this.windowMessages.set(message, callback) }
     setVisibleOnAllWorkspaces() {}
     setThumbarButtons() { return true }
     close() {
@@ -538,6 +546,8 @@ for (const platform of ['win32', 'linux', 'darwin']) {
     const island = await fixture.open()
     const writesBefore = fixture.writes.length
     fixture.main.close()
+    assert.equal(fixture.quitCalls, 1, 'closing the main window starts the quit sequence')
+    await fixture.performApplicationCleanup()
     await settle()
     assert.equal(fixture.main.isDestroyed(), true)
     assert.equal(island.isDestroyed(), true)
@@ -643,7 +653,7 @@ test('island preload exposes fixed validated operations and independently dispos
   ipc.send = (...args) => sent.push(args)
   vm.runInNewContext(fs.readFileSync(path.resolve(__dirname, '../electron/preload.js'), 'utf8'), {
     require: () => ({ ipcRenderer: ipc, contextBridge: { exposeInMainWorld(name, value) { exposed[name] = value } } }),
-    window: {}, console
+    window: {}, console, process: { platform: 'win32' }
   })
   const api = exposed.islandLyricAPI
   assert.equal(api.send, undefined)
@@ -664,7 +674,8 @@ test('island preload exposes fixed validated operations and independently dispos
   api.setInteractive(true)
   api.setInteractive(false)
   api.openMainWindow('arbitrary-channel')
-  assert.deepEqual(sent, [['island-lyric:set-interactive', true], ['island-lyric:set-interactive', false], ['island-lyric:open-main']])
+  api.requestRaise('arbitrary-channel')
+  assert.deepEqual(sent, [['island-lyric:set-interactive', true], ['island-lyric:set-interactive', false], ['island-lyric:open-main'], ['island-lyric:raise']])
   const previousTrack = { trackId: 'previous', title: 'Previous', artist: 'Unknown', cover: null }
   const currentTrack = { ...previousTrack, trackId: 'current', title: 'Current' }
   exposed.electronAPI.updateTrack(currentTrack, { id: 2, natural: true, ignored: true })
@@ -725,11 +736,75 @@ test('Windows island session checkpoints leave native focus alone in docked and 
   assert.deepEqual(win.focusableCalls, [{ value: true, visible: false }, { value: false, visible: false }])
 })
 
+test('Windows restores the visible island once after a non-activating click or foreground handoff', async t => {
+  const fixture = islandFixture(t, 'win32')
+  fixture.update({ islandLyrics: { mode: 'mainland', autoHide: false, hideOnFullscreen: false } })
+  const win = await fixture.open()
+  fixture.advance(100)
+  assert.equal(win.raises, 1)
+  assert.equal(fixture.fullscreenActive, false)
+  assert.equal(win.isFocusable(), false)
+  const shows = win.shows
+  const mainFocuses = fixture.main.focuses
+  const raise = event => fixture.ipc.emit('island-lyric:raise', event)
+
+  raise(fixture.event(fixture.main))
+  raise({ sender: win.webContents, senderFrame: {} })
+  fixture.advance(100)
+  assert.equal(win.raises, 1)
+
+  raise(fixture.event(win))
+  fixture.advance(100)
+  assert.equal(win.raises, 2, 'the unfocusable island does not receive a blur for its own click')
+
+  win.emit('blur')
+  fixture.advance(30)
+  win.windowMessages.get(0x001c)()
+  fixture.advance(59)
+  assert.equal(win.raises, 2, 'restacking waits until the handoff settles')
+  fixture.advance(1)
+  assert.equal(win.raises, 3)
+  fixture.advance(1000)
+  assert.equal(win.raises, 3, 'there is no recurring restack')
+  assert.equal(win.shows, shows)
+  assert.equal(win.focuses, 0)
+  assert.equal(fixture.main.focuses, mainFocuses)
+  assert.deepEqual(win.focusableCalls, [])
+})
+
+test('Windows cancels queued restacks across fullscreen hiding and island replacement', async t => {
+  const fixture = islandFixture(t, 'win32')
+  fixture.update({ islandLyrics: { autoHide: false, hideOnFullscreen: true } })
+  const win = await fixture.open()
+  fixture.ipc.emit('island-lyric:raise', fixture.event(win))
+  fixture.fullscreen({ fullscreen: true, bounds: fixture.screen.area })
+  win.emit('blur')
+  fixture.advance(100)
+  assert.equal(win.hidden, true)
+  assert.equal(win.raises, 0)
+
+  fixture.fullscreen({ fullscreen: false })
+  fixture.advance(100)
+  assert.equal(win.raises, 1)
+  win.emit('blur')
+  fixture.update({ islandLyrics: { enabled: false } })
+  const replacement = await fixture.open()
+  win.windowMessages.get(0x001c)()
+  fixture.advance(100)
+  assert.equal(win.raises, 1)
+  assert.equal(replacement.raises, 1)
+})
+
 test('Linux keeps the floating keyboard target and releases its focus when docked', async t => {
   const fixture = islandFixture(t, 'linux')
   fixture.update({ islandLyrics: { mode: 'mainland' } })
   const win = await fixture.open()
   assert.equal(win.options.focusable, true)
+  fixture.ipc.emit('island-lyric:raise', fixture.event(win))
+  win.emit('blur')
+  fixture.advance(100)
+  assert.equal(win.windowMessages.size, 0)
+  assert.equal(win.raises, 0)
   fixture.update({ islandLyrics: { mode: 'floating' } })
   fixture.update({ islandLyrics: { mode: 'mainland' } })
   assert.equal(win.visibleBlurs, 0, 'docking an inactive island must leave the active window alone')

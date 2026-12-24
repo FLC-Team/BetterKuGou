@@ -14,6 +14,7 @@ import WindowedList from '../../components/common/WindowedList.vue'
 import contextMenuManager from '../../utils/contextMenuManager.js'
 import { useSettingsStore } from '../../stores/settingsStore.js'
 import { filterSongs, getSongSearchKeyword } from '../../utils/songMetadata.js'
+import { findQueueSongIndex } from '../../utils/libraryMetadata.js'
 import { callPlaylistCache } from '../../utils/playlistCache.js'
 import { cloneDeep } from '../../utils/objectUtils.js'
 import { holdSongToSelect, toggleSongOnRowClick } from '../../utils/songSelectionPress.js'
@@ -76,6 +77,7 @@ export default {
       cancelSelectionPress: null,
       selectionOrigin: null,
       searchQuery: '',
+      showBackToTop: false,
       favoritePlaylistId: null, // 收藏歌单的 ID
       contextMenuVisible: false,
       contextMenuPosition: { x: 0, y: 0 },
@@ -107,9 +109,9 @@ export default {
       return this.isPlaylistView && !!this.musicLibrary && this.appliedPlaylistRevision !== this.playlistRevision
     },
     isPublicPlaylist() { return this.isPlaylistView && this.playlistResource?.source !== 'owned' && this.playlistResource?.source !== 'favorite' },
-    pageTitle() { return this.isPlaylistView ? this.playlistName || '歌单' : '我喜欢的音乐' },
-    currentPlayingHash() {
-      return this.currentSong?.hash || null
+    pageTitle() {
+      if (!this.isPlaylistView || (!this.isPublicPlaylist && this.playlistResource?.isFavorite)) return '我喜欢'
+      return this.playlistName || '歌单'
     },
     // 计算排序后的歌曲列表
     sortedFavoriteList() {
@@ -130,6 +132,9 @@ export default {
     },
     filteredFavoriteList() {
       return filterSongs(this.sortedFavoriteList, this.searchQuery)
+    },
+    currentPlayingIndex() {
+      return findQueueSongIndex(this.filteredFavoriteList, this.currentSong)
     },
     selectedSongs() { return this.selectionMode ? this.filteredFavoriteList.filter(song => this.selectedIndices.includes(song.index)) : [] },
     hasSearchQuery() { return this.searchQuery.trim().length > 0 },
@@ -231,7 +236,10 @@ export default {
     this.loadFavorites()
   },
   activated() {
-    this.$nextTick(() => setListMotionActive(this.$refs?.songList?.$el, true))
+    this.$nextTick(() => {
+      setListMotionActive(this.$refs?.songList?.$el, true)
+      this.updatePlaylistScroll()
+    })
     this.isActive = true
     if (this.loaded && this.requestScope && this.hasCurrentScope(this.requestScope)) this.restoreSortOrder()
     if (this.playlistNeedsRefresh) this.loadFavorites(true)
@@ -254,8 +262,21 @@ export default {
     this.closeContextMenu()
   },
   methods: {
-    isCurrentlyPlaying(song) {
-      return !!song?.hash && this.currentPlayingHash === song.hash
+    updatePlaylistScroll() {
+      if (!this.isActive || this.isDisposed || !this.$el?.isConnected) return
+      this.showBackToTop = this.$el.scrollTop > 600
+    },
+
+    scrollToPlaylistTop(event) {
+      if (!this.isActive || this.isDisposed || !this.$el?.isConnected) return
+      const reducedMotion = this.$el.ownerDocument.defaultView.matchMedia?.('(prefers-reduced-motion: reduce)').matches
+      if (event.detail === 0) this.$refs.playlistHeading?.focus({ preventScroll: true })
+      this.$el.scrollTo({ top: 0, behavior: reducedMotion ? 'instant' : 'smooth' })
+    },
+
+    jumpToCurrentSong(event) {
+      if (!this.isActive || this.isDisposed || this.currentPlayingIndex < 0) return
+      return this.$refs.songList?.scrollToIndex(this.currentPlayingIndex, { focus: event.detail === 0 })
     },
 
     readIdentity() {
@@ -359,10 +380,10 @@ export default {
             playlists = response.data.info || response.data.lists || response.data.list || []
           }
           if (!Array.isArray(playlists)) throw new Error('用户歌单目录格式无效')
-          const favorite = playlists.find(item => {
-            const name = String(item?.name || item?.list_name || '')
-            return name === '我喜欢的音乐' || name.includes('喜欢') || String(item?.list_id) === '3'
-          }) || playlists[0]
+          const nameOf = item => item?.name || item?.list_name
+          const exact = playlists.filter(item => nameOf(item) === '我喜欢')
+          const matches = exact.length ? exact : playlists.filter(item => nameOf(item) === '我喜欢的音乐')
+          const favorite = matches.length === 1 ? matches[0] : null
           if (favorite) {
             playlistId = favorite.global_collection_id ?? favorite.globalCollectionId ?? favorite.id ?? favorite.listid ?? favorite.list_id
             if (playlistId == null || playlistId === '') throw new Error('收藏歌单缺少可用的 ID')
@@ -560,16 +581,13 @@ export default {
     },
     async bindFavoritePlaylist(resource) {
       const scope = this.requestScope
-      const choice = await this.askAppDialog?.({
-        eyebrow: '我的收藏',
-        title: '绑定我喜欢的歌单？',
-        message: `之后的收藏操作会同步到本账号的“${resource.name}”。`,
-        actions: [{ id: 'cancel', label: '取消' }, { id: 'bind', label: '绑定歌单', variant: 'primary' }],
-        defaultAction: 'cancel'
-      })
-      if (choice?.action !== 'bind' || !this.isActive || this.isDisposed || !scope || !this.hasCurrentScope(scope)) return
-      try { await this.musicLibrary.bindFavorites(resource); this.applyCloudFavorites() }
-      catch (error) { this.errorMessage = error.message || '绑定失败，请重试' }
+      if (!this.isActive || this.isDisposed || !scope || !this.hasCurrentScope(scope)) return
+      try {
+        await this.musicLibrary.bindFavorites(resource)
+        if (this.isActive && !this.isDisposed && this.hasCurrentScope(scope)) this.applyCloudFavorites()
+      } catch (error) {
+        if (this.isActive && !this.isDisposed && this.hasCurrentScope(scope)) this.errorMessage = error.message || '绑定失败，请重试'
+      }
     },
     beginSelectionPress(event, song) {
       if (this.selectionMode || event.repeat) return

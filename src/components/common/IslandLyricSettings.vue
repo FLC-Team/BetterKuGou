@@ -58,8 +58,8 @@
           </div>
         </div>
         <div class="island-row">
-          <div><label for="island-font-family">字体</label><p>输入已安装字体的名称；留空使用系统字体，未安装时自动回退。</p></div>
-          <div class="font-controls"><input id="island-font-family" type="text" maxlength="100" :value="preferences.fontFamily" placeholder="系统默认字体" @input="setFontFamily($event.target.value)"><button type="button" class="island-button" @click="setPreference('fontFamily', '')">恢复默认</button></div>
+          <div><label for="island-font-family">字体</label><p>从本机已安装的字体中选择。</p></div>
+          <LocalFontPicker id="island-font-family" :model-value="preferences.fontFamily" @update:model-value="setPreference('fontFamily', $event)" />
         </div>
         <div class="island-row">
           <div><label for="island-font-size">字号</label><p>14–40 像素，整体大小还可在下方调整。</p></div>
@@ -122,6 +122,7 @@
 import { computed, nextTick, onBeforeUnmount, onMounted, ref } from 'vue'
 import { logger } from '../../utils/logger.js'
 import AnimatedSelect from './AnimatedSelect.vue'
+import LocalFontPicker from './LocalFontPicker.vue'
 import AnimatedDetails from './AnimatedDetails.vue'
 import AnimatedSlider from './AnimatedSlider.vue'
 
@@ -195,7 +196,6 @@ function setIdleHideSeconds(input) {
   input.value = seconds
   setPreference('idleHideSeconds', seconds)
 }
-function setFontFamily(value) { setPreference('fontFamily', value.replace(/[\x00-\x1f\x7f-\x9f]/g, '').slice(0, 100)) }
 function setColor(key, value) {
   if (/^#[0-9a-f]{6}$/i.test(value)) setPreference('colors', { ...preferences.value.colors, [key]: value.toLowerCase() })
 }
@@ -308,8 +308,7 @@ input[type="text"], input[type="number"] { min-width: 0; max-width: 250px; paddi
 .island-switch input:checked + span::after { transform: translateX(15px); }
 .island-switch input:focus-visible + span { outline: 2px solid var(--color-primary); outline-offset: 3px; }
 .island-switch input:disabled + span { opacity: .5; }
-.font-controls, .position-controls, .side-controls, .range-controls { display: flex; align-items: center; gap: 10px; }
-.font-controls input { width: 170px; }
+.position-controls, .side-controls, .range-controls { display: flex; align-items: center; gap: 10px; }
 .position-controls label, .side-controls label { display: flex; align-items: center; gap: 8px; }
 .position-controls input { width: 76px; }
 .side-controls .island-select { width: 110px; }
@@ -325,7 +324,7 @@ input[type="text"], input[type="number"] { min-width: 0; max-width: 250px; paddi
 @media (max-width: 1100px) {
   .island-option-grid { grid-template-columns: 1fr; }
   .island-row { flex-wrap: wrap; gap: 14px; }
-  .font-controls, .position-controls, .side-controls { flex-wrap: wrap; }
+  .position-controls, .side-controls { flex-wrap: wrap; }
   .color-controls { grid-template-columns: 1fr; }
 }
 @media (prefers-reduced-motion: reduce) { .idle-hide-seconds, .island-switch span, .island-switch span::after { transition: none; } }

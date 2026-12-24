@@ -13,7 +13,8 @@ function createAudioEffectsIntegration({ app, ipcMain, protocol, utilityProcess,
     workerPath: app.isPackaged ? path.join(process.resourcesPath, 'audio-effects', 'audioEffectsWorker.cjs')
       : path.join(app.getAppPath(), 'electron', 'services', 'audioEffectsWorker.cjs'),
     utilityProcess, logger, persistConfig: audioEffects => setSettings({ audioEffects }),
-    onStatus: state => { const window = getMainWindow(); if (!isQuitting() && window && !window.isDestroyed()) window.webContents.send('audio-effects:status', state) }
+    onStatus: state => { const window = getMainWindow(); if (!isQuitting() && window && !window.isDestroyed()) window.webContents.send('audio-effects:status', state) },
+    onBuiltinSpectrum: frame => { const window = getMainWindow(); if (!isQuitting() && window && !window.isDestroyed()) window.webContents.send('audio-effects:builtin-spectrum', frame) }
   })
   const media = createAudioEffectsMedia({ canCapturePlayback })
   let directorySelection = false, connectionEpoch = 0, lifetimeEpoch = 0
@@ -27,7 +28,8 @@ function createAudioEffectsIntegration({ app, ipcMain, protocol, utilityProcess,
     })
   }
   for (const operation of ['getStatus', 'listPlugins', 'scan', 'cancelScan', 'addPlugin', 'removePlugin', 'movePlugin',
-    'setBypass', 'setEnabled', 'setBufferMs', 'openEditor', 'closeEditor', 'setTempoOverride', 'retry', 'retrySave']) {
+    'setBypass', 'setEnabled', 'setBufferMs', 'openEditor', 'closeEditor', 'setTempoOverride', 'retry', 'retrySave',
+    'setBuiltinParameters', 'setBuiltinSpectrum']) {
     handle(operation, request => service[operation](request))
   }
   handle('chooseDirectory', async (_request, event) => {

@@ -14,8 +14,11 @@
 - `settingsStore.js`：设置默认值、Schema 补全、导入导出、自启协调与串行原子持久化。
 - `backgroundImage.mjs`：管理图片 ID 校验、大小上限和 `bk-background://image/` 资源地址，渲染与主进程共用。
 - `audioEffectsConfig.cjs`：音频效果偏好白名单，限定插件链/搜索目录数量与字段；缓冲限定 64/128/256/512ms，旧设置与非法值回退 128ms，与主设置存储共用规范化入口。
+- `builtinAudioEffects.cjs`：内置 EQ、混响和延迟目录，提供参数范围、出厂预设、私有实例快照校验及频谱数据限制。
+- `audioVisualizerConfig.cjs`、`audioVisualizer.html`：规范化可视化窗口偏好和有界绘图帧，独立透明页面与应用内预览共用 `audioVisualizerPlot.mjs`。可视化主题只接收指定的色值、字体和圆角，不传输样式表。
 - `autoLaunch.js`：封装 Windows/macOS 登录启动设置；不支持的平台返回明确的状态或错误。
-- `logger.js`：主进程日志级别与输出入口，默认 `info`，通过 `BK_LOG_LEVEL` 或 `DEBUG` 开启诊断。
+- `logger.js`：主进程日志入口，规范启动、播放、API、渲染退出及告警错误记录。默认 `info`，`BK_LOG_LEVEL` 或 `DEBUG` 可调整控制台级别。
+- `logJournal.js`：异步写入 `userData/diagnostic-logs/`，有界保留当前和上次会话并生成 UTF-8 导出快照。
 - `loading.html`：启动进度窗口，通过 `loadingAPI` 接收真实进度和状态；阶段文字以可取消的 WAAPI 动效切换，进度和 spinner 独立更新。
 - `desktopLyric.html`：独立透明歌词窗口，通过 `desktopLyricAPI` 接收歌曲、歌词、毫秒时间、真实播放状态、显示设置及错误；显示当前原文与翻译或下一句，提供播放、字号、样式、翻译、锁定、关闭及缩放控件，保留动画反馈与减少动态支持。
 - `islandLyric.html`：贴顶黑色凹口与浮动歌词两种模式；默认左 Logo、中间单行歌词、右封面，支持双行、歌曲信息及左右内容自定义。两种模式默认可双击歌词区域恢复主窗口，关闭双击后大陆模式鼠标避让且穿透。浮动模式通过点击、右键或键盘展开播放控制并支持拖动。固定 `islandLyricAPI` 接收已确认播放快照。逐字/横移从实际音频锚点按播放倍率逐帧插值，单次授权最多 300ms，重复采样不续期；暂停、缓冲、跳转、换曲与重开冻结或重置，只有新推进采样恢复时钟。系统减少动态关闭装饰过渡，保留准确高亮，卸载取消帧和订阅；显示时间不写回播放器。
@@ -27,6 +30,8 @@
 
 桌面歌词按已保存的锁定状态创建，灵动岛按已保存的模式创建。锁定或模式切换需要改变可聚焦性时，`setLyricWindowFocusable` 在 Windows 先隐藏可见的辅助窗，再设置焦点属性并保持任务栏跳过该窗。原显隐策略决定是否用 `showInactive()` 恢复显示。播放会话保存沿用已生效的窗口状态。
 
+Windows 灵动岛服务将真实按下、应用激活变化和失焦合并为一次置顶恢复。`island-lyric:raise` 只接受灵动岛顶层页面，主进程对仍可见的窗口无激活恢复层级，并重新同步光标命中。
+
 - `taskbarLyric.html`：Windows 任务栏紧凑歌词，消费与桌面/灵动岛一致的歌曲、毫秒时间及播放状态；支持单双行、翻译音译、原文位置、对齐、字体缩放、逐字填亮、换句过渡、歌曲信息、封面/Logo 及播放控制。隐藏停止绘制，重开重放暂停快照，内容高度独立计算避免原生尺寸反馈增长。
 - `taskbar-lyric:*` 设置查询及启停仅接受主窗口顶层 frame；播放控制、内容尺寸与 ready 仅接受当前歌词窗口顶层。无通用脚本或 HWND 桥接，尺寸只是有界建议；启用只在设置成功后生效，退出阻止迟到写入重建窗口，关闭等待原生资源释放。主窗口通过 `electronAPI.taskbarLyric` 获取能力、显示器与实际嵌入/回退状态；非 Windows 不创建任务栏窗口。
 
@@ -37,13 +42,16 @@
    系统操作及三个独立歌词窗口的结果统一通过 `app:notice` 交给主窗口 Fue 通知。`app:report-notice` 只接受当前歌词窗口顶层文档，字段白名单为 id/title/message/type，长度分别限定 80/120/2000 字符，拒绝未知类型及额外字段。主窗挂载前最多缓存 20 条，同 id 替换，`renderer:ready` 后排空；错误或警告找回隐藏/最小化主窗，已可见时不抢焦点。
    安装、关闭方式等业务确认经 `electronAPI.appDialog` 交给全屏 `AppDialog`。主进程按随机请求 ID、窗口与顶层文档匹配回执，只接受所列操作和布尔复选框值；主页面重载、崩溃、销毁、开始安装准备或退出时取消待确认请求。
    设置初始化失败或本地 API 端口持续冲突时，通过 `getStartupFailure()` 只挂载 Fue 通知根。渲染进程在后端就绪等待失败时重新读取启动状态。用户关闭或调用 `quitAfterStartupFailure()` 沿既有清理退出。错误界面 15 秒未就绪或页面加载失败时退出，退出清理缓存通知与等待计时器。
+   日志会话先于设置和本地 API 初始化。`electronAPI.logs` 的导出只接受当前主窗顶层应用文档和固定会话选项，主进程先冻结快照，再打开从属主窗口的系统保存框。对话框返回后核对原文档及退出状态，使用同目录临时文件原子发布。应用内部日志目录拒绝作为导出目标。文件写入失败时当前日志仍可从内存导出。
+   当前和上次会话各保留最近至多 5 MiB，上次会话从最后写入起保留 7 天。当前日志平时异步批量追加，达到上限时分批丢弃旧记录。启动时从完整日志行恢复上次会话并清理内部暂存文件，正常退出排空等待写入的记录。快照含版本、平台、架构、时间范围、来源和事件。错误详情限定为类型、错误码、状态、原因和应用内堆栈位置，诊断文件不收录自由文本和数据对象。
    `electronAPI.audioEffects` 提供固定音效操作、状态订阅和一次性 MessagePort 连接；PCM 直达 Utility Process。初始化注册具备 CORS/流式能力的 `bk-audio`，只接受内存中已授予的媒体租约；重载/崩溃/关闭释放租约及音效连接，退出等待原生宿主关闭。原生二进制按当前平台/架构从开发目录或 `resources/audio-effects/` 加载，缺失时明确报告不可用。
+   `audio-visualizer:*` 只接受当前主窗口顶层提供设置、主题及绘图数据。独立可视化窗口通过 `audioVisualizerAPI` 订阅绘图和可见性状态，并以当前顶层窗口身份关闭。播放器清空时推进状态版本，丢弃上一首歌的旧帧。托盘支持打开、关闭、解锁及找回。原生 Wayland 会话提供应用内预览。
 3. 播放器上报歌曲、播放状态、歌词及毫秒时间，主进程更新托盘、Windows 任务栏预览按钮并转发给桌面歌词。
    主窗口播放时关闭后台动画与定时器节流，确保最小化后的交叉淡化和自然续播及时完成；暂停、清空歌曲、重载或崩溃后恢复节流。策略复用已验证的播放器状态通道，不接受其他窗口或子 frame 控制。
    主进程缓存歌曲 `trackId`、歌词、毫秒时间、总时长与播放倍率；窗口 ready/重开时按设置、歌曲、歌词、时间、播放状态顺序重放。时间桥接只转发规范化的 `advancing/playbackRate/discontinuity`，旧快照重放明确禁止推进，收到新音频采样才恢复插值。确认换曲清空旧内容，空歌曲清空快照，同一身份元数据更新保留歌词；带过期身份的歌词与时间上报被拒绝。
    `updateTaskbarButtons()` 用 `setThumbarButtons()` 设置上一首、播放/暂停、下一首，复用 `broadcastPlayerControl()`，不还原或聚焦窗口。图标从开发 `public/taskbar/` 或生产 `dist/taskbar/` 读取并缓存；原生更新失败仅记录警告，下次显示或状态变化重试。
-4. 初始化设置后创建更新服务，传入 `app.getVersion()`、平台架构和 `userData/updates/`；更新服务自行延迟调度，主窗口和本地 API 启动不等待网络任务。开发 Worker 位于 `electron/services/updateWorker.cjs`，打包通过 extraResources 加载 `resources/updater/updateWorker.cjs`。
-5. `performApplicationCleanup()` 复用一个清理 Promise；释放窗口定时器、设置订阅、更新 Worker、快捷键、附属窗口、后端和托盘后，才允许正式退出。
+4. 初始化设置后应用网络策略并创建更新服务。更新服务按需启动 Electron Utility Process，通过 Chromium 网络栈执行检查、下载和校验。主进程对自定义加速源显示地址与用途，只有确认后的配置才交给更新服务。开发入口为 `electron/services/updateWorker.cjs`，打包通过 extraResources 加载 `resources/updater/updateWorker.cjs`。
+5. `performApplicationCleanup()` 复用一个清理 Promise。释放窗口定时器、设置订阅、更新进程、快捷键、附属窗口、后端和托盘后，才允许正式退出。
    主窗口获焦时释放系统级快捷键，让文本框和按钮使用正常键盘操作。失焦后重新注册启用的绑定，向主窗口分派动作。系统全屏通过固定的窗口 IPC 切换。
 6. Windows 打包版非阻塞启动每 PID 安装退出管道。安装器明确请求后，向就绪主窗口发送带随机 requestId 的保存准备通知；仅原顶层 frame 的当前回执可被接收。保存成功并发送管道确认后正常退出，重载、崩溃、断开或超时取消请求，清理时关闭管道。
 7. 初始化独立离线缓存服务，读取已提交的 `download.offlineCachePath`，空值使用 `userData/offline-playlists/`；开发 Worker 位于 services，打包 Worker 从 `resources/playlist-cache/playlistCacheWorker.cjs` 加载。设置成功广播后 configure；退出先等待进行中的目录迁移，再停止 Worker，后台缓存故障不阻断窗口与在线播放。
@@ -55,13 +63,17 @@
 
 ## 设置保障
 
+- `custom.disableDynamicCursor` 默认关闭。preload 读取初值并接收保存成功的偏好广播，在各窗口应用用户优先级的指针规则；通知区的 Shadow DOM 采纳同一根标记。
+
 - `setSettings()` 将整个事务串行执行；合并基于最后成功的缓存，原子落盘成功后才更新缓存和通知订阅者。
 - preload 的 `settingsAPI.patch()` 固定桥接 `settings:patch`，仅接受当前主窗口顶层且退出期间拒绝；主进程事务合并局部编辑。`settingsAPI.set()` 保留整份替换语义。
 - 写入失败保留旧缓存，清理临时文件，后续事务仍可继续；已调整的系统自启状态尝试恢复。
 - `ensureSchema()` 补全默认字段，拒绝任意层级的 `__proto__`、`constructor`、`prototype`。
 - `software.promptBeforeClose` 默认 true，旧配置或非法类型补 true；`minimizeToTray` 保留原布尔字段，非法类型回退 false。关闭询问勾选“不再提示”时以部分事务保存两项，成功后才隐藏或退出，失败留窗并提供重试提示。
 - `playback.restartOnPreviousNearEnd` 默认 false，与渲染侧一致只接受布尔 true 开启末尾上一首重播；旧配置及非法导入值回退 false，沿已有串行设置事务持久化。
+- `fullscreenLyrics` 的轮盘开口、弧度、换句节奏与间距随设置备份。双端 `normalizeFullscreenLyrics()` 校验枚举、数值范围和步长，缺省采用 54°、轻快、120% 间距，保留已保存的有效选择。
 - 损坏 JSON 在回退默认值前备份；设置位于 Electron `userData` 下，不写入项目目录。
+- 导出设置省略本机播放会话、缓存路径及使用统计授权，并拒绝覆盖程序正在使用的设置文件。导入在设置事务中保留本机缓存路径和授权，文件未携带 `session` 时保留最近提交的播放会话，旧备份中明确携带的会话仍可导入。
 - `custom.themePackages` 与其他设置共用持久化；theme IPC 从 `src/themes/themeCatalog.mjs` 共用校验，过滤损坏包，选择主题仅写主题字段。旧 auto 名称兼容为 system，打包包含共享目录与 JSON 清单。
 - `desktopLyrics` 沿同一原子事务保存字号、主题、锁定、`bounds` 及桌面显示/行为/样式偏好；双端 Schema 规范化全部字段，主进程复用 `normalizeDesktopLyrics()` 白名单剥离 bounds 后发送显示快照。全局 `playback.showTranslation` 保留，桌面 `hideTranslation` 仅额外抑制桌面翻译与音译。窗口设置 IPC 校验顶层发送方和枚举/布尔值，返回保存结果，仅成功偏好生效，失败重放已提交快照并显示可重试反馈。
 - `islandLyrics` 双端规范化启用、模式、显示器与位置、双击打开主窗口、Logo/双行/岛内隐藏翻译与音译/歌曲信息、字体/粗体/逐字高亮、三种颜色、透明度、缩放及隐藏策略；默认禁用、mainland、跟随主屏、单行、左 Logo/右封面。双击默认开启，未播放自动隐藏延时默认 20 秒并限定为 0–3600 整秒。字号限定 14–40，缩放 .5–2，整体不透明度 .2–1，背景不透明度 0–1，位置仅保留有限整数，字体及颜色严格过滤。

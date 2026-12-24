@@ -16,6 +16,11 @@ function exitIfOwnerIsGone() {
 if (managed) {
   exitIfOwnerIsGone();
   setInterval(exitIfOwnerIsGone, 250).unref();
+  const { configureManagedProxy } = require('./util/runtime');
+  if (Object.hasOwn(process.env, 'BK_BACKEND_PROXY')) configureManagedProxy(process.env.BK_BACKEND_PROXY);
+  parentPort.on('message', ({ data }) => {
+    if (data?.type === 'networkProxy' && typeof data.server === 'string') configureManagedProxy(data.server, data.modules);
+  });
 } else {
   require('./util/runtime').applyCliOverrides();
 }
@@ -24,6 +29,7 @@ if (managed) {
 require('./server').startService({
   retryBind: managed,
   onBindConflict: managed ? () => parentPort.postMessage('backend:waiting-for-port') : undefined,
+  onDiagnostic: managed ? (event) => parentPort.postMessage(event) : undefined,
 })
   .then(() => { if (managed) parentPort.postMessage('backend:listening'); })
   .catch((error) => {

@@ -30,6 +30,7 @@ class BkAudioEffectsProcessor extends AudioWorkletProcessor {
     this.delayFadeFrames = Math.ceil(sampleRate * 0.02)
     this.latencyFade = 0
     this.enabled = false
+    this.pendingDisable = null
     this.playing = false
     this.draining = false
     this.drainUntil = 0
@@ -40,6 +41,10 @@ class BkAudioEffectsProcessor extends AudioWorkletProcessor {
     this.wetMix = 0
     this.wasWet = false
     this.lastOutput = new Float32Array(2)
+    this.transportFadeFrames = Math.ceil(sampleRate * 0.005)
+    this.transportFade = 0
+    this.transportAnchor = new Float32Array(2)
+    this.outputPaused = false
     this.fallbackCorrection = new Float32Array(2)
     this.correctionMix = 0
     this.smoothOutput = false
@@ -89,6 +94,8 @@ class BkAudioEffectsProcessor extends AudioWorkletProcessor {
     this.correctionMix = 0
     this.smoothOutput = false
     this.lastOutput.fill(0)
+    this.transportFade = 0
+    this.outputPaused = false
     this.latencyFade = 0
     this.reportAt = 0
     this.statusReportAt = 0
@@ -162,6 +169,17 @@ class BkAudioEffectsProcessor extends AudioWorkletProcessor {
     this.report(true)
   }
 
+  /** When bypassing effects, retain delayed output until the native dry path has faded in. */
+  applyEnabled(message, position = message.position) {
+    this.pendingDisable = null
+    if (Number.isSafeInteger(message.epoch)) this.presentationEpoch = Math.max(this.presentationEpoch, message.epoch)
+    if (this.enabled !== (message.value === true)) {
+      this.enabled = message.value === true
+      this.reset(position ?? this.trackPosition)
+      this.port.postMessage({ type: 'status', enabled: this.enabled, latencySamples: this.enabled ? this.bridgeFrames + this.latency : 0 })
+    }
+  }
+
   control(message) {
     if (!message || this.disposed) return
     if (message.type === 'connect') {
@@ -187,24 +205,24 @@ class BkAudioEffectsProcessor extends AudioWorkletProcessor {
       this.sendHost({ type: 'transport', playing: this.playing, generation: this.generation,
         position: this.trackPosition + Math.max(0, this.frame - this.trackFrame) / sampleRate })
     } else if (message.type === 'enabled') {
-      this.presentationEpoch = Number.isSafeInteger(message.epoch) ? message.epoch : this.presentationEpoch
-      if (this.enabled !== (message.value === true)) {
-        this.enabled = message.value === true
-        this.reset(message.position ?? this.trackPosition)
-        this.port.postMessage({ type: 'status', enabled: this.enabled, latencySamples: this.enabled ? this.bridgeFrames + this.latency : 0 })
-      }
+      if (message.value === false && message.effectiveAt > currentTime) this.pendingDisable = message
+      else this.applyEnabled(message)
     } else if (message.type === 'track') {
       if (message.changed || message.trackId !== this.trackId) {
         this.trackId = message.trackId || ''
         this.trackToken = Number.isSafeInteger(message.token) ? message.token : this.trackToken + 1
         this.trackFrame = this.frame
         this.trackPosition = Math.max(0, Number(message.position) || 0)
-        // Input identity changes immediately for the host/BPM tap. Presentation
-        // identity changes only when these samples reach the output of the delay.
-        const marker = { frame: this.frame, position: this.trackPosition, trackId: this.trackId, token: this.trackToken }
-        if (!this.presentedMarker || (!this.presentedMarker.trackId && !this.presentationMarkers.length)) this.presentedMarker = marker
-        else if (this.presentationMarkers.at(-1)?.frame === marker.frame) this.presentationMarkers[this.presentationMarkers.length - 1] = marker
-        else this.presentationMarkers.push(marker)
+        if (message.resetBufferedAudio) {
+          if (Number.isSafeInteger(message.epoch)) this.presentationEpoch = message.epoch
+          this.reset(this.trackPosition)
+        } else {
+          // Presentation identity changes when these samples reach the output of the delay.
+          const marker = { frame: this.frame, position: this.trackPosition, trackId: this.trackId, token: this.trackToken }
+          if (!this.presentedMarker || (!this.presentedMarker.trackId && !this.presentationMarkers.length)) this.presentedMarker = marker
+          else if (this.presentationMarkers.at(-1)?.frame === marker.frame) this.presentationMarkers[this.presentationMarkers.length - 1] = marker
+          else this.presentationMarkers.push(marker)
+        }
         this.analysisOffset = 0
         this.draining = false
         this.drainEndPosition = null
@@ -347,15 +365,47 @@ class BkAudioEffectsProcessor extends AudioWorkletProcessor {
     }
   }
 
+  transportFadeGain() {
+    const fraction = this.transportFade-- / this.transportFadeFrames
+    return fraction * fraction * (3 - 2 * fraction)
+  }
+
+  /** Release the last audible sample over a few milliseconds without consuming queued plugin audio. */
+  renderPaused(output) {
+    for (const channel of output) channel.fill(0)
+    if (!this.enabled) return
+    if (!this.outputPaused) {
+      this.outputPaused = true
+      this.transportAnchor.set(this.lastOutput)
+      this.transportFade = this.transportFadeFrames
+    }
+    for (let offset = 0; offset < output[0].length && this.transportFade; offset++) {
+      const gain = this.transportFadeGain()
+      this.lastOutput[0] = output[0][offset] = this.transportAnchor[0] * gain
+      this.lastOutput[1] = this.transportAnchor[1] * gain
+      if (output[1]) output[1][offset] = this.lastOutput[1]
+    }
+    if (!this.transportFade) this.lastOutput.fill(0)
+  }
+
   process(inputs, outputs) {
     const output = outputs[0]
     if (this.disposed || !output?.length) return false
+    if (this.pendingDisable && currentTime >= this.pendingDisable.effectiveAt) {
+      const position = this.trackPosition + Math.max(0, this.frame - this.trackFrame) / sampleRate
+      this.applyEnabled(this.pendingDisable, position)
+    }
     const input = inputs[0] || []
     const analysisInput = inputs[1] || []
     const frames = output[0].length
     if (!this.playing && !this.draining) {
-      for (const channel of output) channel.fill(0)
+      this.renderPaused(output)
       return true
+    }
+    if (this.outputPaused) {
+      this.outputPaused = false
+      this.transportAnchor.set(this.lastOutput)
+      this.transportFade = this.transportFadeFrames
     }
     for (let offset = 0; offset < frames; offset++) {
       if (this.presentationMarkers[0]?.frame <= this.frame - (this.enabled ? this.audibleDelay() : 0)) {
@@ -363,6 +413,9 @@ class BkAudioEffectsProcessor extends AudioWorkletProcessor {
       }
       if (this.draining && this.frame >= this.drainUntil) {
         this.draining = false
+        this.outputPaused = true
+        this.transportFade = 0
+        this.lastOutput.fill(0)
         this.report(true, currentTime + offset / sampleRate)
       }
       if (!this.playing && !this.draining) {
@@ -450,8 +503,15 @@ class BkAudioEffectsProcessor extends AudioWorkletProcessor {
       dryRight += this.fallbackCorrection[1] * this.correctionMix
       this.correctionMix = Math.max(0, this.correctionMix - step)
       const mix = hasWet ? this.wetMix : 0
-      output[0][offset] = dryLeft * (1 - mix) + (hasWet ? slot.pcm[wetRead] : 0) * mix
-      if (output[1]) output[1][offset] = dryRight * (1 - mix) + (hasWet ? slot.pcm[wetRead + this.blockFrames] : 0) * mix
+      let leftOutput = dryLeft * (1 - mix) + (hasWet ? slot.pcm[wetRead] : 0) * mix
+      let rightOutput = dryRight * (1 - mix) + (hasWet ? slot.pcm[wetRead + this.blockFrames] : 0) * mix
+      if (this.transportFade) {
+        const gain = this.transportFadeGain()
+        leftOutput += (this.transportAnchor[0] - leftOutput) * gain
+        rightOutput += (this.transportAnchor[1] - rightOutput) * gain
+      }
+      output[0][offset] = leftOutput
+      if (output[1]) output[1][offset] = rightOutput
       this.lastOutput[0] = output[0][offset]
       this.lastOutput[1] = output[1]?.[offset] ?? output[0][offset]
       this.frame++

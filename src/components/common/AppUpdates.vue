@@ -66,7 +66,18 @@
       </div>
     </fieldset>
     <p class="updates-footnote">安装由你手动发起，不会自动退出应用。</p>
-    <details class="updates-routing"><summary>更新来源</summary><p>优先通过 git.tangbai.cc 获取更新，失败后尝试 GitHub 原站。安装包的校验信息由 GitHub 提供。</p></details>
+    <details class="updates-routing"><summary>更新来源</summary>
+      <p>优先从 GitHub 获取更新。服务不可达、下载失败或持续低速时，使用{{ mirror.enabled ? '已确认的自定义加速源' : ' git.tangbai.cc' }}。</p>
+      <div v-if="updateAPI?.configureMirror" class="update-mirror">
+        <label for="custom-update-mirror">自定义国内加速源</label>
+        <input id="custom-update-mirror" v-model.trim="mirrorDraft" type="url" placeholder="https://mirror.example.org/" maxlength="2048" :disabled="!!actionPending" spellcheck="false">
+        <p>填写能接收完整 GitHub 链接的 HTTPS 地址前缀。启用或换源时需确认服务器可信。</p>
+        <div class="updates-actions">
+          <button type="button" class="update-button" :disabled="!mirrorDraft || !!actionPending || (mirror.enabled && mirrorDraft === mirror.url)" @click="configureMirror(true)">{{ mirror.enabled ? '确认并更换' : '启用自定义加速源' }}</button>
+          <button v-if="mirror.enabled" type="button" class="updates-link" :disabled="!!actionPending" @click="configureMirror(false)">停用自定义加速源</button>
+        </div>
+      </div>
+    </details>
   </section>
 </template>
 
@@ -86,6 +97,9 @@ const updateAPI = window.electronAPI?.updates
 const available = Boolean(updateAPI?.getState && updateAPI?.onState)
 const state = ref({ revision: -1, status: 'idle', currentVersion: packageInfo.version, channel: 'stable', release: null, downloaded: null, error: null })
 const preferences = computed(() => ({ autoCheck: true, autoDownload: false, channel: 'stable', ...props.modelValue }))
+const mirror = computed(() => preferences.value.mirror || { url: '', enabled: false })
+const mirrorDraft = ref(mirror.value.url)
+watch(() => mirror.value.url, value => { mirrorDraft.value = value })
 const channelOptions = [{ value: 'stable', label: '正式版' }, { value: 'beta', label: '测试版' }]
 const actionPending = ref('')
 const cancelPending = ref(false)
@@ -131,6 +145,9 @@ const statusTitle = computed(() => state.value.release ? `v${state.value.release
 })[state.value.status] || '应用更新')
 const sourceLabel = computed(() => {
   const source = state.value.status === 'downloading' ? state.value.progress?.source : state.value.source
+  if (source === 'custom-mirror') {
+    try { return `来源：${new URL(mirror.value.url).hostname}` } catch { return '来源：自定义加速源' }
+  }
   return ['proxy', 'mirror'].includes(source) ? '来源：git.tangbai.cc'
     : source === 'github' ? '来源：GitHub 原站' : source === 'cache' ? '来源：已验证缓存' : ''
 })
@@ -227,6 +244,7 @@ async function runAction(method, args = [], { save = true, successMessage = '' }
 const checkForUpdates = () => runAction('check')
 const downloadUpdate = () => selectedAsset.value ? runAction('download', [selectedAsset.value.id]) : false
 const cancelUpdate = () => runAction('cancel', [], { save: false })
+const configureMirror = enabled => runAction('configureMirror', [{ url: enabled ? mirrorDraft.value : mirror.value.url, enabled }])
 const revealDownload = () => runAction('revealDownloadedFile', [], { successMessage: '已在文件夹中显示更新包。' })
 const installUpdate = () => canInstall.value ? runAction('requestInstall', [], { successMessage: '安装包已打开，请按系统提示继续。' }) : false
 

@@ -1,5 +1,5 @@
 // preload.js
-const { contextBridge, ipcRenderer } = require('electron')
+const { contextBridge, ipcRenderer, webFrame } = require('electron')
 
 /** 仅订阅白名单频道，隐藏 Electron event 并返回成对的解绑函数。 */
 function subscribe(channel, callback) {
@@ -7,6 +7,33 @@ function subscribe(channel, callback) {
   const listener = (_event, ...args) => callback(...args)
   ipcRenderer.on(channel, listener)
   return () => ipcRenderer.removeListener(channel, listener)
+}
+
+/** Apply the same pointer policy in the main window and independent overlays. */
+if (typeof document !== 'undefined' && webFrame && process.isMainFrame) {
+  const cursorAttribute = 'data-bk-default-cursor'
+  let enabled = false
+  let receivedUpdate = false
+  const update = settings => {
+    enabled = settings?.custom?.disableDynamicCursor === true
+    document.documentElement?.toggleAttribute(cursorAttribute, enabled)
+  }
+  subscribe('settings:updated', settings => {
+    receivedUpdate = true
+    update(settings)
+  })
+  window.addEventListener('DOMContentLoaded', () => {
+    // User-origin priority keeps a theme's author CSS from restoring a component cursor.
+    webFrame.insertCSS(`html[${cursorAttribute}], html[${cursorAttribute}] *,
+      html[${cursorAttribute}] *::before, html[${cursorAttribute}] *::after { cursor: default !important; }`,
+    { cssOrigin: 'user' })
+    document.documentElement.toggleAttribute(cursorAttribute, enabled)
+  }, { once: true })
+  ipcRenderer.invoke('settings:get').then(settings => {
+    if (!receivedUpdate) update(settings)
+  }).catch(() => {
+    // The startup window may load before settings; the default is retained until a broadcast.
+  })
 }
 
 const electronAPI = {
@@ -25,6 +52,8 @@ const electronAPI = {
     removePlugin: id => ipcRenderer.invoke('audio-effects:removePlugin', id),
     movePlugin: request => ipcRenderer.invoke('audio-effects:movePlugin', request),
     setBypass: request => ipcRenderer.invoke('audio-effects:setBypass', request),
+    setBuiltinParameters: request => ipcRenderer.invoke('audio-effects:setBuiltinParameters', request),
+    setBuiltinSpectrum: instanceId => ipcRenderer.invoke('audio-effects:setBuiltinSpectrum', instanceId),
     setEnabled: enabled => ipcRenderer.invoke('audio-effects:setEnabled', enabled),
     setBufferMs: bufferMs => ipcRenderer.invoke('audio-effects:setBufferMs', bufferMs),
     openEditor: request => ipcRenderer.invoke('audio-effects:openEditor', request),
@@ -35,7 +64,26 @@ const electronAPI = {
     acquireMedia: request => ipcRenderer.invoke('audio-effects:acquireMedia', request),
     releaseMedia: id => ipcRenderer.invoke('audio-effects:releaseMedia', id),
     connectAudio: id => ipcRenderer.invoke('audio-effects:connectAudio', id),
-    onStatus: callback => subscribe('audio-effects:status', callback)
+    onStatus: callback => subscribe('audio-effects:status', callback),
+    onBuiltinSpectrum: callback => subscribe('audio-effects:builtin-spectrum', callback)
+  },
+  audioVisualizer: {
+    getState: () => ipcRenderer.invoke('audio-visualizer:get-state'),
+    setPreferences: patch => ipcRenderer.invoke('audio-visualizer:set-preferences', patch),
+    show: () => ipcRenderer.invoke('audio-visualizer:show'),
+    hide: () => ipcRenderer.invoke('audio-visualizer:hide'),
+    resetPosition: () => ipcRenderer.invoke('audio-visualizer:reset-position'),
+    setPreviewActive: active => ipcRenderer.send('audio-visualizer:preview', active),
+    publishTheme: theme => ipcRenderer.send('audio-visualizer:theme', theme),
+    publishFrame: frame => ipcRenderer.send('audio-visualizer:frame', frame),
+    onState: callback => subscribe('audio-visualizer:state', callback),
+    onFrame: callback => subscribe('audio-visualizer:frame', callback)
+  },
+  audioOutput: {
+    listDevices: () => ipcRenderer.invoke('audio-output:listDevices'),
+    connectExclusive: request => ipcRenderer.invoke('audio-output:connectExclusive', request),
+    releaseExclusive: connectionId => ipcRenderer.invoke('audio-output:releaseExclusive', connectionId),
+    onFailure: callback => subscribe('audio-output:failure', callback)
   },
   waitForBackend: () => ipcRenderer.invoke('backend:ready'),
   notifyReady: () => ipcRenderer.send('renderer:ready'),
@@ -113,11 +161,16 @@ const electronAPI = {
   },
 
   // 更新任务只接受已检查出的资产 ID；安装始终经过主窗口确认。
+  networkProxy: {
+    getState: () => ipcRenderer.invoke('network-proxy:get-state'),
+    refresh: (testServer = false) => ipcRenderer.invoke('network-proxy:refresh', testServer)
+  },
   updates: {
     getState: () => ipcRenderer.invoke('updates:get-state'),
     check: () => ipcRenderer.invoke('updates:check'),
     download: (assetId) => ipcRenderer.invoke('updates:download', assetId),
     cancel: () => ipcRenderer.invoke('updates:cancel'),
+    configureMirror: (request) => ipcRenderer.invoke('updates:configure-mirror', request),
     revealDownloadedFile: () => ipcRenderer.invoke('updates:reveal'),
     requestInstall: () => ipcRenderer.invoke('updates:install'),
     onState: (callback) => subscribe('updates:state', callback),
@@ -224,18 +277,12 @@ const electronAPI = {
 
   // 日志 API
   initLogger: () => ipcRenderer.invoke('logger:init'),
-  writeLog: (level, message, data) => {
-    // 支持多种调用方式
-    if (typeof level === 'object' && level !== null) {
-      // writeLog({ level, message, data })
-      return ipcRenderer.invoke('logger:write', level)
-    } else if (typeof level === 'string' && typeof message === 'string') {
-      // writeLog('info', 'message', data)
-      return ipcRenderer.invoke('logger:write', { level, message, data })
-    } else {
-      // writeLog('message only')
-      return ipcRenderer.invoke('logger:write', { message: level })
-    }
+  writeLog: entry => ipcRenderer.invoke('logger:write', entry),
+  logs: {
+    getStatus: () => ipcRenderer.invoke('logger:status'),
+    export: scope => scope === 'current' || scope === 'previous'
+      ? ipcRenderer.invoke('logger:export', scope)
+      : { status: 'unavailable' }
   },
 
   // 配置 API
@@ -261,6 +308,13 @@ ipcRenderer.on('audio-effects:port', (event, data) => {
   const port = event.ports?.[0]
   if (!port || typeof data?.connectionId !== 'string') { port?.close(); return }
   window.postMessage({ type: 'bk-audio-effects-port', connectionId: data.connectionId }, '*', [port])
+})
+
+ipcRenderer.on('audio-output:port', (event, data) => {
+  const port = event.ports?.[0]
+  if (!port) return
+  if (typeof data?.connectionId !== 'string') { port.close(); return }
+  window.postMessage({ type: 'bk-audio-output-port', connectionId: data.connectionId }, '*', [port])
 })
 
 const settingsAPI = {
@@ -325,6 +379,13 @@ contextBridge.exposeInMainWorld('desktopLyricAPI', {
   close: () => ipcRenderer.send('desktop-lyric:close')
 })
 
+contextBridge.exposeInMainWorld('audioVisualizerAPI', {
+  getState: () => ipcRenderer.invoke('audio-visualizer:get-state'),
+  hide: () => ipcRenderer.invoke('audio-visualizer:hide'),
+  onState: callback => subscribe('audio-visualizer:state', callback),
+  onFrame: callback => subscribe('audio-visualizer:frame', callback)
+})
+
 contextBridge.exposeInMainWorld('taskbarLyricAPI', {
   reportNotice: payload => ipcRenderer.send('app:report-notice', payload),
   onSongUpdate: callback => subscribe('taskbar-lyric:song-update', callback),
@@ -348,6 +409,7 @@ contextBridge.exposeInMainWorld('taskbarLyricAPI', {
 contextBridge.exposeInMainWorld('islandLyricAPI', {
   reportNotice: payload => ipcRenderer.send('app:report-notice', payload),
   openMainWindow: () => ipcRenderer.send('island-lyric:open-main'),
+  requestRaise: () => { if (process.platform === 'win32') ipcRenderer.send('island-lyric:raise') },
   beginDrag: () => ipcRenderer.invoke('island-lyric:begin-drag'),
   drag: () => ipcRenderer.send('island-lyric:drag'),
   endDrag: () => ipcRenderer.invoke('island-lyric:end-drag'),
