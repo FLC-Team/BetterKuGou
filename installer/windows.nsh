@@ -81,6 +81,8 @@ FunctionEnd
 !macroend
 !else
 
+VIAddVersionKey /LANG=1033 "BKQuickUpdate" "BKQuickUpdateV1"
+
 !define MUI_CUSTOMFUNCTION_GUIINIT BKGuiInit
 !define MUI_CUSTOMFUNCTION_ABORT BKUserAbort
 
@@ -143,6 +145,12 @@ Var BKWidth
 Var BKHeight
 Var BKBusy
 Var BKConfirmed
+Var BKQuickMode
+Var BKQuickId
+Var BKQuickPid
+Var BKQuickRestart
+Var BKQuickHandle
+Var BKQuickPayload
 Var BKExistingPath
 Var BKOldVersion
 Var BKAction
@@ -225,6 +233,10 @@ Var BKParseValid
 Var BKParseHadPre
 
 !macro customInit
+  ; Do not inherit quick-update inputs in an ordinary installation.
+  System::Call 'kernel32::SetEnvironmentVariableW(w "BK_QUICK_MANIFEST", p 0)'
+  System::Call 'kernel32::SetEnvironmentVariableW(w "BK_QUICK_PAYLOAD", p 0)'
+  Call BKQuickParse
   StrCpy $BKBusy 0
   StrCpy $BKConfirmed 0
   StrCpy $BKDone 0
@@ -246,6 +258,10 @@ Var BKParseHadPre
     StrCpy $BKConflict 1
   ${EndIf}
   ${If} $BKConflict == 1
+    ${If} $BKQuickMode != ""
+      SetErrorLevel 11
+      Quit
+    ${EndIf}
     MessageBox MB_OK|MB_ICONSTOP "检测到当前用户版和所有用户版同时存在。为避免覆盖错误的安装，请先从 Windows 设置中卸载不需要的一份，再重新运行安装包。用户设置与播放记录无需删除。" /SD IDOK
     SetErrorLevel 2
     Quit
@@ -284,6 +300,9 @@ Var BKParseHadPre
   ${EndIf}
   !insertmacro BKEmbedFileHelper
   InitPluginsDir
+  ${If} $BKQuickMode != ""
+    Call BKQuickInit
+  ${EndIf}
   File /oname=$PLUGINSDIR\bk-license.txt "${PROJECT_DIR}\LICENSE"
   File /oname=$PLUGINSDIR\bk-notes.txt "${PROJECT_DIR}\updata_log.md"
   File /oname=$PLUGINSDIR\bk-logo-light.bmp "${PROJECT_DIR}\installer\assets\logo-light.bmp"
@@ -315,6 +334,7 @@ Var BKParseHadPre
       !insertmacro UAC_RunElevated
       ${If} $0 == 0
       ${AndIf} $1 == 1
+        SetErrorLevel $2
         Quit
       ${EndIf}
       ShowWindow $HWNDPARENT ${SW_SHOW}
@@ -350,6 +370,7 @@ Var BKParseHadPre
 !macro customHeader
   !include "${PROJECT_DIR}\installer\windows-architecture.nsh"
   !include "${PROJECT_DIR}\installer\install-mode.nsh"
+  !include "${PROJECT_DIR}\installer\windows-quick-update.nsh"
   !include "${PROJECT_DIR}\installer\windows-functions.nsh"
 !macroend
 

@@ -127,6 +127,48 @@ test('export uses a fixed snapshot and rejects arbitrary text, paths and credent
   }
 })
 
+test('GPU and renderer fault diagnostics keep process codes and local frames without raw messages', async t => {
+  const { directory, metadata } = await journalFixture(t)
+  await mainLogger.startSession(directory, metadata)
+  try {
+    mainLogger.diagnostic('main', 'warn', 'main', 'gpu.exited', { reason: 'crashed', exitCode: -3, name: 'private' })
+    for (const event of ['vue.error', 'window.error', 'promise.rejected', 'gpu.exited']) {
+      mainLogger.writeRenderer({ type: 'error', module: 'main', event, fields: {
+        error: { name: 'TypeError', message: 'private', stack: 'private\n    at /assets/index.js:2:3' }
+      } })
+    }
+    const snapshot = mainLogger.snapshot('current')
+    assert.deepEqual(snapshot.records.map(row => row.event), ['gpu.exited', 'vue.error', 'window.error', 'promise.rejected'])
+    assert.deepEqual(snapshot.records[0].fields, { reason: 'crashed', exitCode: -3 })
+    assert.deepEqual(snapshot.records[1].fields.error, { name: 'TypeError', stack: ['assets/index.js:2:3'] })
+    assert.doesNotMatch(formatLogSnapshot(snapshot), /private/)
+  } finally {
+    await mainLogger.stopSession()
+  }
+})
+
+test('auth diagnostics reject malformed input and persist only anonymous check results', async t => {
+  const { directory, metadata } = await journalFixture(t)
+  await mainLogger.startSession(directory, metadata)
+  try {
+    const fields = { route: '/song/url', code: 20028, source: 'cache', deviceChanged: false, result: 'challenge' }
+    const record = payload => mainLogger.diagnostic('backend', 'warn', 'kugou-api', 'auth.check', payload)
+    record({ ...fields, token: 'private-token', dfid: 'private-device', userId: 'private-user', cookie: 'private-cookie',
+      error: { code: 'EACCES', message: 'private-message' }, elapsedMs: 123, status: 502 })
+    for (const invalid of [{ route: '/song/url?token=private-query' }, { route: '/user/12345678' },
+      { source: 'online' }, { result: 'private-result' }, { code: 'ERR_NETWORK' }, { deviceChanged: 'private-device' }]) {
+      record({ ...fields, ...invalid })
+    }
+    mainLogger.writeRenderer({ type: 'warn', module: 'MusicPlayer', event: 'auth.check', fields })
+    const snapshot = mainLogger.snapshot('current')
+    assert.deepEqual(snapshot.records.map(entry => entry.fields), [fields])
+    assert.doesNotMatch(formatLogSnapshot(snapshot), /private-|EACCES/)
+  } finally {
+    await mainLogger.stopSession()
+  }
+  assert.doesNotMatch(await files.readFile(path.join(directory, 'current.jsonl'), 'utf8'), /private-|EACCES/)
+})
+
 test('the journal rotates within the byte limit and recovers complete records after restart', async t => {
   const { directory, journal, event } = await journalFixture(t)
   const maxBytes = 1800

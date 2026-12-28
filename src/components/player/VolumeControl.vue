@@ -1,11 +1,10 @@
 <template>
   <div ref="control" class="volume-control" :class="{ 'volume-control-lyric': variant === 'lyric' }"
        @contextmenu.prevent.stop="openEditor">
-    <button ref="muteButton" type="button" class="volume-button" :class="{ 'is-adjusting': volumePress?.held }"
-            @click="handleMuteClick" @pointerdown="beginVolumePress" @lostpointercapture="finishVolumePress"
-            @pointerleave="leaveVolumePress"
+    <button type="button" class="volume-button" :class="{ 'is-adjusting': adjusting }"
+            @click="handleMuteClick" @pointerdown="beginVolumePress"
             :aria-label="muted ? '取消静音' : '静音'" :aria-pressed="muted"
-            :title="`${muted ? '取消静音' : '静音'}；长按后上下拖动调节音量；右键输入音量`">
+            :title="`${muted ? '取消静音' : '静音'}；按住上下拖动，慢拖微调，快拖大幅调节；右键输入音量`">
       <svg class="volume-icon" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
         <path class="volume-speaker" d="M3 9h4l5-4v14l-5-4H3Z" />
         <path class="volume-wave" :class="{ 'is-visible': iconLevel >= 1 }" d="M14.5 9a5 5 0 0 1 0 6" />
@@ -45,10 +44,7 @@
 <script>
 import contextMenuManager from '../../utils/contextMenuManager.js'
 import AnimatedSlider from '../common/AnimatedSlider.vue'
-
-const volumeHoldMs = 350
-const volumeHoldTolerance = 8
-const volumePerPixel = 0.5
+import { createVolumeGesture, parseVolumeInput, volumeIconLevel } from '../../../electron/volumeControl.mjs'
 
 export default {
   name: 'VolumeControl',
@@ -63,88 +59,36 @@ export default {
   data() {
     return { editorOpen: false,
       draft: '', error: '', position: { x: 0, y: 0 }, disposed: false,
-      volumePress: null, suppressVolumeClick: false }
+      adjusting: false,
+      gesture: createVolumeGesture({
+        getVolume: () => this.volume,
+        onChange: value => this.$emit('change', value),
+        onDragStart: () => { this.adjusting = true; this.closeEditor() },
+        onEnd: () => { this.adjusting = false }
+      }) }
   },
   computed: {
     muted() { return this.isMuted || this.volume === 0 },
-    iconLevel() { return this.muted ? 0 : this.volume <= 30 ? 1 : this.volume <= 60 ? 2 : 3 }
+    iconLevel() { return volumeIconLevel(this.volume, this.muted) }
   },
   watch: {
     active(value) {
       if (value) return
-      this.cancelVolumePress()
+      this.gesture.cancel()
       this.closeEditor()
     }
   },
   beforeUnmount() {
     this.disposed = true
-    this.cancelVolumePress()
+    this.gesture.cancel()
     this.closeEditor()
   },
   methods: {
-    /** Keep the normal button click unless a held mouse press becomes a volume adjustment. */
     beginVolumePress(event) {
-      if (!this.active || this.disposed || event.pointerType !== 'mouse' || event.button !== 0 || !event.isPrimary) return
-      this.cancelVolumePress()
-      this.suppressVolumeClick = false
-      this.volumePress = { id: event.pointerId, startX: event.clientX, startY: event.clientY, y: event.clientY, held: false }
-      const press = this.volumePress
-      press.timer = setTimeout(() => {
-        const button = this.$refs.muteButton
-        if (!button?.isConnected) { this.cancelVolumePress(); return }
-        try { button.setPointerCapture(press.id) } catch (error) {
-          if (error?.name !== 'NotFoundError') throw error
-          this.cancelVolumePress()
-          return
-        }
-        press.held = true
-        press.level = this.volume
-        press.lastValue = Math.round(this.volume)
-        this.suppressVolumeClick = true
-        this.closeEditor()
-      }, volumeHoldMs)
-      window.addEventListener('blur', this.cancelVolumePress)
-      window.addEventListener('pointermove', this.moveVolumePress, true)
-      window.addEventListener('pointerup', this.finishVolumePress, true)
-      window.addEventListener('pointercancel', this.finishVolumePress, true)
-    },
-    moveVolumePress(event) {
-      const press = this.volumePress
-      if (!press || press.id !== event.pointerId) return
-      if ((event.buttons & 1) === 0) { this.cancelVolumePress(); return }
-      const previousY = press.y
-      press.y = event.clientY
-      if (!press.held) {
-        if (Math.hypot(event.clientX - press.startX, event.clientY - press.startY) > volumeHoldTolerance) this.cancelVolumePress()
-        return
-      }
-      press.level = Math.max(0, Math.min(100, press.level + (previousY - press.y) * volumePerPixel))
-      const value = Math.round(press.level)
-      if (value === press.lastValue) return
-      press.lastValue = value
-      this.$emit('change', value)
-    },
-    finishVolumePress(event) { if (this.volumePress?.id === event.pointerId) this.cancelVolumePress() },
-    leaveVolumePress(event) { if (!this.volumePress?.held) this.finishVolumePress(event) },
-    cancelVolumePress() {
-      const press = this.volumePress
-      if (!press) return
-      this.volumePress = null
-      clearTimeout(press.timer)
-      window.removeEventListener('blur', this.cancelVolumePress)
-      window.removeEventListener('pointermove', this.moveVolumePress, true)
-      window.removeEventListener('pointerup', this.finishVolumePress, true)
-      window.removeEventListener('pointercancel', this.finishVolumePress, true)
-      const button = this.$refs.muteButton
-      if (button?.hasPointerCapture(press.id)) button.releasePointerCapture(press.id)
+      if (this.active && !this.disposed) this.gesture.begin(event)
     },
     handleMuteClick(event) {
-      if (!this.active || this.disposed) return
-      if (this.suppressVolumeClick && event.detail > 0) {
-        this.suppressVolumeClick = false
-        return
-      }
-      this.$emit('toggle-mute')
+      if (this.active && !this.disposed && this.gesture.shouldToggle(event)) this.$emit('toggle-mute')
     },
     /** 在两处播放界面共用菜单互斥及草稿；确认之前不改变真实音量。 */
     async openEditor() {
@@ -180,8 +124,8 @@ export default {
     /** 拒绝空值、非整数及越界数值，避免输入过程误把音量设成零或最大值。 */
     commitVolume() {
       if (!this.editorOpen || !this.active || this.disposed) return
-      const value = Number(this.draft)
-      if (!String(this.draft).trim() || !Number.isInteger(value) || value < 0 || value > 100) {
+      const value = parseVolumeInput(this.draft)
+      if (value === null) {
         this.error = '请输入 0–100 之间的整数'
         this.$refs.numberInput?.focus()
         return

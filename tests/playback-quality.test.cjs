@@ -94,6 +94,29 @@ test('song detail and URL pass optional abort signals through the Axios adapter 
   assert.equal(selectedUrl.searchParams.has('signal'), false)
 })
 
+test('preload uses one captured credential pair and rejects account changes before dispatch', async () => {
+  const values = new Map([['kugou_token', 'placeholder;one'], ['kugou_userid', '42']])
+  const requests = []
+  const { apiClient, getSongDetail, getSongUrl, getAlbumSongs } = loadModule('src/api/music.js', {
+    axios, logger: quietLogger, URLSearchParams, localStorage: { getItem: key => values.get(key) ?? null }
+  }, ['apiClient', 'getSongDetail', 'getSongUrl', 'getAlbumSongs'])
+  apiClient.defaults.adapter = async config => {
+    requests.push(config)
+    return { data: { status: 1 }, status: 200, headers: {}, config }
+  }
+  await getSongDetail('next', { preload: true })
+  await getSongUrl('next', 1, 2, '128', { preload: true })
+  assert.ok(requests.every(config => config.headers['X-BK-Source'] === 'preload'))
+  assert.equal(requests[1].params.cookie, 'token=placeholder%3Bone;userid=42')
+  assert.equal(requests[1].params.token, undefined)
+  assert.doesNotMatch(requests[1].url, /token|cookie/)
+  const switching = getSongUrl('stale')
+  const staleAlbum = getAlbumSongs('stale')
+  values.set('kugou_token', 'placeholder-two')
+  await Promise.all([switching, staleAlbum].map(request => assert.rejects(request, { code: 'ERR_CANCELED' })))
+  assert.equal(requests.length, 2)
+})
+
 test('cancelled song HTTP requests close promptly without error logs and later requests still succeed', { timeout: 5000 }, async t => {
   const errors = []
   let notifyRequest

@@ -54,6 +54,116 @@ test('frequency bands are logarithmic, preserve narrow peaks and exclude ultraso
   assert.equal(projectVisualizerSpectrum(raw, 32000).maximumHz, 16000)
 })
 
+test('spectrum inspection uses band centers up to Nyquist and never reports a silent peak', async () => {
+  const { hasVisualizerSignal, spectrumBandAt, readSpectrumBand } = await import('../electron/audioVisualizerPlot.mjs')
+  const bands = Array(96).fill(-96)
+  const frame = { mode: 'spectrum', bands, maximumHz: 16000 }
+  assert.equal(hasVisualizerSignal(frame), false)
+  assert.equal(hasVisualizerSignal({ mode: 'stereo', points: [0, 0], correlation: 0 }), false)
+  assert.equal(hasVisualizerSignal({ mode: 'level', peak: [-96, -96] }), false)
+  bands[52] = -12.34
+  assert.equal(hasVisualizerSignal(frame), true)
+  assert.equal(spectrumBandAt(0, 532, 96), null)
+  assert.equal(spectrumBandAt(34, 532, 96), 0)
+  assert.equal(spectrumBandAt(514, 532, 96), 95)
+  assert.deepEqual(readSpectrumBand(frame), {
+    index: 52, count: 96, level: '-12.3', frequency: Math.round(20 * 800 ** (52.5 / 96))
+  })
+  assert.equal(readSpectrumBand(frame, 0).level, '≤−96')
+})
+
+/** Advance a real plot one display tick at a time without relying on the test machine's refresh rate. */
+async function mountSpectrum(t) {
+  const { createAudioVisualizerPlot } = await import('../electron/audioVisualizerPlot.mjs')
+  const frames = new Map()
+  let nextId = 0
+  const reduced = { matches: false }
+  const globals = {
+    matchMedia: () => reduced,
+    requestAnimationFrame: callback => { frames.set(++nextId, callback); return nextId },
+    cancelAnimationFrame: id => frames.delete(id),
+    ResizeObserver: class { observe() {} disconnect() {} }
+  }
+  for (const [key, value] of Object.entries(globals)) {
+    const original = Object.getOwnPropertyDescriptor(globalThis, key)
+    t.after(() => { if (original) Object.defineProperty(globalThis, key, original); else delete globalThis[key] })
+    globalThis[key] = value
+  }
+  const curves = []
+  const ctx = {
+    setTransform() {}, clearRect() { curves.length = 0 }, beginPath() {}, stroke() {}, fill() {}, closePath() {},
+    lineTo() {}, moveTo() {}, fillText() {}, measureText: () => ({ width: 16 }), setLineDash() {},
+    createLinearGradient: () => ({ addColorStop() {} }), bezierCurveTo(...points) { curves.push(points) }
+  }
+  const canvas = { clientWidth: 532, clientHeight: 224, getContext: () => ctx }
+  const plot = createAudioVisualizerPlot(canvas, () => ({ accent: '#248', grid: '#888', text: '#000' }))
+  t.after(() => plot.dispose())
+  const push = (level, options = {}, gain = 0) => {
+    const bands = Array.isArray(level) ? level : Array(96).fill(level)
+    plot.render('spectrum', { mode: 'spectrum', bands, maximumHz: 20000 }, gain, options)
+  }
+  const tick = time => {
+    assert.equal(frames.size, 1)
+    const [[id, callback]] = frames
+    frames.delete(id)
+    callback(time)
+    return curves.at(-1)?.[5]
+  }
+  return { frames, reduced, plot, curves, push, tick }
+}
+
+test('spectrum paints continuous bounded intermediate frames and cancels animation on freeze, idle or suspend', async t => {
+  const { push, tick, frames, reduced, plot, curves } = await mountSpectrum(t)
+  push(-72)
+  const quiet = tick(100)
+  assert.equal(curves.length, 95)
+  push(-48)
+  push(-12)
+  const attack = tick(116)
+  const next = tick(132)
+  push(-12, { frozen: true })
+  const loud = tick(148)
+  assert.ok(quiet > attack && attack > next && next > loud)
+  assert.equal(frames.size, 0)
+  push(-72)
+  const release = tick(164)
+  assert.ok(loud < release && release < quiet && release - loud < quiet - attack)
+  reduced.matches = true
+  assert.equal(tick(180), quiet)
+  assert.equal(frames.size, 0)
+  reduced.matches = false
+  push(-12)
+  tick(196)
+  plot.render('spectrum', { mode: 'spectrum', idle: true })
+  assert.equal(tick(212), undefined)
+  assert.equal(frames.size, 0)
+  push(-12)
+  assert.equal(tick(228), loud)
+  push(-72)
+  tick(244)
+  plot.suspend()
+  assert.equal(frames.size, 0)
+})
+
+test('spectral smoothing softens neighboring bins without replacing raw data or lifting the noise floor', async t => {
+  const { push, tick, curves } = await mountSpectrum(t)
+  const bands = Array(96).fill(-96)
+  bands[10] = -33
+  bands[95] = -95.99
+  push(bands, { smoothing: 0 }, 24)
+  const low = tick(100)
+  const floor = curves[0][5]
+  const peak = curves[9][5]
+  assert.ok(floor - low > 0 && floor - low < .1)
+  push(bands, { smoothing: .8, hold: true }, 24)
+  tick(116)
+  assert.equal(curves.length, 190)
+  assert.ok(curves[95 + 9][5] > peak)
+  assert.ok(curves[95 + 8][5] < floor)
+  assert.equal(bands[10], -33)
+  assert.equal(bands[9], -96)
+})
+
 test('analysis attaches silently to the post-volume output and releases only its own branch', async () => {
   const { createAudioVisualizerTap } = await import('../src/utils/audioVisualizerAnalysis.js')
   const masterLinks = new Set(['existing output'])

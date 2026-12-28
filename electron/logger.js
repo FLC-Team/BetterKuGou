@@ -18,9 +18,9 @@ const rendererModules = new Set([
   'settingsStore'
 ])
 const events = {
-  main: { main: ['app.start', 'app.ready', 'app.stop', 'app.startup-failed', 'renderer.exited', 'logs.export-failed'] },
-  renderer: { MusicPlayer: ['playback.start', 'playback.source-fallback', 'playback.failed'] },
-  backend: { 'kugou-api': ['backend.started', 'backend.exited', 'backend.port-conflict', 'backend.startup-failed', 'request.failed'] }
+  main: { main: ['app.start', 'app.ready', 'app.stop', 'app.startup-failed', 'renderer.exited', 'gpu.exited', 'logs.export-failed'] },
+  renderer: { main: ['vue.error', 'window.error', 'promise.rejected'], MusicPlayer: ['playback.start', 'playback.source-fallback', 'playback.failed'] },
+  backend: { 'kugou-api': ['backend.started', 'backend.exited', 'backend.port-conflict', 'backend.startup-failed', 'request.failed', 'auth.check'] }
 }
 let journal
 const applicationRoot = path.resolve(__dirname, '..')
@@ -78,6 +78,15 @@ function safeError(value, source, depth = 0) {
 }
 
 function trustedFields(fields, event, source) {
+  // 会话复核只记录固定分类。诊断快照不保存账号、设备值、错误正文或请求参数。
+  if (event === 'auth.check') {
+    const { route, code, source: origin, deviceChanged, result } = fields
+    if (typeof route !== 'string' || route.length > 96 || !/^\/[a-z][a-z0-9_-]*(?:\/[a-z][a-z0-9_-]*)*$/.test(route) ||
+        !Number.isSafeInteger(code) || code < 0 || code > 99_999_999 || typeof deviceChanged !== 'boolean' ||
+        !['renderer', 'preload', 'cache', 'download'].includes(origin) ||
+        !['pending', 'valid', 'expired', 'unknown', 'challenge'].includes(result)) return null
+    return { route, code, source: origin, deviceChanged, result }
+  }
   return Object.fromEntries(Object.entries({
     name: safeName(fields.name), code: safeCode(fields.code), status: safeStatus(fields.status),
     source: ['online', 'cache', 'local', 'native', 'html5'].includes(fields.source) ? fields.source : undefined,
@@ -99,7 +108,8 @@ function append(source, level, module, event, fields) {
 function diagnostic(source, level, module, event, fields = {}) {
   const sourceEvents = Object.hasOwn(events, source) ? events[source] : null
   if (!isEnabled(level) || !sourceEvents || !Object.hasOwn(sourceEvents, module) || !sourceEvents[module].includes(event)) return
-  append(source, level, module, event, trustedFields(fields && typeof fields === 'object' ? fields : {}, event, source))
+  const safe = trustedFields(fields && typeof fields === 'object' ? fields : {}, event, source)
+  if (safe) append(source, level, module, event, safe)
 }
 
 function writeRenderer(payload) {

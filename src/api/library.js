@@ -36,6 +36,7 @@ export async function libraryRequest(route, params = {}, options = {}) {
   delete values.cookie
   if (cookie) values.cookie = cookie
   const config = { signal: options.signal, libraryIdentity: account }
+  if (options.preload) config.preload = true
   const response = options.method === 'post'
     ? await apiClient.post(route, values, { ...config, params: cookie ? { cookie } : {} })
     : await apiClient.get(route, { ...config, params: values })

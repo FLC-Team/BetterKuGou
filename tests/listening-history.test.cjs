@@ -85,6 +85,16 @@ test('quality replacement and rollback preserve the instance but natural repeat 
   assert.equal(f.requests.length, 2)
 })
 
+test('a history write is not replayed while authentication is inconclusive', async () => {
+  const f = fixture(() => { throw { code: 'ERR_BAD_RESPONSE', response: { status: 502, data: { error_code: 'UPSTREAM_AUTH_UNCONFIRMED' } } } })
+  f.begin()
+  for (let n = 0; n < 30; n++) f.advance()
+  await flush()
+  assert.equal(f.requests.length, 1)
+  assert.equal(f.timers.size, 0)
+  assert.equal(f.failures.length, 1)
+})
+
 test('transport retries are bounded, keep one original time, and stop on permanent errors', async () => {
   const f = fixture(() => { throw Object.assign(new Error('offline'), { code: 'ERR_NETWORK' }) })
   f.begin()

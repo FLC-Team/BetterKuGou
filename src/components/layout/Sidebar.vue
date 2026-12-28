@@ -31,6 +31,14 @@
           <span class="sidebar-icon-wrapper"><span class="sidebar-icon" :style="iconStyle(entry.id === 'discover' ? icons.home : icons.library)" aria-hidden="true"></span></span>
           <Transition name="sidebar-label"><span v-show="isExpanded" class="sidebar-label">{{ entry.label }}</span></Transition>
         </button>
+        <button type="button" class="sidebar-item" :class="{ active: activeItem === 'together', 'requires-login': !userLoggedIn }" data-sidebar-item="together"
+                :aria-label="togetherLabel" :title="togetherLabel" :aria-current="activeItem === 'together' ? 'page' : undefined" @click="handleItemClick('together')">
+          <span class="sidebar-icon-wrapper" aria-hidden="true">
+            <span class="sidebar-icon" :style="iconStyle(icons.together)"></span>
+            <Transition name="ui-pop"><span v-if="togetherActive" class="room-dot"></span></Transition>
+          </span>
+          <Transition name="sidebar-label"><span v-show="isExpanded" class="sidebar-label">{{ togetherActive ? '一起听 · 房间中' : '一起听' }}</span></Transition>
+        </button>
         <button type="button" class="sidebar-item" :class="{ active: activeItem === 'favorite', 'requires-login': !userLoggedIn }" data-sidebar-item="favorite" aria-label="我喜欢" :aria-current="activeItem === 'favorite' ? 'page' : undefined" :title="userLoggedIn ? '我喜欢' : '我喜欢（需要登录）'" @click="handleItemClick('favorite')">
           <span class="sidebar-icon-wrapper"><span class="sidebar-icon" :style="iconStyle(icons.favorite)" aria-hidden="true"></span></span>
           <Transition name="sidebar-label"><span v-show="isExpanded" class="sidebar-label">我喜欢</span></Transition>
@@ -85,6 +93,7 @@ import hideIcon from '../../assets/icons/sidebar-hide.svg'
 import homeIcon from '../../assets/icons/sidebar-home.svg'
 import listIcon from '../../assets/icons/sidebar-list.svg'
 import libraryIcon from '../../assets/icons/sidebar-library.svg'
+import togetherIcon from '../../assets/icons/sidebar-together.svg'
 import settingsIcon from '../../assets/icons/sidebar-settings.svg'
 import favoriteIcon from '../../assets/icons/sidebar-favorite.svg'
 import addIcon from '../../assets/icons/sidebar-add.svg'
@@ -98,11 +107,12 @@ export default {
     currentView: { type: String, default: 'home' },
     selectedPlaylistId: { type: [String, Number], default: null },
     userLoggedIn: { type: Boolean, default: false },
+    togetherActive: { type: Boolean, default: false },
     userInfo: { type: Object, default: null }
   },
   data() {
     return {
-      icons: { hide: hideIcon, home: homeIcon, list: listIcon, library: libraryIcon, settings: settingsIcon, favorite: favoriteIcon, add: addIcon },
+      icons: { hide: hideIcon, home: homeIcon, list: listIcon, library: libraryIcon, together: togetherIcon, settings: settingsIcon, favorite: favoriteIcon, add: addIcon },
       isExpanded: false,
       isHidden: false,
       hoverTimer: null,
@@ -118,7 +128,11 @@ export default {
     activeItem() {
       if (this.userMenuVisible || this.currentView === 'login' || this.currentView === 'account') return 'account'
       if (this.currentView === 'playlist' && this.selectedPlaylistId != null) return `playlist-${this.selectedPlaylistId}`
-      return ['home', 'discover', 'my-music', 'favorite', 'settings'].includes(this.currentView) ? this.currentView : null
+      return ['home', 'discover', 'my-music', 'together', 'favorite', 'settings'].includes(this.currentView) ? this.currentView : null
+    },
+    togetherLabel() {
+      if (!this.userLoggedIn) return '一起听（需要登录）'
+      return this.togetherActive ? '一起听（返回房间）' : '一起听'
     },
     indicatorStyle() {
       return { top: `${this.indicatorTop}px`, opacity: this.indicatorTop < 0 ? 0 : 1 }

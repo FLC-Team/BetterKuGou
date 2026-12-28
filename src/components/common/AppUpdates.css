@@ -38,6 +38,8 @@
 .updates-progress progress:indeterminate { background: linear-gradient(90deg, var(--color-background-lighter) 0%, var(--color-primary) 50%, var(--color-background-lighter) 100%); background-size: 200% 100%; animation: update-download 1.6s linear infinite; }
 .updates-progress progress:indeterminate::-webkit-progress-bar { background: transparent; }
 .progress-details { margin-top: 9px; color: var(--color-text-secondary); font-size: 10px; line-height: 1.8; }
+.restart-hint { display: flex; align-items: center; gap: 10px; margin-top: 20px; padding-top: 16px; border-top: 1px solid var(--color-border); color: var(--color-text-secondary); font-size: 11px; line-height: 1.8; }
+.restart-hint svg { flex: 0 0 22px; width: 22px; height: 22px; stroke: var(--color-primary); stroke-width: 1.6; fill: none; stroke-linecap: round; stroke-linejoin: round; }
 .asset-choice { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 22px; padding-top: 18px; border-top: 1px solid var(--color-border); }
 .asset-choice label { flex: 0 0 auto; color: var(--color-text-secondary); font-size: 11px; }
 .app-updates .asset-detail { margin-top: 17px; color: var(--color-text-secondary); font-size: 10px; line-height: 1.8; }

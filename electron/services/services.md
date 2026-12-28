@@ -4,6 +4,8 @@
 
 当前目录没有子目录，承载由 Electron 主入口调用的独立生命周期服务。
 
+- `trayPanelService.js` 按托盘图标或光标所在屏幕的可用区域放置 Windows 右键面板，隔离窗口消息并在加载失败时回退系统菜单。失焦或主动收起时立即停发状态、拒绝操作，退场动画期间开启鼠标穿透，重开取消退场并恢复交互。减少动态、恢复主窗口、重载及安装准备时立即收起。隐藏后 30 秒内再次打开复用窗口，超时或退出后释放资源。
+
 - `telemetryEnvironment.js` 读取发行版本、系统版本组、系统与应用架构。`telemetryService.js` 在本机启用使用统计后，按上海日期保存活动快照。独立的 `userData/telemetering/activity.json` 保存随机安装 ID 与最多 30 天的待发记录，发送成功后只保留当日去重所需信息。网络重试沿用同份报告与修订号，撤回或清空会取消在途请求。
 
 - `desktopLyricPolicy.js`：桌面歌词隐藏条件、原生透明度及固定解锁热点的纯计算，不保存临时状态。
@@ -16,6 +18,7 @@
 - `islandLyricService.js`：按需创建所选屏幕的大陆贴顶或浮动窗口，管理就绪、预览、播放/全屏隐藏、原生拖动与顶部吸附。连续未播放使用同一计时起点，修改延时计入已等待的时间，恢复播放清除计时，到期后等待已开始的拖动保存完成。全屏隐藏优先于未播放延时和手动预览。并发打开共用就绪任务，回调校验窗口身份，加载失败/崩溃/10 秒超时解除等待。显隐及设置更新同步真实光标并重置交互缓存，避免隐藏后恢复仍然穿透；Linux 只在显示时轮询光标。显示器变化恢复可见位置，关闭释放监听、预览和自动隐藏计时器及轮询；歌词快照及持久化仍由主入口提供。
 - `fullscreenMonitor.js`：灵动岛对共享 `windowsForeground.js` 检测器的启停适配，复用同一 Windows 全屏检测协议，不增加第二套原生探针；其他平台明确不支持。
 - `updateService.js`：调度应用更新 Worker、已提交更新策略、状态与进度广播、任务去重、取消及退出清理；保留安装包私有路径供主进程复核。
+- `quickUpdateService.js` 管理 Windows 快速更新的独立解包目录、安装进程、一次性保存授权、重启提示和缓存回收。
 - `updateWorker.cjs`：独立 Electron Utility Process 使用 Chromium 网络栈检查固定仓库、筛选版本与平台、从官方或确认过的镜像传输并校验安装包。随 extraResources 发布。
 - `networkProxy.js`：维护已提交的直连、系统和自定义代理策略，在自动模式通过隔离 Chromium 会话检测候选出口，再配置媒体会话、更新 Utility 和 Node 代理。酷狗线路使用系统代理时要求可解析为 HTTP/HTTPS 代理；SOCKS 等不支持的线路不提交为空代理，状态读取与重新检测返回固定错误，由现有设置页展示。PAC 明确选择 DIRECT 或自动模式选中直连时正常应用；成功切换到可用线路后清除错误。
 - `mediaProxy.cjs`：为 Node 媒体请求配置 HTTP(S) 代理，保留既有远端 URL 校验、DNS 地址固定与 TLS 主机名语义。
@@ -41,6 +44,7 @@
 - `createBackendService(options)`：接收开发/生产路径、进度及状态回调、退出状态查询，返回独立服务实例。
 - `start()`：开发时加载项目内 `KuGouMusicApi/app.js`，生产时加载 `resources/backend/app.js`，通过 `utilityProcess.fork()` 启动，固定 `HOST=localhost`、端口 `6500` 并传入父进程 PID。子进程确认父进程消失后退出。绑定冲突时每 100 毫秒重试，最长约 4 秒，持续冲突交给主进程显示启动错误。
 - `backend:diagnostic` 只接受当前 Utility Process 的消息，就绪后继续接收。按注册的固定路由保留失败状态、错误码和耗时，和进程启动、端口冲突、退出事件一并进入主进程日志。父进程排空 stdout 和 stderr，原始内容不进入桌面诊断文件。
+- `backendService.js` 在启动时传入指向 `userData/kugou-device.json` 的 `BK_DEVICE_FILE`。本地 API 负责设备注册和会话复核，`auth.check` 事件经字段白名单校验后转交日志。缓存与下载 Worker 以原有 User-Agent 标识请求来源，遇到 `UPSTREAM_AUTH_UNCONFIRMED` 时保留登录并提示稍后重试，只有确认失效才上报当前账号及代次。
 - `waitUntilReady()`：同次启动共享就绪 Promise，首次 2xx 响应完成 `true`；未启动、启动失败、10 秒期限到达、进程退出或停止时完成 `false`，不会无限阻塞渲染入口。
 - `checkHealth()`：收到当前子进程自身绑定成功的 IPC 后，对根路由发起限时 HTTP 请求。连接失败或非 2xx 响应每 100 毫秒重试，受启动期限限制。端口占用者的响应不能让尚未绑定的新服务通过就绪检查。
 - `stop()`：复用正在执行的停止 Promise，取消健康请求及启动/检查定时器，等待进程退出；超时后 Windows 使用 `taskkill /T /F`，其他平台发送 `SIGKILL`。
@@ -69,7 +73,9 @@
 - 在 `userData/updates/` 使用唯一 `.part` 临时文件流式写入，包体及缓存都必须匹配官方大小和 SHA256。下载只允许固定仓库的 HTTPS 地址和受限重定向主机，文件名和路径必须落在专用目录。失败或取消先销毁写流并等待真实关闭（包含尚未完成的文件打开），再清理临时文件，完成清理后才结束下载任务。
 - `getDownloadedFile()` 在 Worker 中重验大小和 SHA256，主进程据此执行定位或明确确认后的打开；Worker 没有安装命令。切换渠道取消旧任务并丢弃候选状态，进程内状态及取消记录不持久化。
 
-已提交设置 → updateService 调度 → updateWorker 检查/下载/校验 → 带 revision 的主窗口展示状态；用户确认安装 → Worker 再次复核 → 主进程打开同一安装包。
+Windows 打包版在官方校验后识别安装包版本资源中的 `BKQuickUpdateV1`。点击「安装更新」后依次进入 `preparing`、`readyToRestart` 和 `applying`。准备和应用前分别由 Worker 复核同一包，后台检查不能替换待应用的目标。准备期间可取消，切换渠道或镜像时旧任务失效。手动打开安装包仍须确认并重新校验。
+
+准备进程只向 `userData/updates/bk-quick-<id>/payload` 解包，准备完成即退出。相邻的 `pending.json` 原子保存本次身份和阶段，不提供可执行路径或退出授权。主动退出时独立安装器检查原安装并验证目标副本，收到最终保存回执且进程退出后才替换。切换时重新启动会写入 `reopen` 请求，主界面就绪后按实际运行版本提示结果，清理对应缓存。
 
 ### 离线歌单与已播放歌曲
 
@@ -128,7 +134,7 @@
 - 关闭选项、窗口或退出会停止采样、写入 EXIT 并关闭 stdin；超出 1.5 秒只终止本服务创建的 helper，3 秒仍未退出则明确返回清理失败并保留自有句柄供重试，不伪报退出；旧 helper 未结束前不创建第二个。检测错误立即失效旧全屏快照、保持歌词可见并提示，重开选项可重试；旧实例迟到输出不能修改新实例状态。未启用此选项及非 Windows 平台不创建进程。隐藏使用 Node `windowsHide:true`，不叠加会阻塞 GUI 父进程启动的 PowerShell `-WindowStyle Hidden`。
 - 原生 API 行为参考：[GetClientRect](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getclientrect)、[ClientToScreen](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-clienttoscreen)、[GetForegroundWindow](https://learn.microsoft.com/en-us/windows/win32/api/winuser/nf-winuser-getforegroundwindow)、[Electron screen](https://www.electronjs.org/docs/latest/api/screen)。
 
-- 安装协作端点为 `\\.\pipe\BetterKuGou.InstallQuit.v1.<PID>`，默认用户权限，不开启全用户读写。短 ASCII 行协议仅支持 `HELLO/1`、`QUIT/1`，回复 `READY/1`、`SAVED/1` 或固定失败码；能力握手限 1 秒，保存准备限 10 秒，安装器等待实际进程退出限 30 秒。只允许一个保存请求；当前随机 requestId 的一次回执有效，断开/超时/停止先失效再通知取消，停止不等待回执。SAVED 不代表文件可覆盖，安装器另查真实进程退出。
+- 安装协作端点为 `\\.\pipe\BetterKuGou.InstallQuit.v1.<PID>`，默认用户权限，不开启全用户读写。`HELLO/1` 握手后仅接受手动安装的 `QUIT/1` 或快速更新的 `QUICK/1 <id>`。快速更新在请求时核对活动任务，最终保存后再确认授权，防止渠道变更后继续旧任务。回复 `READY/1`、`SAVED/1` 或固定失败码。能力握手限 1 秒，保存准备限 10 秒，安装器等待实际进程退出限 30 秒。只允许一个保存请求；当前随机 requestId 的一次回执有效，断开/超时/停止先失效再通知取消，停止不等待回执。SAVED 不代表文件可覆盖，安装器另查真实进程退出。
 
 - 停止尚未完成时不创建第二个后端实例；重复停止共享同一任务。
 - 正常退出清理停止超时及临时退出监听，关闭中的网络回调不能再报告连接成功。

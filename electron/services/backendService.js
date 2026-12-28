@@ -3,18 +3,28 @@ const fs = require('fs')
 const http = require('http')
 const path = require('path')
 const { spawn } = require('child_process')
-const { utilityProcess } = require('electron')
+const { app, utilityProcess } = require('electron')
 
 const BACKEND_PORT = 6500
 const STARTUP_TIMEOUT = 10_000
 const HEALTH_RETRY_DELAY = 100
 const STOP_TIMEOUT = 5000
 
-/** 只转交当前 API 子进程提供的有界请求失败字段。 */
-function recordRequestFailure(message) {
+/** 只转交当前 API 子进程的固定路由和类型化诊断字段，不转发请求、凭证或设备标识。 */
+function recordBackendDiagnostic(message) {
   const { level, route, status, code, elapsedMs } = message
-  if (!['warn', 'error'].includes(level) || typeof route !== 'string' || route.length > 96 ||
-      !/^\/[a-z0-9_-]+(?:\/[a-z0-9_-]+)*$/.test(route) || !Number.isInteger(status) || status < 400 || status > 599 ||
+  if (typeof route !== 'string' || route.length > 96 || !/^\/[a-z][a-z0-9_-]*(?:\/[a-z][a-z0-9_-]*)*$/.test(route)) return
+  if (message.event === 'auth.check') {
+    const { source, deviceChanged, result } = message
+    if (!Number.isSafeInteger(code) || code < 0 || code > 99_999_999 || typeof deviceChanged !== 'boolean' ||
+        !['renderer', 'preload', 'cache', 'download'].includes(source) ||
+        !['pending', 'valid', 'expired', 'unknown', 'challenge'].includes(result)) return
+    logger.diagnostic('backend', result === 'valid' ? 'info' : 'warn', 'kugou-api', 'auth.check',
+      { route, code, source, deviceChanged, result })
+    return
+  }
+  if (message.event != null && message.event !== 'request.failed') return
+  if (!['warn', 'error'].includes(level) || !Number.isInteger(status) || status < 400 || status > 599 ||
       !Number.isSafeInteger(elapsedMs) || elapsedMs < 0 || elapsedMs > 3_600_000) return
 
   const fields = { route, status, elapsedMs }
@@ -176,6 +186,10 @@ function createBackendService({
     }
     let launchedProcess
     try {
+      // 服务在 app 就绪前构造，启动时再解析当前应用的数据目录。
+      const userData = app?.getPath?.('userData')
+      if (userData) env.BK_DEVICE_FILE = path.join(userData, 'kugou-device.json')
+      else delete env.BK_DEVICE_FILE
       launchedProcess = utilityProcess.fork(path.resolve(entry), [], {
         stdio: 'pipe',
         cwd: directory,
@@ -205,7 +219,7 @@ function createBackendService({
     launchedProcess.on('message', message => {
       if (backendProcess !== launchedProcess || stopPromise) return
       if (message?.type === 'backend:diagnostic') {
-        recordRequestFailure(message)
+        recordBackendDiagnostic(message)
         return
       }
       if (!resolveReadiness) return

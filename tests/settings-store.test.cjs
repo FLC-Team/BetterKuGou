@@ -243,6 +243,33 @@ test('previous near-end restart defaults off and persists only explicit boolean 
   }
 })
 
+test('volume curve is opt-in, survives restarts and imports independently of the slider level', async () => {
+  const { store, app, files, settingsPath } = createStore()
+  files.set(settingsPath, JSON.stringify({ session: { playbackState: { volume: 50 } } }))
+  await store.initSettingsStore(app)
+  assert.equal(store.getDefaultSettings().playback.volumeCurveEnabled, false)
+  assert.equal(store.getSettings().playback.volumeCurveEnabled, false)
+  await store.setSettings({ playback: { volumeCurveEnabled: true } })
+  await store.setSettings({ session: { playbackState: { volume: 25 } } })
+  const reopened = createStore()
+  reopened.files.set(reopened.settingsPath, files.get(settingsPath))
+  await reopened.store.initSettingsStore(reopened.app)
+  assert.equal(reopened.store.getSettings().playback.volumeCurveEnabled, true)
+  assert.equal(reopened.store.getSettings().session.playbackState.volume, 25)
+
+  const backup = path.resolve('volume-curve-backup.json')
+  await store.exportSettings(backup)
+  await store.setSettings({ playback: { volumeCurveEnabled: false }, session: { playbackState: { volume: 10 } } })
+  assert.equal(store.getSettings().playback.volumeCurveEnabled, false)
+  const imported = await store.importSettings(backup)
+  assert.equal(imported.playback.volumeCurveEnabled, true)
+  assert.equal(imported.session.playbackState.volume, 10)
+  for (const invalid of [undefined, 'true', 1, null, {}, []]) {
+    files.set(backup, JSON.stringify({ playback: { volumeCurveEnabled: invalid } }))
+    assert.equal((await store.importSettings(backup)).playback.volumeCurveEnabled, false)
+  }
+})
+
 test('background palette defaults on for new images and preserves legacy and explicit settings', async () => {
   const image = 'a'.repeat(64)
   const fixture = createStore()

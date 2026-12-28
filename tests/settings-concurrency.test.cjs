@@ -90,6 +90,26 @@ test('a renderer edit cannot overwrite desktop changes committed while its IPC i
   assert.equal(f.store.settings.desktopLyrics.locked, true)
 })
 
+test('a volume-only patch preserves a new queue and progress committed concurrently', async () => {
+  const f = await fixture()
+  await f.store.saveSessionSnapshot({ playlist: [{ hash: 'old' }], currentSong: { hash: 'old' } })
+  const gate = f.holdNext()
+  const saving = f.store.saveSessionSnapshot({ playbackState: { volume: 42 } })
+  await new Promise(resolve => setImmediate(resolve))
+  assert.deepEqual(f.calls.at(-1), { channel: 'settings:patch', value: { session: { playbackState: { volume: 42 } } } })
+  await f.main.setSettings({ session: { playlist: [{ hash: 'new' }], currentSong: { hash: 'new' },
+    playbackState: { currentTime: 17, shuffle: { cursor: 3 } } } })
+  gate.resolve()
+  await saving
+  for (const session of [f.main.getSettings().session, f.store.settings.session]) {
+    assert.equal(session.playlist[0].hash, 'new')
+    assert.equal(session.currentSong.hash, 'new')
+    assert.equal(session.playbackState.currentTime, 17)
+    assert.equal(session.playbackState.shuffle.cursor, 3)
+    assert.equal(session.playbackState.volume, 42)
+  }
+})
+
 test('batched partial writes preserve later edits and failed saves remain retryable', async () => {
   const f = await fixture(), gate = f.holdNext()
   const failed = assert.rejects(f.store.updateSettings({ playback: { quality: '320' } }), /controlled failure/)

@@ -75,6 +75,35 @@ test('real local pipe probes do not prepare or quit; one successful save acknowl
   assert.equal(f.quits(), 1)
 })
 
+test('quick requests bind the active installer and recheck authorization after saving', { timeout: 5000 }, async t => {
+  const id = 'a'.repeat(32)
+  let confirmed = false
+  const handoffs = []
+  const f = await fixture(t, {
+    isApplyingQuickUpdate: () => true, authorizeQuickQuit: value => value === id,
+    confirmQuickQuit: () => confirmed, onQuit: quick => handoffs.push(quick)
+  })
+  async function send(line) {
+    const client = await f.client()
+    await client.hello()
+    client.socket.write(line + '\n')
+    return client
+  }
+  assert.equal(await (await send('QUIT/1')).read(), 'FAIL/1 BUSY')
+  assert.equal(await (await send('QUICK/1 ' + 'b'.repeat(32))).read(), 'FAIL/1 PROTOCOL')
+  assert.equal(f.notifications.length, 0)
+  for (confirmed of [false, true]) {
+    const before = f.notifications.length
+    const client = await send('QUICK/1 ' + id)
+    for (let i = 0; f.notifications.length === before && i < 100; i++) await turn()
+    assert.equal(f.notifications.at(-1).phase, 'prepare')
+    assert.equal(f.service.complete(f.notifications.at(-1).requestId, { success: true }), confirmed)
+    assert.equal(await client.read(), confirmed ? 'SAVED/1' : 'FAIL/1 PROTOCOL')
+    await turn()
+    assert.deepEqual(handoffs, confirmed ? [true] : [])
+  }
+})
+
 test('disconnect cancels the exact request and a late old acknowledgment cannot quit a newer request', { timeout: 5000 }, async t => {
   const f = await fixture(t)
   const old = await f.request()

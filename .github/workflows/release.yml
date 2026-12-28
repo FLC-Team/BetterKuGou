@@ -84,7 +84,7 @@ jobs:
           $nsisCache = Join-Path $PWD '.cache/nsis/3.12'
           $bundle = (Get-Content -LiteralPath (Join-Path $nsisCache 'verified-bundle'))[1]
           $env:BK_NSIS_COMPILER = Join-Path $nsisCache "$bundle/nsis-bundle/windows/Bin/makensis.exe"
-          node --test tests/installer-install-mode.test.cjs tests/installer-completion.test.cjs tests/installer-nsis.test.cjs tests/installer-ui.test.cjs tests/installer-windows-files.test.cjs
+          node --test tests/installer-install-mode.test.cjs tests/installer-completion.test.cjs tests/installer-nsis.test.cjs tests/installer-ui.test.cjs tests/installer-windows-files.test.cjs tests/installer-quick-update.test.cjs tests/quick-update-files.test.cjs
         env:
           BK_REQUIRE_NSIS_TESTS: '1'
           BK_REQUIRE_INSTALLER_FILES_TESTS: '1'

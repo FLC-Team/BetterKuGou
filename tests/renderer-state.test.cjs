@@ -243,7 +243,11 @@ function loadApp(electronAPI = {}, overrides = {}) {
   const localStorage = overrides.localStorage || { getItem: () => null, setItem() {}, removeItem() {} }
   const songMetadata = loadModule('src/utils/songMetadata.js', {}, ['getSongSearchKeyword', 'getSongArtists', 'getSongDurationMs', 'formatSongDuration'])
   const libraryMetadata = loadModule('src/utils/libraryMetadata.js', songMetadata,
-    ['extractLibraryList', 'normalizePlaylistResource', 'librarySongKey', 'findQueueSongIndex'])
+    ['extractLibraryList', 'normalizePlaylistResource', 'librarySongKey', 'findQueueSongIndex', 'normalizeLibrarySong'])
+  const rooms = loadModule('src/utils/listenTogether.js', libraryMetadata, [
+    'findGroupId', 'matchRoomSong', 'roomAudio', 'roomId', 'roomInfo', 'roomList', 'roomMember',
+    'roomMessages', 'roomPlayback', 'roomSong', 'roomSongs'
+  ])
   const unexpectedLibraryCall = async () => { throw new Error('This test must provide an explicit library API response') }
   // Keep the real account controller; only HTTP boundaries are supplied by each scenario.
   const libraryApi = {
@@ -270,6 +274,11 @@ function loadApp(electronAPI = {}, overrides = {}) {
     ...keyboardShortcuts,
     ...loadModule('src/utils/searchHistory.js', { localStorage }, ['normalizeSearchHistory', 'readSearchHistory', 'writeSearchHistory']),
     ...loadModule('src/utils/musicLibrary.js', { AbortController }, ['createMusicLibrary']),
+    ...loadModule('src/stores/listenTogether.js', {
+      ...rooms, reactive: vue.reactive, AbortController, clearTogetherLogin() {},
+      listenTogetherRequest: overrides.roomRequest || unexpectedLibraryCall,
+      setTimeout: overrides.setTimeout || setTimeout, clearTimeout: overrides.clearTimeout || clearTimeout
+    }, ['createListenTogether']),
     ...loadModule('src/api/musicReads.js', { AbortController, localStorage },
       ['prioritizeAccountMusicRead', 'resetAccountMusicReads', 'scheduleMusicRead']),
     libraryApi,
@@ -311,11 +320,12 @@ function loadApp(electronAPI = {}, overrides = {}) {
   const scope = vue.effectScope()
   const app = scope.run(() => vm.runInContext(`${script}\n;({
     settings, registeredGlobalShortcuts, registerGlobalShortcuts, handleClearPlaylist, handlePlayAll,
-    handlePlaylistUpdated, handleKeyDown, currentSong, playlist, playlistIndex, musicPlayerRef,
+    handlePlaylistUpdated, handleKeyDown, currentSong, playlist, playlistIndex, musicPlayerRef, together, playingSong, appDialog,
     fetchUserPlaylists, userPlaylists, userPlaylistsLoaded, userLoggedIn, userInfo,
     handleShowLogin, handleLoginSuccess, handleLogout, handleAuthExpired, handleNavigate,
     pageSessionKey, pageSessionVersion, selectedPlaylistId, showLogin, currentView,
     performMemoryCleanup, createLazyView, cachedPageNames, drain: () => shortcutUpdateQueue,
+    windowVisible, resetAutoLyricTimer, handleLyricViewChanged,
     handleInstallPreparation, preparingInstall, settingsViewRef, sameInstallSession,
     collectSessionSnapshot, queueSessionPersist, restoredPlaybackState, handleSongChanged,
     handleSearch, handleSearchRequest, searchQuery, searchDraft, searchHistory, searchHistoryError, clearSearchHistory, retrySearchHistory,
@@ -339,6 +349,228 @@ function loadApp(electronAPI = {}, overrides = {}) {
     }
   }
 }
+
+/** Exercise the production App, room state and field adapters. Only the HTTP boundary and clock are fixtures. */
+function roomApp(t, responses = {}) {
+  const timers = sessionClock()
+  const calls = []
+  const id = '1234567890123456789'
+  const first = { hash: 'a'.repeat(32), album_audio_id: 12, songname: '第一首' }
+  const second = { hash: 'b'.repeat(32), album_audio_id: 13, songname: '第二首', genting_hash: 'c'.repeat(32),
+    genting_album_audio_id: 14, singername: '歌手', duration: 134, album_info: { album_id: 16 } }
+  const queue = { songs_info: [first, second], quantity: 2, list_version: '1' }
+  const defaults = {
+    list: { list: [{ roomid: id, room_theme: '房间', user_info: { userid: 99, nick_name: '房主' } }], is_end: 1 },
+    create: { groupid: id }, join: { groupid: id, heartbeat_interval: 30 }, playlist: queue, recent_playlist: queue,
+    sync_player: { progress_info: { cur_song: second.genting_hash, progress: 23, album_audio_id: '14' },
+      pause: '2', list_version: '1', play_mode: 1, song_info: [first, second] },
+    members: { list: [{ user_info: { userid: 7, nick_name: '公开昵称' } }] },
+    history: { list: [{ msgid: 1, uid: '7', message: '{"msgtype":801,"alert":"测试","nickname":"公开昵称"}' },
+      { msgid: 2, uid: '7', message: { msgtype: 3001, alert: '系统' } }] },
+    song_order_list: { list: [{ song_info: first, user_info: { userid: 99, nick_name: '听众' } }] }
+  }
+  const app = loadApp({}, { ...timers, settingsReady: true, settings: { software: { restorePlaylist: true, restorePlaybackState: true } },
+    roomRequest: async (domain, operation, body, { signal }) => {
+      calls.push({ domain, operation, body, signal })
+      const value = responses[operation] ?? defaults[operation] ?? {}
+      return typeof value === 'function' ? value(body) : value
+    } })
+  t.after(() => app.dispose())
+  app.userLoggedIn.value = true
+  app.userInfo.value = { userid: 7, username: 'private-name' }
+  return { app, session: app.together, timers, calls, first, second, id, called: op => calls.filter(item => item.operation === op) }
+}
+
+test('together joins with intact group IDs, follows the room cursor, protects the personal queue and ends timers', async t => {
+  const { app, session, id, called, first, second, timers } = roomApp(t)
+  app.handlePlay(first)
+  app.musicPlayerRef.value = sessionPlayer(first).player
+  await app.handleNavigate('together')
+  assert.equal(app.currentView.value, 'together')
+  assert.ok(await session.load())
+  assert.equal(session.rooms[0].id, id)
+  assert.equal(session.rooms[0].host, '房主')
+  assert.ok(await session.join(id))
+  await new Promise(setImmediate)
+  assert.equal(called('join')[0].body.room_id, id)
+  assert.equal(called('join')[0].body.biz, '1009')
+  assert.equal(session.song.hash, second.hash)
+  assert.equal(session.song.timelen, 134000)
+  assert.equal(session.song.album_id, '16')
+  assert.equal(session.playbackState().currentTime, 23)
+  assert.equal(session.playbackState().isPlaying, false)
+  assert.equal(session.messages.length, 1)
+  assert.ok(session.messages[0].mine)
+  assert.equal(session.messages[0].text, '测试')
+  assert.ok(await session.send(' 测试 '))
+  assert.equal(called('send')[0].body.nickname, '公开昵称')
+  assert.equal(called('send')[0].body.message, '测试')
+  const updates = []
+  app.musicPlayerRef.value = { together: session, followRoom: value => updates.push(value), volume: 39 }
+  app.handleSongChanged(second)
+  assert.equal(app.playingSong.value.hash, second.hash)
+  assert.equal(app.currentSong.value.hash, first.hash)
+  const saved = app.collectSessionSnapshot()
+  assert.equal(saved.currentSong.hash, first.hash)
+  assert.equal(saved.playlist.length, 1)
+  assert.equal(saved.playbackState.currentTime, 42)
+  assert.equal(saved.playbackState.volume, 39)
+  assert.equal(saved.playbackState.isPlaying, false)
+  assert.equal(JSON.stringify(saved).includes(id), false)
+  await app.handleNavigate('home')
+  session.togglePause()
+  assert.ok(session.localPaused)
+  assert.equal(session.seek(10), false)
+  assert.equal(session.advance(1), false)
+  assert.equal(called('player_operation').length, 0)
+  app.appDialog.value = { ask: () => ({ action: 'order' }) }
+  assert.ok(await app.handlePlay(first))
+  assert.equal(called('order_song')[0].body.hash, first.hash)
+  assert.equal(await session.leave(true), false)
+  await timers.advance(28000)
+  assert.equal(called('heartbeat').length, 1)
+  assert.equal(called('recent_playlist').length, 1)
+  assert.ok(updates.length > 1)
+  assert.ok(await session.leave())
+  assert.equal(session.room, null)
+  assert.equal(app.restoredPlaybackState.value.isPlaying, false)
+  assert.equal(app.restoredPlaybackState.value.currentTime, 42)
+  assert.equal(app.playingSong.value.hash, first.hash)
+  const count = called('sync_player').length
+  await timers.advance(60000)
+  assert.equal(called('sync_player').length, count)
+  assert.equal(called('heartbeat').length, 1)
+})
+
+test('together host initializes a private room, accepts orders and publishes acknowledged playback controls', async t => {
+  const { session, first, called } = roomApp(t)
+  assert.equal(session.canOrder({ ...first, source: 'cloud' }), false)
+  assert.equal(session.canOrder({ hash: first.hash }), false)
+  assert.ok(await session.create('私密房间', { ...first, url: 'private', token: 'private' }))
+  await new Promise(setImmediate)
+  assert.equal(called('join').length, 0)
+  assert.equal(called('create')[0].body.room_privacy, 2)
+  assert.equal(called('create')[0].body.capacity, 5)
+  const seed = called('initialize')[0].body
+  assert.deepEqual(JSON.parse(JSON.stringify(seed.audios)), [{ hash: first.hash, mixsongid: '12' }])
+  assert.equal(JSON.stringify(seed).includes('private'), false)
+  assert.equal(session.room.owner, true)
+  assert.equal(session.orders.length, 1)
+  assert.ok(await session.accept(session.orders[0]))
+  assert.equal(called('music_add')[0].body.order_userid, '99')
+  assert.equal(called('music_add')[0].body.action, 4)
+  assert.ok(await session.order(first))
+  assert.equal(called('music_add')[1].body.action, 1)
+  assert.ok(await session.switchSong(session.songs[0]))
+  assert.equal(called('switch_song')[0].body.list_version, '1')
+  assert.equal(session.song.hash, first.hash)
+  await session.togglePause()
+  await session.seek(44.8)
+  await session.setMode('single')
+  assert.deepEqual(called('player_operation').map(item => item.body.action), [3, 2, 1])
+  assert.equal(called('player_operation')[0].body.pause, 2)
+  assert.equal(called('player_operation')[1].body.progress, 44)
+  assert.equal(called('player_operation')[2].body.play_mode, 2)
+  assert.ok(await session.advance(1, true))
+  assert.equal(called('switch_song')[1].body.is_auto, 1)
+  assert.ok(await session.leave(true))
+  assert.equal(called('dismiss').length, 1)
+})
+
+test('together keeps the initial queue version for controls issued before the first sync', async t => {
+  const gate = deferred()
+  const { session, first, called } = roomApp(t, { initialize: { list_version: 42 }, sync_player: () => gate.promise })
+  assert.ok(await session.create('测试房间', first))
+  assert.ok(await session.advance(1))
+  assert.equal(called('switch_song')[0].body.list_version, '42')
+  gate.resolve({ hash: first.hash, pause: 2, progress: 50 })
+  await new Promise(setImmediate)
+  assert.equal(session.paused, false)
+})
+
+test('together queues rapid host intentions, discards an old poll and never sends queued controls after leaving', async t => {
+  const stale = deferred()
+  const replies = {}
+  const { session, first, second, called, timers } = roomApp(t, replies)
+  await session.create('测试房间', first)
+  await new Promise(setImmediate)
+  assert.equal(session.paused, true)
+  replies.sync_player = () => stale.promise
+  const polling = timers.advance(3000)
+  await new Promise(setImmediate)
+  const a = session.togglePause()
+  const b = session.togglePause()
+  await Promise.all([a, b])
+  assert.deepEqual(called('player_operation').map(item => item.body.pause), [1, 2])
+  await Promise.all([session.advance(1), session.advance(1)])
+  assert.deepEqual(called('switch_song').map(item => item.body.hash), [first.hash, second.hash])
+  stale.resolve({ hash: first.hash, pause: 2, progress: 34 })
+  await polling
+  assert.equal(session.song.hash, second.hash)
+  assert.equal(session.paused, false)
+  const queued = session.seek(43)
+  assert.ok(await session.leave())
+  assert.equal(await queued, false)
+  assert.equal(called('player_operation').length, 2)
+  assert.equal(session.room, null)
+})
+
+test('together preserves the latest lobby request and releases local playback on a failed network leave', async t => {
+  const slow = deferred()
+  const replies = { list: ({ page }) => page === 2 ? slow.promise : { list: [{ room_id: '1' }], is_end: 1 } }
+  const { app, session, id } = roomApp(t, replies)
+  const old = session.load('music', 2)
+  await session.load('study', 1)
+  slow.resolve({ list: [{ roomid: '2' }] })
+  assert.equal(await old, false)
+  assert.equal(session.rooms[0].id, '1')
+  await session.join(id)
+  await new Promise(setImmediate)
+  replies.leave = () => { throw Object.assign(new Error('offline'), { code: 'TOGETHER_NETWORK' }) }
+  assert.ok(await session.leave())
+  assert.equal(session.room, null)
+  assert.match(app.libraryNotice.value, /尚未确认离房/)
+})
+
+test('together initialization failure cleans only its new room, recovery avoids duplicate join and stale sync cannot cross accounts', async t => {
+  const gate = deferred()
+  const replies = { initialize: () => { throw new Error('private') }, sync_player: () => gate.promise }
+  const { app, session, first, called, id } = roomApp(t, replies)
+  assert.equal(await session.create('房间', first), false)
+  assert.equal(called('dismiss')[0].body.room_id, id)
+  assert.equal(session.room, null)
+  assert.doesNotMatch(app.libraryNotice.value, /private/)
+  replies.status = { groupid: id, is_owner: 1, room_state: 1 }
+  assert.equal(await session.join('999'), false)
+  assert.equal(session.existingId, id)
+  assert.ok(await session.join(id))
+  assert.equal(called('join').length, 0)
+  assert.equal(session.room.owner, true)
+  app.handleAuthExpired()
+  gate.resolve({ hash: first.hash })
+  await new Promise(setImmediate)
+  assert.equal(called('sync_player')[0].signal.aborted, true)
+  assert.equal(session.song, null)
+  assert.equal(session.messages.length, 0)
+  assert.equal(session.existingId, '')
+})
+
+test('together study uses its own group, honors chat policy and releases on room closure', async t => {
+  const replies = { detail: { allow_chat: 0 }, status: { room_state: 0, groupid: '1234' } }
+  const { session, first, called, id, timers } = roomApp(t, replies)
+  await session.load('study')
+  await session.join(id)
+  await new Promise(setImmediate)
+  assert.equal(called('join')[0].body.biz, '1000')
+  assert.equal(called('sync_player')[0].domain, 'study')
+  assert.equal(called('playlist')[0].domain, 'study')
+  assert.equal(await session.order(first), false)
+  assert.equal(await session.send('不可发送'), false)
+  replies.sync_player = () => { throw Object.assign(new Error('房间不存在'), { code: 'TOGETHER_FAILED', businessCode: 55006 }) }
+  await timers.advance(3000)
+  assert.equal(session.room, null)
+  assert.equal(session.song, null)
+})
 
 test('main wallpaper waits for its own generated theme and later manual selection is preserved', async () => {
   const first = 'a'.repeat(64)
@@ -1180,6 +1412,34 @@ test('remembering a close choice outside settings updates its controls without l
   } finally { view.dispose() }
 })
 
+test('the volume curve is opt-in, searchable and saved independently of the slider percentage', async () => {
+  for (const value of [undefined, 'true', 1, false, true]) {
+    const loaded = loadStore({ get: async () => ({ playback: { volumeCurveEnabled: value } }) })
+    await loaded.initSettings()
+    const store = loaded.useSettingsStore()
+    assert.equal(store.defaults().playback.volumeCurveEnabled, false)
+    assert.equal(store.settings.playback.volumeCurveEnabled, value === true)
+  }
+  const fixture = await queuedSettingsFixture()
+  const view = loadSettingsView(fixture.store)
+  try {
+    const option = view.playbackOptions.find(option => option.id === 'volumeCurveEnabled')
+    assert.match(option.label, /音量曲线/)
+    view.sectionRefs.playback.value = { querySelectorAll: () => [{ textContent: option.label }] }
+    view.searchQuery.value = '音量曲线'
+    assert.equal(view.searchResults.value[0].id, 'playback')
+    for (const enabled of [true, false]) {
+      view.localSettings.playback.volumeCurveEnabled = enabled
+      const saving = view.flushEditableSettings()
+      await fixture.flush()
+      fixture.commit(fixture.requests.length - 1)
+      assert.equal(await saving, true)
+      assert.equal(fixture.current().playback.volumeCurveEnabled, enabled)
+      assert.equal(fixture.current().session.playbackState.volume, 80)
+    }
+  } finally { view.dispose() }
+})
+
 test('renderer settings migrate the previous restart preference and preserve explicit toggles', async () => {
   for (const value of [undefined, true, false, 'true', 'false', 1, 0, null, {}, []]) {
     const playback = value === undefined ? {} : { restartOnPreviousNearEnd: value }
@@ -1360,6 +1620,30 @@ test('settings initialization handles a rejected persistence operation', async (
   assert.equal(writes, 1)
   assert.equal(storeModule.useSettingsStore().ready.value, true)
   assert.ok(storeModule.useSettingsStore().error.value)
+})
+
+test('a patch with no snapshot reply commits only the sent volume and rolls back a failed later edit', async () => {
+  const gate = deferred()
+  const started = deferred()
+  let calls = 0
+  const loaded = loadStore({
+    get: async () => calls ? null : { session: { playlist: [{ hash: 'A' }] } },
+    async patch() {
+      if (++calls === 1) { started.resolve(); return gate.promise }
+      throw new Error('Later write failed')
+    }
+  })
+  await loaded.initSettings()
+  const store = loaded.useSettingsStore()
+  const volume = store.saveSessionSnapshot({ playbackState: { volume: 17 } })
+  await started.promise
+  const later = assert.rejects(store.updateSettings({ playback: { volumeCurveEnabled: true } }), /Later write failed/)
+  gate.resolve()
+  await volume
+  await later
+  assert.equal(store.settings.session.playlist[0].hash, 'A')
+  assert.equal(store.settings.session.playbackState.volume, 17)
+  assert.equal(store.settings.playback.volumeCurveEnabled, false)
 })
 
 test('an earlier settings broadcast cannot erase a pending session when another edit is queued', async () => {
@@ -2179,6 +2463,47 @@ test('disabling shortcuts during an in-flight registration removes the stale key
   await app.dispose()
 })
 
+test('hidden playback cannot auto-open full-screen lyrics and restores the idle delay on show', async () => {
+  let report
+  let opened = 0
+  const timers = new Map()
+  const app = loadApp({
+    onWindowVisibility(callback) { report = callback; return () => { report = null } }
+  }, {
+    settings: { playback: { fullscreenLyrics: true } },
+    setTimeout(callback, ms) { timers.set(callback, ms); return callback },
+    clearTimeout(callback) { timers.delete(callback) }
+  })
+  const idleTimers = () => [...timers].filter(([, ms]) => ms === 60000).map(([callback]) => callback)
+  app.mount()
+  app.currentSong.value = { hash: 'current' }
+  app.musicPlayerRef.value = { isPlaying: true, showLyrics() { opened++ } }
+  app.resetAutoLyricTimer()
+  const [stale] = idleTimers()
+  report(false)
+  assert.equal(app.windowVisible.value, false)
+  stale()
+  app.resetAutoLyricTimer()
+  assert.equal(idleTimers().length, 0)
+  assert.equal(opened, 0)
+  app.setInstallPreparation(true)
+  report(true)
+  assert.equal(idleTimers().length, 0, 'restoring a blocked install window must not arm automatic lyrics')
+  report(false)
+  app.setInstallPreparation(false)
+  report(true)
+  assert.equal(app.windowVisible.value, true)
+  assert.equal(idleTimers().length, 1)
+  idleTimers()[0]()
+  assert.equal(opened, 1)
+  app.handleLyricViewChanged(true)
+  report(false)
+  report(true)
+  assert.equal(idleTimers().length, 0)
+  await app.dispose()
+  assert.equal(report, null)
+})
+
 test('root unmount releases IPC listeners and paused audio remains resumable', async () => {
   const released = []
   const app = loadApp({
@@ -2580,7 +2905,7 @@ test('continuous playback saves fresh positions at checkpoints without another u
   assert.equal(writes[1].playbackState.currentTime, 52)
 })
 
-test('pause, volume and play mode save immediately and clearing removes the old session', async t => {
+test('pause and mode still save immediately while a volume drag sends only the final percentage', async t => {
   const clock = sessionClock()
   const writes = []
   const app = loadApp({}, {
@@ -2604,14 +2929,24 @@ test('pause, volume and play mode save immediately and clearing removes the old 
   assert.equal(writes[0].playbackState.isPlaying, false)
   assert.equal(writes[0].playbackState.currentTime, 42)
   assert.equal(clock.pending(), 0, 'the immediate pause save cancels an older debounced save')
-  playing.player.volume = 25
-  await vue.nextTick()
+  for (const volume of [20, 45, 80, 0, 25]) {
+    playing.player.volume = volume
+    await vue.nextTick()
+    await clock.advance(100)
+  }
+  await clock.advance(199)
+  assert.equal(writes.length, 1, 'input events must not collect and save a full session')
+  await clock.advance(1)
   assert.equal(writes.length, 2)
-  assert.equal(writes[1].playbackState.volume, 25)
+  assert.deepEqual(JSON.parse(JSON.stringify(writes[1])), { playbackState: { volume: 25 } })
+  playing.player.volume = 35
+  await vue.nextTick()
   playing.player.playMode = 'single'
   await vue.nextTick()
   assert.equal(writes.length, 3)
   assert.equal(writes[2].playbackState.playMode, 'single')
+  assert.equal(writes[2].playbackState.volume, 35)
+  assert.equal(clock.pending(), 0)
 
   app.handleClearPlaylist()
   await vue.nextTick()
@@ -2621,6 +2956,63 @@ test('pause, volume and play mode save immediately and clearing removes the old 
   assert.equal(cleared.playlistIndex, 0)
   assert.equal(cleared.playbackState.currentTime, 0)
   assert.equal(cleared.playbackState.isPlaying, false)
+})
+
+test('a volume drag defers the checkpoint and preserves pending edits, unload and recovery preferences', async t => {
+  const clock = sessionClock()
+  const writes = []
+  const app = loadApp({}, {
+    ...clock, settingsReady: true,
+    settings: { software: { restorePlaylist: true, restorePlaybackState: true } },
+    saveSessionSnapshot: async snapshot => { writes.push(snapshot) }
+  })
+  t.after(() => app.dispose())
+  const { player, audio } = sessionPlayer({ hash: 'A' })
+  app.playlist.value = Array.from({ length: 1000 }, (_, i) => ({ hash: i ? String(i) : 'A' }))
+  app.currentSong.value = app.playlist.value[0]
+  app.musicPlayerRef.value = player
+  await vue.nextTick()
+  app.mount()
+  await clock.advance(4900)
+  writes.length = 0
+  let samples = 0
+  const read = player.getPlaybackSnapshot
+  player.getPlaybackSnapshot = () => { samples++; return read.call(player) }
+  for (let i = 0; i < 360; i++) {
+    player.volume = 25 + i % 24
+    await vue.nextTick()
+    await clock.advance(16)
+  }
+  assert.equal(samples, 0, 'crossing two five-second checkpoints must not capture the queue during the drag')
+  audio.currentTime = 55
+  await clock.advance(300)
+  assert.equal(samples, 1)
+  assert.equal(writes[0].playlist.length, 1000)
+  assert.equal(writes[0].playbackState.currentTime, 55)
+  assert.equal(writes[0].playbackState.volume, 48)
+  app.playlist.value.push({ hash: 'new' })
+  await vue.nextTick()
+  player.volume = 50
+  await vue.nextTick()
+  await clock.advance(300)
+  assert.equal(writes[1].playlist.length, 1001)
+  assert.equal(writes[1].playbackState.volume, 50)
+  player.volume = 60
+  await vue.nextTick()
+  app.dispatchWindowEvent('beforeunload')
+  assert.equal(writes[2].playbackState.volume, 60)
+  await clock.advance(300)
+  assert.equal(writes.length, 3)
+  player.volume = 75
+  await vue.nextTick()
+  app.settings.software.restorePlaybackState = false
+  await vue.nextTick()
+  writes.length = 0
+  await clock.advance(300)
+  player.volume = 65
+  await vue.nextTick()
+  await clock.advance(300)
+  assert.equal(writes.length, 0, 'playlist-only recovery must not save a volume patch')
 })
 
 test('failed checkpoint persistence is retried with the next actual playback position', async t => {

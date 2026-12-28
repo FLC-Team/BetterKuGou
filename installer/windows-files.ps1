@@ -1,6 +1,6 @@
 ﻿param(
     [Parameter(Mandatory = $true, Position = 0)]
-    [ValidateSet('validate', 'prepare', 'commit', 'finish', 'rollback', 'uninstall')]
+    [ValidateSet('validate', 'prepare', 'quickempty', 'quickverify', 'quickcopy', 'commit', 'finish', 'rollback', 'uninstall')]
     [string] $Action
 )
 
@@ -196,6 +196,109 @@ function Get-Inventory([string] $Root) {
         }
     }
     return @{ files = $files.ToArray(); directories = $directories.ToArray() }
+}
+
+# Only the application creates the temporary cache. Never use it as a destination
+# for elevated writes or let it overlap the live installation or the transaction.
+function Get-QuickPayload {
+    $payload = Get-AbsolutePath $env:BK_QUICK_PAYLOAD
+    if (!$registered -or $payload -notmatch '\\bk-quick-[0-9a-f]{32}\\payload$' -or
+        [IO.DriveInfo]::new([IO.Path]::GetPathRoot($payload)).DriveType -notin @('Fixed', 'Removable')) {
+        throw '快速更新缓存位置无效。'
+    }
+    foreach ($root in @($target, $workspace, $stage, $previous)) {
+        if ($root -and (($payload + '\').StartsWith($root + '\', [StringComparison]::OrdinalIgnoreCase) -or
+            ($root + '\').StartsWith($payload + '\', [StringComparison]::OrdinalIgnoreCase))) {
+            throw '快速更新缓存不能位于安装目录或工作目录内。'
+        }
+    }
+    Assert-DirectoryPath $payload
+    if (![IO.Directory]::Exists($payload)) { throw '找不到快速更新缓存。' }
+    return $payload
+}
+
+# The manifest is extracted from the installer into its private plugin directory.
+# Match the full file and directory sets before letting any cached bytes into the stage.
+function Get-QuickManifest {
+    $path = Get-AbsolutePath $env:BK_QUICK_MANIFEST
+    Assert-DirectoryPath ([IO.Path]::GetDirectoryName($path))
+    $record = Read-Record $path
+    if ($record.product -ne 'BetterKuGou' -or $record.format -ne 'quick-v1' -or
+        $record.files -isnot [array] -or $record.directories -isnot [array]) {
+        throw '快速更新文件清单无效。'
+    }
+    $files = [Collections.Generic.Dictionary[string, object]]::new([StringComparer]::OrdinalIgnoreCase)
+    $directories = [Collections.Generic.HashSet[string]]::new([StringComparer]::OrdinalIgnoreCase)
+    foreach ($relative in $record.directories) {
+        if ($relative -isnot [string] -or !$directories.Add($relative)) { throw '快速更新目录清单无效。' }
+    }
+    foreach ($item in $record.files) {
+        if ($item.path -isnot [string] -or $item.path -in @($manifestName, $uninstallerExe) -or
+            $item.sha256 -isnot [string] -or $item.sha256 -notmatch '\A[0-9a-f]{64}\z' -or
+            ($item.length -isnot [long] -and $item.length -isnot [int]) -or $item.length -lt 0) {
+            throw '快速更新文件条目无效。'
+        }
+        $files.Add($item.path, $item)
+    }
+    foreach ($required in @($appExe, 'resources\app.asar')) {
+        if (!$files.ContainsKey($required) -or !$files[$required].length) { throw "快速更新清单缺少有效文件。$required" }
+    }
+    return @{ files = $files; directories = $directories }
+}
+
+# Enumerated, validated relative paths are the only paths used for I/O. Reading
+# through streams avoids propagating NTFS alternate streams or source permissions.
+function Test-QuickFiles([string] $Root, $Inventory, $Expected, [bool] $Copy, [bool] $WithUninstaller) {
+    if ($null -ne (Get-Attributes ([IO.Path]::Combine($Root, $manifestName))) -or
+        !$Expected.directories.SetEquals($Inventory.directories) -or
+        $Inventory.files.Length -ne ($Expected.files.Count + [int] $WithUninstaller)) {
+        throw '快速更新文件列表与安装包不一致。'
+    }
+    foreach ($relative in $Inventory.files) {
+        if ($WithUninstaller -and $relative -eq $uninstallerExe) { continue }
+        if (!$Expected.files.ContainsKey($relative)) { throw "快速更新包含未知文件。$relative" }
+    }
+    if ($Copy) {
+        foreach ($relative in $Inventory.directories) {
+            $directory = [IO.Path]::Combine($stage, $relative)
+            Assert-DirectoryPath $directory
+            [void][IO.Directory]::CreateDirectory($directory)
+        }
+    }
+    $hash = [Security.Cryptography.SHA256]::Create()
+    try {
+        foreach ($relative in $Inventory.files) {
+            if ($WithUninstaller -and $relative -eq $uninstallerExe) { continue }
+            $item = $Expected.files[$relative]
+            $source = [IO.Path]::Combine($Root, $relative)
+            if (!(Test-OrdinaryFile $source)) { throw "快速更新文件不存在。$relative" }
+            $inputStream = [IO.File]::OpenRead($source)
+            try {
+                if ($inputStream.Length -ne $item.length) { throw "快速更新文件大小不符。$relative" }
+                if ($Copy) {
+                    $destination = [IO.Path]::Combine($stage, $relative)
+                    Assert-DirectoryPath ([IO.Path]::GetDirectoryName($destination))
+                    $outputStream = [IO.File]::Open($destination, [IO.FileMode]::CreateNew, [IO.FileAccess]::ReadWrite, [IO.FileShare]::None)
+                    try {
+                        $inputStream.CopyTo($outputStream)
+                        $outputStream.Position = 0
+                        $digest = $hash.ComputeHash($outputStream)
+                    } finally {
+                        $outputStream.Dispose()
+                    }
+                } else {
+                    $digest = $hash.ComputeHash($inputStream)
+                }
+                if ([BitConverter]::ToString($digest).Replace('-', '') -ne $item.sha256) {
+                    throw "快速更新文件 SHA256 校验失败。$relative"
+                }
+            } finally {
+                $inputStream.Dispose()
+            }
+        }
+    } finally {
+        $hash.Dispose()
+    }
 }
 
 function Get-Manifest([string] $Root) {
@@ -442,6 +545,23 @@ try {
     $result = $null
 
     switch ($Action) {
+        'quickempty' {
+            $payload = Get-QuickPayload
+            if ([IO.Directory]::GetFileSystemEntries($payload).Length) { throw '快速更新缓存文件夹必须为空。' }
+        }
+        'quickverify' {
+            $payload = Get-QuickPayload
+            Test-QuickFiles $payload (Get-Inventory $payload) (Get-QuickManifest) $false $false
+        }
+        'quickcopy' {
+            $payload = Get-QuickPayload
+            if ($null -eq $transaction -or $packageVersion -ne $transaction.version -or $transaction.committed -or
+                ![IO.Directory]::Exists($stage) -or [IO.Directory]::Exists($previous) -or
+                [IO.Directory]::GetFileSystemEntries($stage).Length) {
+                throw '快速更新需要本次安装的空暂存目录。'
+            }
+            Test-QuickFiles $payload (Get-Inventory $payload) (Get-QuickManifest) $true $false
+        }
         'validate' {
             Assert-InstallDestination $transaction
             $oldRoot = if ([IO.Directory]::Exists($previous)) { $previous } else { $target }
@@ -482,6 +602,11 @@ try {
             }
             Assert-InstallDestination $transaction
             $inventory = Get-Inventory $stage
+            if ($env:BK_QUICK_MANIFEST) {
+                # The original process can take time to save and quit after the copy.
+                # Recheck the exact tree before switching, excluding only NSIS's own uninstaller.
+                Test-QuickFiles $stage $inventory (Get-QuickManifest) $false $true
+            }
             foreach ($relative in @($appExe, $uninstallerExe, 'resources\app.asar')) {
                 if ($relative -notin $inventory.files -or [IO.FileInfo]::new([IO.Path]::Combine($stage, $relative)).Length -le 0) {
                     throw "安装包缺少有效文件。$relative"

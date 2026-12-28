@@ -59,7 +59,12 @@ function loadMain({ packaged = false, platform = 'linux', arch = 'x64', appImage
         globalShortcut: { unregisterAll() {} },
         dialog: { async showMessageBox() { throw new Error('unexpected native message box') } },
         shell: { async openPath(target) { timeline.push(['open', target]); return '' }, showItemInFolder(target) { timeline.push(['reveal', target]) } },
-        nativeImage: { createFromPath: () => ({}) }, Tray: class {}, Menu: {}
+        nativeImage: { createFromPath: () => ({ isEmpty: () => true }) },
+        Tray: class extends EventEmitter {
+          setToolTip() {}
+          setContextMenu(items) { this.items = items }
+        },
+        Menu: { buildFromTemplate: items => items }
       }
       if (name === './logger') return quiet
       if (name === 'fs') return {
@@ -71,6 +76,7 @@ function loadMain({ packaged = false, platform = 'linux', arch = 'x64', appImage
           return packageType
         }
       }
+
       if (name === './services/lyricLibraryService') return { createLyricLibraryService: () => ({ configure() {}, stop: async () => {} }) }
       if (name === './services/playlistCacheService') return { createPlaylistCacheService: () => ({ configure() {}, stop: async () => {} }) }
       if (name === './services/musicDownloadService') return { createMusicDownloadService: () => ({ configure: async () => {}, setSession: async () => {}, stop: async () => {} }) }
@@ -87,7 +93,7 @@ function loadMain({ packaged = false, platform = 'linux', arch = 'x64', appImage
     console: quiet, global: {}, setTimeout: () => 1, clearTimeout() {}, setInterval: () => 1, clearInterval() {}
   })
   vm.runInContext(fs.readFileSync(path.join(__dirname, '../electron/main.js'), 'utf8'), context)
-  const api = vm.runInContext('({initializeUpdateService, createWindow, subscribeToSettingsUpdates, performApplicationCleanup})', context)
+  const api = vm.runInContext('({initializeUpdateService, createWindow, createTray, subscribeToSettingsUpdates, performApplicationCleanup})', context)
   api.createWindow()
   api.initializeUpdateService()
   api.subscribeToSettingsUpdates()
@@ -122,33 +128,57 @@ test('update resources resolve in development and packaged apps; startup and shu
   }
 })
 
-test('packaged Linux passes its native package marker to the updater, with AppImage launch taking precedence', () => {
-  for (const [settings, expected] of [
-    [{ packageType: 'deb\n' }, 'deb'],
-    [{ packageType: 'rpm' }, 'rpm'],
-    [{ packageType: 'rpm', appImage: '/opt/BetterKuGou.AppImage' }, 'AppImage'],
-    [{ packageType: 'unknown' }, null],
-    [{ packageType: 'deb', packaged: false }, null],
-    [{ packageType: 'deb', platform: 'darwin' }, null]
-  ]) {
-    const f = loadMain({ packaged: true, arch: 'arm64', ...settings })
-    assert.equal(f.options().arch, 'arm64')
-    assert.equal(f.options().preferredFormat, expected)
-  }
-})
-
 test('update IPC rejects auxiliary windows and subframes before operating', async () => {
   const f = loadMain()
   for (const event of [{ sender: {}, senderFrame: {} }, { sender: f.event.sender, senderFrame: {} }]) {
     for (const action of ['get-state', 'check', 'download', 'cancel']) {
       assert.throws(() => f.invoke(action, event), /主窗口/)
     }
-    for (const action of ['install', 'reveal']) {
+    for (const action of ['install', 'reveal', 'open-installer', 'restart', 'defer']) {
       const result = await f.invoke(action, event)
       assert.equal(result.success, false)
     }
   }
   assert.equal(f.timeline.some(([name]) => ['open', 'confirm', 'verify', 'check', 'download', 'cancel'].includes(name)), false)
+})
+
+test('quick installation stays in the player and only restart requests relaunch', async () => {
+  const f = loadMain({ packaged: true })
+  const calls = []
+  f.service.getState = () => ({ status: 'downloaded', quickUpdate: true })
+  f.service.prepareUpdate = () => calls.push('prepare')
+  f.service.deferUpdate = () => calls.push('defer')
+  f.service.applyUpdate = restart => calls.push(restart)
+  for (const action of ['install', 'defer', 'restart']) {
+    assert.equal((await f.invoke(action, f.event, 'untrusted-input')).success, true)
+  }
+  assert.deepEqual(calls, ['prepare', 'defer', true])
+  assert.equal(f.timeline.some(([action]) => ['open', 'confirm', 'stop', 'quit'].includes(action)), false)
+  const manual = f.invoke('open-installer')
+  await flush()
+  f.respond(f.prompt(), 'cancel')
+  assert.equal((await manual).canceled, true)
+})
+
+test('normal exit hands off once before cleanup, minimizing to tray never applies an update', async () => {
+  for (const action of ['tray', 'exit', 'tray-exit']) {
+    const f = loadMain({ packaged: true })
+    const calls = []
+    let status = 'readyToRestart'
+    f.service.getState = () => ({ status, quickUpdate: true })
+    f.service.applyUpdate = restart => { calls.push(restart); status = 'applying' }
+    if (action === 'tray-exit') {
+      const quit = f.api.createTray().items.find(item => item.label === '退出应用')
+      await quit.click()
+      await quit.click()
+    } else {
+      f.requestClose()
+      f.respond(f.prompt(), action)
+      await flush()
+    }
+    assert.deepEqual(calls, action === 'tray' ? [] : [false])
+    assert.equal(f.timeline.some(([name]) => ['stop', 'quit'].includes(name)), false)
+  }
 })
 
 test('saved policies are passed to the update service and main-window checks return state', () => {
@@ -281,4 +311,19 @@ test('renderer update preferences migrate identically and never retain an automa
   }
   await store.overwriteSettings({ software: { updates: { autoCheck: false, autoDownload: true, channel: 'beta' } } })
   assert.deepEqual(JSON.parse(JSON.stringify(store.settings.software.updates)), { autoCheck: false, autoDownload: true, channel: 'beta' })
+})
+
+test('packaged Linux passes its native package marker to the updater, with AppImage launch taking precedence', () => {
+  for (const [settings, expected] of [
+    [{ packageType: 'deb\n' }, 'deb'],
+    [{ packageType: 'rpm' }, 'rpm'],
+    [{ packageType: 'rpm', appImage: '/opt/BetterKuGou.AppImage' }, 'AppImage'],
+    [{ packageType: 'unknown' }, null],
+    [{ packageType: 'deb', packaged: false }, null],
+    [{ packageType: 'deb', platform: 'darwin' }, null]
+  ]) {
+    const f = loadMain({ packaged: true, arch: 'arm64', ...settings })
+    assert.equal(f.options().arch, 'arm64')
+    assert.equal(f.options().preferredFormat, expected)
+  }
 })

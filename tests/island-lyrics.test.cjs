@@ -253,6 +253,65 @@ test('opening commits the preference then replays the complete paused snapshot w
   assert.equal(fixture.last(win, 'settings-update')[0].showTranslation, true)
 })
 
+test('island volume follows the main frame and replays without resetting the lyric clock', async t => {
+  const fixture = islandFixture(t)
+  fixture.publish('track-update', { trackId: 'song', title: 'Song' })
+  fixture.publish('volume-update', 52.5, false)
+  const win = await fixture.open()
+  assert.deepEqual(plain(fixture.last(win, 'volume-update')), [{ volume: 52.5, isMuted: false }])
+  fixture.publish('playback-state', 'playing')
+  fixture.publish('time-update', 12500, { trackId: 'song', duration: 60000, advancing: true })
+  const start = win.messages.length
+  fixture.ipc.emit('player:volume-update', fixture.event(win), 88, false)
+  fixture.ipc.emit('player:volume-update', { sender: fixture.main.webContents, senderFrame: {} }, 88, false)
+  for (const value of [-1, 101, NaN, Infinity, '40', null]) fixture.publish('volume-update', value, false)
+  fixture.publish('volume-update', 40, 'false')
+  fixture.publish('volume-update', 40, false)
+  fixture.publish('volume-update', 40, true)
+  assert.deepEqual(plain(win.messages.slice(start)), [
+    ['island-lyric:volume-update', { volume: 40, isMuted: false }],
+    ['island-lyric:volume-update', { volume: 40, isMuted: true }]
+  ])
+  await fixture.invoke('island-lyric:close', win)
+  const reopened = await fixture.open()
+  assert.deepEqual(plain(fixture.last(reopened, 'volume-update')), [{ volume: 40, isMuted: true }])
+  assert.equal(fixture.last(reopened, 'time-update')[0], 12500)
+})
+
+test('only a ready island can send mute or integer volume commands to the main player', async t => {
+  const fixture = islandFixture(t)
+  fixture.update({ islandLyrics: { mode: 'floating' } })
+  const win = await fixture.open()
+  const control = fixture.handlers.get('island-lyric:control')
+  const island = fixture.event(win)
+  fixture.publish('track-update', { trackId: 'song', title: 'Song' })
+  assert.equal((await control(island, 'toggle-mute')).success, false, 'wait for the player volume')
+  fixture.publish('volume-update', 40, false)
+  for (const event of [fixture.event(fixture.main), { sender: win.webContents, senderFrame: {} }]) {
+    assert.equal((await control(event, 'set-volume', 15)).success, false)
+    assert.equal((await control(event, 'toggle-mute')).success, false)
+  }
+  for (const value of [undefined, null, '42', -1, 101, 12.5, NaN, Infinity]) {
+    assert.equal((await control(island, 'set-volume', value)).success, false)
+  }
+  for (const value of [0, 42, 100]) assert.equal((await control(island, 'set-volume', value)).success, true)
+  assert.equal((await control(island, 'toggle-mute')).success, true)
+  fixture.main.webContents.emit('did-start-navigation', {}, 'app://reload', false, true)
+  assert.deepEqual(fixture.last(win, 'volume-update'), [null])
+  fixture.ipc.emit('renderer:ready', fixture.event(fixture.main))
+  assert.equal((await control(island, 'set-volume', 10)).success, false, 'do not reuse a previous renderer’s volume')
+  fixture.publish('volume-update', 30, false)
+  fixture.notifyInstallPreparation({ requestId: 'controlled', phase: 'prepare' })
+  assert.equal((await control(island, 'set-volume', 10)).success, false)
+  assert.equal((await control(island, 'toggle-mute')).success, false)
+  const commands = window => window.messages.filter(([channel]) => channel === 'player:control')
+  assert.deepEqual(commands(fixture.main), [
+    ['player:control', 'set-volume', 0], ['player:control', 'set-volume', 42],
+    ['player:control', 'set-volume', 100], ['player:control', 'toggle-mute']
+  ])
+  assert.deepEqual(commands(win), [])
+})
+
 test('same-title tracks reject stale lyrics and time, preserve metadata updates, and clear on stop and reopen', async t => {
   const fixture = islandFixture(t)
   const win = await fixture.open()
@@ -659,6 +718,10 @@ test('island preload exposes fixed validated operations and independently dispos
   assert.equal(api.send, undefined)
   assert.equal(api.invoke, undefined)
   assert.equal((await api.control('unrestricted')).success, false)
+  const invalidLevels = [undefined, null, '42', -1, 101, NaN, Infinity]
+  for (const value of invalidLevels) exposed.electronAPI.updateVolume(value, false)
+  for (const value of [...invalidLevels, 12.5]) assert.equal((await api.control('set-volume', value)).success, false)
+  exposed.electronAPI.updateVolume(30, 'true')
   assert.equal((await api.setTranslation('false')).success, false)
   api.setInteractive(1)
   assert.equal(invoked.length, 0)
@@ -676,6 +739,18 @@ test('island preload exposes fixed validated operations and independently dispos
   api.openMainWindow('arbitrary-channel')
   api.requestRaise('arbitrary-channel')
   assert.deepEqual(sent, [['island-lyric:set-interactive', true], ['island-lyric:set-interactive', false], ['island-lyric:open-main'], ['island-lyric:raise']])
+  exposed.electronAPI.updateVolume(12.5, true)
+  assert.deepEqual(sent.at(-1), ['player:volume-update', 12.5, true])
+  await api.control('set-volume', 0)
+  await api.control('toggle-mute')
+  assert.deepEqual(invoked.slice(-2), [['island-lyric:control', 'set-volume', 0], ['island-lyric:control', 'toggle-mute']])
+  const commands = []
+  const releaseControl = exposed.electronAPI.onPlayerControl((...args) => commands.push(args))
+  ipc.emit('player:control', { sender: 'privileged object' }, 'set-volume', 42)
+  ipc.emit('player:control', {}, 'next')
+  releaseControl()
+  ipc.emit('player:control', {}, 'toggle-mute')
+  assert.deepEqual(commands, [['set-volume', 42], ['next']])
   const previousTrack = { trackId: 'previous', title: 'Previous', artist: 'Unknown', cover: null }
   const currentTrack = { ...previousTrack, trackId: 'current', title: 'Current' }
   exposed.electronAPI.updateTrack(currentTrack, { id: 2, natural: true, ignored: true })
@@ -690,6 +765,7 @@ test('island preload exposes fixed validated operations and independently dispos
     ['onLyricUpdate', 'lyric-update', [{ time: 0, text: 'Lyric' }]],
     ['onTimeUpdate', 'time-update', 2500],
     ['onPlaybackUpdate', 'playback-update', { playing: false, available: true }],
+    ['onVolumeUpdate', 'volume-update', { volume: 45, isMuted: true }],
     ['onSettingsUpdate', 'settings-update', { showTranslation: false }],
     ['onPointerUpdate', 'pointer-update', { clientX: 24, clientY: -10 }],
     ['onError', 'error', 'Controlled error']

@@ -42,6 +42,17 @@ test('cursor preference applies at window load and a newer broadcast wins over a
   assert.equal(attributes.has(attribute), false)
 })
 
+test('native visibility delivers only the window state and releases its listener', () => {
+  const { exposed, ipc } = loadBridge()
+  const values = []
+  const dispose = exposed.electronAPI.onWindowVisibility((...args) => values.push(args))
+  ipc.emit('window:visibility', { sender: 'private' }, false)
+  ipc.emit('window:visibility', {}, true)
+  dispose()
+  assert.deepEqual(values, [[false], [true]])
+  assert.equal(ipc.listenerCount('window:visibility'), 0)
+})
+
 test('diagnostic export exposes only supported scopes and never passes an output path', async () => {
   const { exposed, invoked } = loadBridge()
   const { logs } = exposed.electronAPI
@@ -182,9 +193,13 @@ test('updates expose fixed operations and release state subscriptions without le
   await updates.cancel()
   await updates.revealDownloadedFile()
   await updates.requestInstall()
+  await updates.openInstaller('ignored')
+  await updates.defer('ignored')
+  await updates.restart('ignored')
   assert.deepEqual(invoked.map(args => Array.from(args)), [
     ['updates:get-state'], ['updates:check'], ['updates:download', 123],
-    ['updates:cancel'], ['updates:reveal'], ['updates:install']
+    ['updates:cancel'], ['updates:reveal'], ['updates:install'],
+    ['updates:open-installer'], ['updates:defer'], ['updates:restart']
   ])
   const received = []
   const dispose = updates.onState((...args) => received.push(args))

@@ -37,7 +37,9 @@ function acceptState(state) {
 
 const removeState = api.onState(acceptState)
 const removeFrame = api.onFrame(frame => {
-  if (frame.revision === active.revision) plot.render(active.preferences.mode, frame, active.preferences.sensitivity)
+  if (frame.revision !== active.revision) return
+  const { mode, sensitivity, smoothing } = active.preferences
+  plot.render(mode, frame, sensitivity, { smoothing })
 })
 await api.getState().then(acceptState)
 close.addEventListener('click', async () => {

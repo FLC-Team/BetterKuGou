@@ -541,6 +541,7 @@ function createCacheEngine({ cacheRoot, apiBase = API_BASE, allowLocalTestUrls =
     let result
     try { result = JSON.parse(Buffer.concat(chunks).toString('utf8')) } catch { throw cacheError(response.statusCode >= 400 ? 'NETWORK' : 'INVALID_RESPONSE', '缓存接口响应无效') }
     if (Number(result?.error_code ?? result?.data?.error_code) === 20017) throw cacheError('AUTH_EXPIRED', '登录状态已失效')
+    if (result?.error_code === 'UPSTREAM_AUTH_UNCONFIRMED') throw cacheError('AUTH_UNCONFIRMED', '暂时无法确认登录状态，请稍后重试')
     if (response.statusCode >= 400 || Number(result?.status) === 0) throw cacheError(Number(result?.status) === 0 ? 'PERMISSION' : 'NETWORK', '暂时无法获取完整歌曲')
     return result
   }
@@ -689,10 +690,11 @@ function createCacheEngine({ cacheRoot, apiBase = API_BASE, allowLocalTestUrls =
         delete record.size
         delete record.sha256
       }
-      const permission = ['PERMISSION', 'AUTH_EXPIRED', 'INVALID_AUDIO', 'INVALID_IMAGE', 'INVALID_URL', 'INVALID_RESPONSE'].includes(error.code)
+      const noRetry = ['PERMISSION', 'AUTH_EXPIRED', 'AUTH_UNCONFIRMED', 'INVALID_AUDIO', 'INVALID_IMAGE', 'INVALID_URL', 'INVALID_RESPONSE'].includes(error.code)
       record.attempts = (record.attempts || 0) + 1
-      record.status = error.code === 'SPACE' ? 'space' : !permission && record.attempts < 3 ? 'waiting-network' : 'failed'
-      record.error = { code: error.code || 'CACHE_FAILED', message: error.code === 'SPACE' ? '缓存空间不足' : permission ? '歌曲或封面无法完整缓存' : '缓存下载失败，请联网后重试' }
+      record.status = error.code === 'SPACE' ? 'space' : !noRetry && record.attempts < 3 ? 'waiting-network' : 'failed'
+      record.error = { code: error.code || 'CACHE_FAILED', message: error.code === 'SPACE' ? '缓存空间不足'
+        : error.code === 'AUTH_UNCONFIRMED' ? error.message : noRetry ? '歌曲或封面无法完整缓存' : '缓存下载失败，请联网后重试' }
       record.nextAttempt = Date.now() + Math.min(30_000, Math.max(10, retryBaseDelayMs) * 2 ** record.attempts)
       if (error.code === 'AUTH_EXPIRED' && isCurrent(task)) {
         authPaused = true

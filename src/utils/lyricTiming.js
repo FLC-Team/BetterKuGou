@@ -19,9 +19,9 @@ export function readLyricTiming(key, storage = globalThis.localStorage) {
   try { return normalizeLyricTiming(JSON.parse(raw)) } catch { return normalizeLyricTiming() }
 }
 
-/** Persist only the calibration; the default pair needs no per-song record. */
+/** Persist the offset for this lyric version, removing the record at the default of zero. */
 export function writeLyricTiming(key, timing, storage = globalThis.localStorage) {
   const value = normalizeLyricTiming(timing)
-  if (value.offsetMs === 0 && value.rate === 1000) storage.removeItem(key)
+  if (value.offsetMs === 0) storage.removeItem(key)
   else storage.setItem(key, JSON.stringify(value))
 }

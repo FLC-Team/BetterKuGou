@@ -122,6 +122,7 @@ const baseDefaultSettings = Object.freeze({
     fullscreenLyrics: true,
     enqueueFullPlaylist: true,
     restartOnPreviousNearEnd: false,
+    volumeCurveEnabled: false,
     smoothTrackSwitch: true,
     preloadNextTrack: true,
     skipTrailingSilence: true,
@@ -301,14 +302,20 @@ function loadFromLocalStorage() {
   return null
 }
 
+/** 在指定版本处重建设置，避免较慢的写入把之后的修改提前标记为已提交。 */
+function replaySettings(snapshot, throughVersion = Infinity) {
+  let next = cloneDeep(snapshot)
+  for (const mutation of pendingMutations) {
+    if (mutation.version > throughVersion) break
+    next = mutation.merge ? mergeDeep(next, mutation.patch) : cloneDeep(mutation.patch)
+  }
+  return next
+}
+
 /** 将未提交的编辑重放到主进程快照，避免广播或失败回滚覆盖后续修改。 */
 function applyCommittedSettings(snapshot) {
   committedSnapshot = cloneDeep(snapshot)
-  let next = cloneDeep(snapshot)
-  for (const mutation of pendingMutations) {
-    next = mutation.merge ? mergeDeep(next, mutation.patch) : cloneDeep(mutation.patch)
-  }
-  applySettings(next)
+  applySettings(replaySettings(snapshot))
 }
 
 /** 合并本轮实际编辑；显式整份替换仍保留 reset/import 的替换语义。 */
@@ -335,8 +342,9 @@ function persistSettings() {
   const task = persistQueue.then(async () => {
     if (requestedVersion <= persistedVersion) return
     const sentVersion = mutationVersion
-    const payload = cloneDeep(state.settings)
     const patch = collectPendingWrite()
+    // 桌面端增量写入会返回主进程快照，不为一个音量值预先复制整条响应式队列。
+    const payload = patch && bridge?.patch ? null : cloneDeep(state.settings)
     writeInFlight = true
     bufferedExternalSettings = null
     state.error = null
@@ -350,6 +358,7 @@ function persistSettings() {
         localStorage.setItem(LOCAL_STORAGE_KEY, JSON.stringify(payload))
       }
       const remote = bufferedExternalSettings || (result && typeof result === 'object' ? result : payload)
+        || replaySettings(committedSnapshot, sentVersion)
       pendingMutations = pendingMutations.filter(mutation => mutation.version > sentVersion)
       persistedVersion = sentVersion
       applyCommittedSettings(migrateSettings(remote, defaultSnapshot))
@@ -471,6 +480,7 @@ function migrateSettings(rawSettings, defaults) {
   if (!normalized.playback || typeof normalized.playback !== 'object' || Array.isArray(normalized.playback)) normalized.playback = cloneDeep(defaults.playback)
   normalized.playback.showTranslation = typeof normalized.playback.showTranslation === 'boolean' ? normalized.playback.showTranslation : true
   normalized.playback.restartOnPreviousNearEnd = normalized.playback.restartOnPreviousNearEnd === true
+  normalized.playback.volumeCurveEnabled = normalized.playback.volumeCurveEnabled === true
   for (const key of ['smoothTrackSwitch', 'preloadNextTrack', 'skipTrailingSilence']) {
     normalized.playback[key] = typeof normalized.playback[key] === 'boolean' ? normalized.playback[key] : true
   }
@@ -673,11 +683,10 @@ function getSessionSnapshot() {
   return cloneDeep(state.settings.session || baseDefaultSettings.session)
 }
 
+/** 由现有设置事务合并会话字段，调音量时不再把旧队列和进度装入补丁。 */
 async function saveSessionSnapshot(partial) {
-  if (!partial || typeof partial !== 'object') return
-  const current = cloneDeep(state.settings.session || baseDefaultSettings.session)
-  mergeDeep(current, partial)
-  await updateSettings({ session: current })
+  if (!partial || typeof partial !== 'object' || Array.isArray(partial)) return
+  await updateSettings({ session: partial })
 }
 
 async function resetSessionSnapshot() {

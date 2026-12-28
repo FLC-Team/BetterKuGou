@@ -736,3 +736,53 @@ test('the updater rejects unsupported utility messages and exits when the parent
   await exited
   assert.equal(port.listenerCount('message'), 0)
 })
+
+test('verified installer resource activates quick updates on download, cache reuse and final verification', async t => {
+  const value = Buffer.concat([Buffer.from('MZ'), Buffer.alloc(400000), Buffer.from('BKQuickUpdate\0\0BKQuickUpdateV1\0', 'utf16le')])
+  const raw = rawRelease()
+  const request = normalizedPackage()
+  const metadata = { size: value.length, digest: 'sha256:' + crypto.createHash('sha256').update(value).digest('hex') }
+  Object.assign(raw.assets[0], metadata)
+  Object.assign(request.asset, metadata)
+  const { engine } = createEngine(t, () => ({ headers: {}, body: value }), { officialResponse: () => jsonResponse(raw) })
+  const record = await engine.download(request)
+  assert.equal(record.quickUpdate, true)
+  const cached = await engine.download(request)
+  assert.equal(cached.source, 'cache')
+  assert.equal(cached.quickUpdate, true)
+  assert.equal((await engine.verify({ file: { ...record, quickUpdate: false } })).quickUpdate, true)
+  value[42] = 1
+  fs.writeFileSync(record.path, value)
+  await assert.rejects(engine.verify({ file: record }), { code: 'HASH_MISMATCH' })
+})
+
+test('quick capability preserves beta-channel architecture selection and exact universal fallback', async t => {
+  const version = '1.0.5-pre-3'
+  const value = Buffer.concat([Buffer.from('MZ'), Buffer.from('BKQuickUpdate\0\0BKQuickUpdateV1\0', 'utf16le')])
+  const metadata = { size: value.length, digest: 'sha256:' + crypto.createHash('sha256').update(value).digest('hex') }
+  const tag = `v${version}`
+  const native = ['x64', 'ia32', 'arm64'].map((arch, index) => ({
+    ...rawAsset(tag, `BetterKuGou-v${version}-win-${arch}-setup.exe`, 71 + index), ...metadata
+  }))
+  const universal = { ...rawAsset(tag, `BetterKuGou-v${version}-setup.exe`, 80), ...metadata }
+  for (const arch of ['x64', 'ia32', 'arm64']) {
+    for (const fallback of [false, true]) {
+      await t.test(`${arch}: ${fallback ? 'universal' : 'native'}`, async t => {
+        const raw = rawRelease(version, { prerelease: true, assets: fallback ? [universal] : [...native, universal] })
+        const { engine } = createEngine(t, url => url.startsWith('https://api.github.com/')
+          ? jsonResponse([raw]) : { headers: {}, body: value }, { officialResponse: () => jsonResponse(raw) })
+        const current = { ...target, currentVersion: '1.0.5-pre-2', channel: 'beta', arch }
+        const { release } = await engine.check(current)
+        assert.equal(release.arch, arch)
+        assert.equal(release.assets.length, 1)
+        assert.equal(release.assets[0].arch, fallback ? 'universal' : arch)
+        assert.equal((await engine.check({ ...current, channel: 'stable' })).release, null)
+        const record = await engine.download({ release, asset: release.assets[0] })
+        assert.equal(record.arch, fallback ? 'universal' : arch)
+        assert.equal(record.quickUpdate, true)
+        assert.equal((await engine.verify({ file: record })).quickUpdate, true)
+        assert.equal((await engine.download({ release, asset: release.assets[0] })).source, 'cache')
+      })
+    }
+  }
+})

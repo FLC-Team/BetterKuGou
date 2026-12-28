@@ -19,6 +19,7 @@ const flush = async () => { await new Promise(resolve => setImmediate(resolve));
 /** Mount the panel with real slider events and capture its IPC, observer and canvas boundaries. */
 async function mount(t, save = async () => {}, floating = false) {
   const writes = [], previews = [], plots = [], released = []
+  let suspensions = 0
   const active = vue.ref(true), panel = vue.ref(null)
   let state = { revision: 1, preferences: normalizeAudioVisualizer(), capabilities: { floating } }
   const events = {}
@@ -41,7 +42,7 @@ async function mount(t, save = async () => {}, floating = false) {
   }
   const node = (type, text = '') => ({ type, text, props: {}, children: [], parent: null })
   const renderer = vue.createRenderer({
-    createElement: node, createText: value => node('text', value), createComment: () => node('comment'),
+    createElement: type => node(type), createText: value => node('text', value), createComment: () => node('comment'),
     setText(item, text) { item.text = text }, setElementText(item, text) { item.text = text; item.children = [] },
     patchProp(item, key, _old, value) { item.props[key] = value },
     insert(item, parent, anchor) {
@@ -62,10 +63,11 @@ async function mount(t, save = async () => {}, floating = false) {
     AnimatedSlider: loadAnimatedSlider(), AppNotice: app.component('AppNotice'),
     AnimatedDetails: { render() { return vue.h('details', this.$slots.default()) } }, AnimatedSelect: { render() { return null } },
     MutationObserver: observer('theme'), IntersectionObserver: observer('viewport'),
-    visualizerModeLabel: (await import('../electron/audioVisualizerPlot.mjs')).visualizerModeLabel,
+    ...await import('../electron/audioVisualizerPlot.mjs'),
     getComputedStyle: () => ({ color: '#222', fontFamily: 'Test', getPropertyValue: name => colors[name.slice('--color-'.length)] }),
     createAudioVisualizerPlot: (_canvas, readColors) => ({
-      render: (mode, frame, sensitivity) => plots.push({ mode, frame, sensitivity, colors: readColors() }),
+      render: (mode, frame, sensitivity, options) => plots.push({ mode, frame, sensitivity, options, colors: readColors() }),
+      suspend() { suspensions++ },
       dispose: () => released.push('plot')
     })
   }
@@ -78,7 +80,10 @@ async function mount(t, save = async () => {}, floating = false) {
   const text = item => item.text + item.children.map(text).join('')
   const slider = key => nodes(root).find(item => item.props.id === 'visualizer-' + key).props
   return { active, panel, events, unmount, publish, writes, plots, previews, released, colors, slider,
-    button: label => nodes(root).find(item => item.type === 'button' && text(item) === label),
+    get suspensions() { return suspensions },
+    get canvas() { return nodes(root).find(item => item.type === 'canvas').props },
+    selectMode: mode => nodes(root).find(item => item.props.name === 'audio-visualizer-mode' && item.props.value === mode).props.onChange(),
+    button: label => nodes(root).find(item => item.type === 'button' && text(item).trim() === label),
     edit: (key, value) => slider(key).onInput({ target: { value: String(value) } }) }
 }
 
@@ -157,4 +162,125 @@ test('preview follows category and viewport visibility, repaints with computed t
   assert.deepEqual(ui.previews, [true, false, true, false])
   ui.unmount()
   assert.deepEqual(ui.released.sort(), ['frame', 'plot', 'state', 'theme', 'viewport'])
+})
+
+function spectrumFrame(peakIndex = 40, revision = 1) {
+  const bands = Array(96).fill(-60)
+  bands[peakIndex] = -12
+  return { mode: 'spectrum', revision, maximumHz: 20000, bands }
+}
+
+test('freezing preserves the preview while new frames arrive and resumes immediately at the latest frame', async t => {
+  const ui = await mount(t)
+  ui.events.viewport([{ isIntersecting: true }])
+  assert.equal(ui.button('定格').props.disabled, true)
+  const first = spectrumFrame()
+  ui.events.frame(first)
+  await flush()
+  assert.equal(ui.button('定格').props.disabled, false)
+  ui.button('定格').props.onClick()
+  await flush()
+  const count = ui.plots.length
+  const latest = spectrumFrame(80)
+  ui.events.frame(spectrumFrame(10))
+  ui.events.frame(latest)
+  assert.equal(ui.plots.length, count)
+  ui.events.theme()
+  assert.equal(ui.plots.at(-1).frame, first)
+  assert.equal(ui.canvas['aria-valuenow'], 41)
+  ui.button('继续').props.onClick()
+  await flush()
+  assert.equal(ui.plots.at(-1).frame, latest)
+  assert.equal(ui.canvas['aria-valuenow'], 81)
+  assert.deepEqual(ui.previews, [true])
+  assert.deepEqual(ui.writes, [])
+})
+
+test('hiding the preview, clearing playback and changing modes discard frozen frames', async t => {
+  const ui = await mount(t)
+  ui.events.viewport([{ isIntersecting: true }])
+  const freeze = async frame => {
+    ui.events.frame(frame)
+    await flush()
+    ui.button('定格').props.onClick()
+    await flush()
+    assert.equal(ui.button('继续').props['aria-pressed'], true)
+  }
+  await freeze(spectrumFrame())
+  const before = ui.suspensions
+  ui.events.viewport([{ isIntersecting: false }])
+  assert.equal(ui.suspensions, before + 1)
+  ui.events.viewport([{ isIntersecting: true }])
+  await flush()
+  assert.equal(ui.button('定格').props.disabled, true)
+  assert.equal(ui.plots.at(-1).frame, null)
+
+  await freeze(spectrumFrame())
+  // clearPlayback broadcasts a new revision without changing any preferences.
+  const { revision } = ui.publish({})
+  ui.events.frame(spectrumFrame())
+  await flush()
+  assert.equal(ui.button('定格').props.disabled, true)
+  assert.equal(ui.canvas.role, 'img')
+  assert.equal(ui.plots.at(-1).frame, null)
+
+  await freeze(spectrumFrame(10, revision))
+  await ui.selectMode('level')
+  await flush()
+  assert.equal(ui.button('定格').props.disabled, true)
+  assert.equal(ui.plots.at(-1).mode, 'level')
+  assert.equal(ui.plots.at(-1).frame, null)
+  assert.deepEqual(ui.writes, [{ mode: 'level' }])
+})
+
+test('saving display adjustments preserves the frozen view and rejects older audio on resume', async t => {
+  const ui = await mount(t)
+  ui.events.viewport([{ isIntersecting: true }])
+  const first = spectrumFrame()
+  ui.events.frame(first)
+  await flush()
+  ui.button('定格').props.onClick()
+  ui.edit('sensitivity', 12)
+  await ui.slider('sensitivity').onChange()
+  await flush()
+  assert.equal(ui.button('继续').props['aria-pressed'], true)
+  assert.equal(ui.plots.at(-1).frame, first)
+  assert.equal(ui.plots.at(-1).sensitivity, 12)
+  const next = spectrumFrame(51, 2)
+  ui.events.frame(next)
+  ui.events.frame(first)
+  ui.button('继续').props.onClick()
+  assert.equal(ui.plots.at(-1).frame, next)
+})
+
+test('keyboard spectrum inspection and peak hold only affect the local plot', async t => {
+  const ui = await mount(t)
+  ui.events.viewport([{ isIntersecting: true }])
+  ui.events.frame(spectrumFrame())
+  await flush()
+  assert.equal(ui.canvas.role, 'slider')
+  assert.equal(ui.canvas['aria-valuemax'], 96)
+  assert.equal(ui.canvas['aria-valuenow'], 41)
+  const inspect = async (key, index) => {
+    let prevented = false
+    ui.canvas.onKeydown({ key, preventDefault() { prevented = true } })
+    await flush()
+    if (key !== 'Escape') assert.equal(prevented, true)
+    assert.equal(ui.plots.at(-1).options.probe, index)
+    assert.equal(ui.canvas['aria-valuenow'], (index ?? 40) + 1)
+  }
+  await inspect('ArrowRight', 41)
+  await inspect('Home', 0)
+  await inspect('ArrowLeft', 0)
+  await inspect('End', 95)
+  await inspect('ArrowRight', 95)
+  await inspect('Escape', null)
+  for (const enabled of [false, true]) {
+    ui.button('峰值保持').props.onClick()
+    await flush()
+    assert.equal(ui.button('峰值保持').props['aria-pressed'], enabled)
+    assert.equal(ui.plots.at(-1).options.hold, enabled)
+  }
+  assert.deepEqual(ui.writes, [])
+  assert.deepEqual(ui.previews, [true])
 })

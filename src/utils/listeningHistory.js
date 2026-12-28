@@ -56,7 +56,8 @@ export function createListeningHistory({ getIdentity, isEnabled, upload, now = (
       if (valid(record)) record.sent = true
     } catch (error) {
       if (!valid(record)) { if (instance === record) syncEnabled(); return }
-      const permanent = ['ERR_CANCELED', 'KUGOU_AUTH_EXPIRED', 'LOGIN_REQUIRED', 'INVALID_LIBRARY_INPUT', 'LIBRARY_REQUEST_FAILED'].includes(error?.code)
+      const permanent = error?.response?.data?.error_code === 'UPSTREAM_AUTH_UNCONFIRMED' ||
+        ['ERR_CANCELED', 'KUGOU_AUTH_EXPIRED', 'LOGIN_REQUIRED', 'INVALID_LIBRARY_INPUT', 'LIBRARY_REQUEST_FAILED'].includes(error?.code)
       if (!permanent && record.attempts < 3) {
         record.timer = setTimer(() => { record.timer = null; void submit(record) }, record.attempts * 1500)
       } else onFailure({ code: error?.code || 'HISTORY_UPLOAD_FAILED', attempts: record.attempts })

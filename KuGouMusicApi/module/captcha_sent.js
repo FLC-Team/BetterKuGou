@@ -12,6 +12,11 @@ module.exports = (params, useAxios) => {
     method: 'POST',
     data: dataMap,
     encryptType: 'android',
-    cookie: {mid: params?.cookie?.KUGOU_API_MID},
+    // 验证码请求只继承设备，不附带旧账号的登录凭证。
+    cookie: {
+      KUGOU_API_MID: params?.cookie?.KUGOU_API_MID,
+      KUGOU_API_WEBGL: params?.cookie?.KUGOU_API_WEBGL,
+      dfid: params?.cookie?.dfid,
+    },
   });
 };

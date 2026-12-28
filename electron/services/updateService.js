@@ -34,6 +34,7 @@ function publicDownload(file) {
 }
 
 /** Own one background worker and committed update preferences without performing installation. */
+
 function createUpdateService({
   workerPath,
   downloadRoot,
@@ -41,6 +42,9 @@ function createUpdateService({
   platform = process.platform,
   arch = process.arch,
   preferredFormat = null,
+  executable,
+  runInstaller,
+  onQuickFailure = () => {},
   onState = () => {},
   logger = defaultLogger,
   utilityProcess
@@ -56,6 +60,12 @@ function createUpdateService({
   let stopPromise = null
   let candidate = null
   let downloadedFile = null
+  let quickGeneration = 0
+  const preparing = new Set()
+  const quick = platform === 'win32' && executable
+    ? require('./quickUpdateService').createQuickUpdateService({
+      downloadRoot, currentVersion, executable, logger, publish, verify: verifyDownloadedFile, run: runInstaller
+    }) : null
   const cancelledVersions = new Set()
   let state = {
     revision: 0,
@@ -73,7 +83,14 @@ function createUpdateService({
     message: '尚未检查更新'
   }
 
-  function getState() { return copy(state) }
+  function getState() {
+    return copy({ ...state, quickUpdate: Boolean(quick && downloadedFile?.quickUpdate && downloadedFile.format === 'exe') })
+  }
+
+  // 失败后清理缓存仍需时间，此时也不能让后台检查抢先改写版本和状态。
+  function inQuickUpdate() {
+    return ['preparing', 'readyToRestart', 'applying'].includes(state.status)
+  }
 
   function publish(patch) {
     if (stopped) return getState()
@@ -106,7 +123,7 @@ function createUpdateService({
     task = null
     const normalized = updateError(error, fallback)
     if (previous?.action === 'verify') downloadedFile = null
-    publish({
+    if (!inQuickUpdate()) publish({
       status: 'error', progress: null, source: null, error: normalized,
       downloaded: downloadedFile ? state.downloaded : null,
       message: normalized.message
@@ -221,20 +238,20 @@ function createUpdateService({
       })
     } else if (completed.action === 'verify') {
       downloadedFile = copy(result)
-      publish({ status: 'downloaded', error: null, message: '更新包已验证，请手动安装。' })
+      if (!inQuickUpdate()) publish({ status: 'downloaded', error: null, message: '更新包已验证。' })
       completed.resolve(copy(downloadedFile))
     }
   }
 
   function startCheck(origin) {
-    if (stopped || task) return getState()
+    if (stopped || task || inQuickUpdate()) return getState()
     publish({ status: 'checking', source: null, progress: null, error: null, message: '正在检查更新…' })
     sendTask('check', { currentVersion, channel: preferences.channel, platform, arch, preferredFormat: installedFormat, ...(preferences.mirror && { mirror: preferences.mirror }) }, origin)
     return getState()
   }
 
   function startDownload(assetId, origin) {
-    if (stopped || task) return getState()
+    if (stopped || task || inQuickUpdate()) return getState()
     const chosenId = assetId ?? state.selectedAssetId ?? candidate?.defaultAssetId
     const asset = (typeof chosenId === 'string' || typeof chosenId === 'number')
       ? candidate?.assets?.find(item => String(item.id) === String(chosenId)) : null
@@ -257,7 +274,7 @@ function createUpdateService({
 
   /** Apply only persisted preferences; unrelated settings broadcasts keep the existing schedule. */
   function configure(options = {}) {
-    if (stopped) return getState()
+    if (stopped || quick?.confirmed()) return getState()
     const mirrorUrl = options.mirror?.enabled === true && typeof options.mirror.url === 'string' ? options.mirror.url : ''
     const next = {
       autoCheck: typeof options.autoCheck === 'boolean' ? options.autoCheck : true,
@@ -274,11 +291,13 @@ function createUpdateService({
     preferences = next
     configured = true
     if (channelChanged || mirrorChanged) {
+      quickGeneration++
+      void quick?.cancel()
       invalidateTask()
       candidate = null
       downloadedFile = null
       publish({
-        status: 'idle', channel: next.channel, release: null, selectedAssetId: null,
+        status: 'idle', deferred: false, channel: next.channel, release: null, selectedAssetId: null,
         downloaded: null, progress: null, error: null, source: null, checkedAt: null,
         message: channelChanged ? '已切换更新渠道' : '已更新加速源设置'
       })
@@ -303,8 +322,13 @@ function createUpdateService({
   }
 
   function cancel() {
-    if (stopped || !task) return getState()
-    if (task.action === 'download' && candidate) cancelledVersions.add(candidate.version)
+    if (stopped || state.status === 'applying' || state.status === 'readyToRestart') return getState()
+    if (state.status === 'preparing') {
+      quickGeneration++
+      void quick.cancel()
+    }
+    else if (!task) return getState()
+    if (task?.action === 'download' && candidate) cancelledVersions.add(candidate.version)
     invalidateTask()
     return publish({
       status: downloadedFile ? 'downloaded' : candidate ? 'available' : 'idle',
@@ -313,7 +337,7 @@ function createUpdateService({
   }
 
   /** Revalidate the private file in the worker before main opens or reveals it. */
-  function getDownloadedFile() {
+  function verifyDownloadedFile() {
     if (stopped) return Promise.reject(Object.assign(new Error('更新服务已停止'), { code: 'UPDATE_STOPPED' }))
     if (!downloadedFile) return Promise.reject(Object.assign(new Error('请先下载更新包。'), { code: 'UPDATE_NOT_DOWNLOADED' }))
     if (task?.action === 'verify') return task.promise
@@ -326,17 +350,73 @@ function createUpdateService({
     return promise
   }
 
+  /** 快速流程拥有当前资产时，禁止定位或手动安装触发另一轮校验。 */
+  function getDownloadedFile() {
+    if (inQuickUpdate()) return Promise.reject(new Error('快速更新正在进行。'))
+    return verifyDownloadedFile()
+  }
+
+  function quickFailed(error, generation, exiting = false) {
+    if (stopped || generation !== quickGeneration || error.code === 'CANCELLED') return
+    const message = error.path || error.syscall ? '无法读写更新缓存，请检查磁盘空间和目录权限。' : error.message
+    logger.warn('updateService', '快速更新未完成', { code: error.code, phase: state.status })
+    publish({ status: downloadedFile ? 'downloaded' : 'error', downloaded: downloadedFile ? state.downloaded : null,
+      deferred: false, error: null, message })
+    onQuickFailure(message, exiting)
+  }
+
+  /** 立即返回，让渲染层可在独立安装器解包期间取消或离开设置。 */
+  function prepareUpdate() {
+    if (stopped || task || state.status !== 'downloaded' || !getState().quickUpdate) throw new Error('更新包尚未准备好。')
+    const generation = ++quickGeneration
+    const pending = quick.prepare(downloadedFile, preferences.channel)
+      .catch(error => quickFailed(error, generation))
+      .finally(() => preparing.delete(pending))
+    preparing.add(pending)
+  }
+
+  function deferUpdate() {
+    if (stopped || state.status !== 'readyToRestart') throw new Error('更新尚未就绪。')
+    publish({ deferred: true, message: '下次退出时完成更新。' })
+  }
+
+  function applyUpdate(restart) {
+    if (stopped || !quick || state.status !== 'readyToRestart') throw new Error('更新尚未就绪。')
+    const generation = ++quickGeneration
+    void quick.apply(restart).catch(error => quickFailed(error, generation, !restart))
+  }
+
+  /** 已取消的安装器若迟迟不退出，下次启动仍可识别并清理其独立缓存。 */
+  async function waitForCleanup(discard) {
+    let timer
+    try {
+      await Promise.race([
+        Promise.all([discard, ...preparing]),
+        new Promise(resolve => {
+          timer = setTimeout(() => {
+            logger.warn('updateService', '退出时等待解包缓存清理超时')
+            resolve()
+          }, STOP_TIMEOUT)
+        })
+      ])
+    } finally {
+      if (timer) clearTimeout(timer)
+    }
+  }
+
   /** Cancel work and await process exit, bounding both graceful and forced shutdown. */
   function stop() {
     if (stopPromise) return stopPromise
     stopped = true
     clearCheckTimer()
+    const discard = quick?.stop()
     const previous = task
     task = null
     previous?.reject?.(Object.assign(new Error('更新服务已停止'), { code: 'UPDATE_STOPPED' }))
+    const cleanup = preparing.size || discard ? waitForCleanup(discard) : null
     const instance = worker
     if (!instance) {
-      stopPromise = Promise.resolve()
+      stopPromise = Promise.resolve(cleanup)
       return stopPromise
     }
     stopPromise = new Promise(resolve => {
@@ -366,12 +446,18 @@ function createUpdateService({
         terminate()
       }
     })
+    if (cleanup) stopPromise = Promise.all([stopPromise, cleanup]).then(() => {})
     return stopPromise
   }
 
   return {
     configure, getState, check: () => startCheck('manual'),
-    download: assetId => startDownload(assetId, 'manual'), cancel, getDownloadedFile, stop
+    download: assetId => startDownload(assetId, 'manual'), cancel, getDownloadedFile, stop,
+    prepareUpdate, deferUpdate, applyUpdate,
+    authorizeQuickQuit: id => quick?.authorize(id) === true,
+    confirmQuickQuit: () => quick?.confirm() === true,
+    handOffQuickUpdate: () => quick?.handedOff(),
+    reopenDuringUpdate: () => quick?.requestReopen() === true
   }
 }
 

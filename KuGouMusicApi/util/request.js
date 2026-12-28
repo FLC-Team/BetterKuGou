@@ -22,7 +22,7 @@
 
 const axios = require('axios');
 const CryptoJS = require('crypto-js');
-const { signKey, signatureAndroidParams, signatureRegisterParams, signatureWebParams } = require('./helper');
+const { signKey, signatureAndroidParams, signatureConceptAndroidParams, signatureRegisterParams, signatureWebParams } = require('./helper');
 const { parseCookieString } = require('./util');
 const { appid, clientver, liteAppid, liteClientver } = require('./config.json');
 const { getProxyRequestOptions } = require('./runtime');
@@ -113,6 +113,7 @@ const CLOUDLIST_CONF = {
  * @param {Record<string, any>} [options.data] - 请求体（POST 数据）
  * @param {Record<string, string|number>} [options.headers] - 自定义请求头
  * @param {'android'|'web'|'register'} options.encryptType - 签名加密方式
+ * @param {'lite'} [options.platform] - 仅此请求使用概念版应用参数和 Android 签名
  * @param {Object} options.cookie - 请求 Cookie 对象
  * @param {boolean} [options.encryptKey] - 是否生成 signKey
  * @param {boolean} [options.clearDefaultParams] - 是否清除默认参数
@@ -127,7 +128,9 @@ const CLOUDLIST_CONF = {
  */
 const createRequest = (options, { signal, playbackRead = false } = {}) => {
   return new Promise(async (resolve, reject) => {
-    const isLite = process.env.platform === 'lite';
+    // 一起听与单独的概念版扫码可和普通播放并发，不改进程的默认平台。
+    const useConcept = options.platform === 'lite';
+    const isLite = useConcept || process.env.platform === 'lite';
 
     // ========== 从 Cookie 中提取设备标识 ==========
     const dfid = options?.cookie?.dfid || '-';            // 设备指纹 ID（register_dev 接口返回）
@@ -196,7 +199,7 @@ const createRequest = (options, { signal, playbackRead = false } = {}) => {
           break;
         case 'android':
         default:
-          params['signature'] = signatureAndroidParams(params, data);
+          params['signature'] = useConcept ? signatureConceptAndroidParams(params, data) : signatureAndroidParams(params, data);
           break;
       }
     }

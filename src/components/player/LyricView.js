@@ -581,21 +581,17 @@ export default {
     lyricsInteractive(value) {
       if (!value) this.resetLyricInteractions()
     },
-    pauseUpdates(newVal) {
-      if (newVal) {
+    /** 后台可能已经换曲或跨过多行，恢复时直接定位到播放器刚采样的可听位置。 */
+    pauseUpdates(paused) {
+      if (paused) {
         this.resetLyricInteractions()
         this.cancelSeek()
-        // 暂停更新时立即停止RAF循环
+        if (this.scrollingLyricElement) this.scrollingLyricElement.style.transform = ''
         this.stopUpdateLoop()
-        if (process.env.NODE_ENV === 'development') {
-          logger.debug('LyricView', '🔄 歌词更新已暂停 - 切歌进行中')
-        }
-      } else {
-        // 恢复更新时重新启动RAF循环
+      } else if (this.visible && !this.isDisposed) {
         this.startUpdateLoop()
-        if (process.env.NODE_ENV === 'development') {
-          logger.debug('LyricView', '✅ 歌词更新已恢复 - 切歌完成')
-        }
+        this.lastPlaybackTime = null
+        this.syncDisplayedTime()
       }
     }
   },
@@ -1254,7 +1250,7 @@ export default {
       bridgeAnimationFrames.delete(this)
       this.clearBackgroundMotion()
       this.clearLyricAnimationFrame()
-      if (this.updateLoopRafId) {
+      if (this.updateLoopRafId != null) {
         if (process.env.NODE_ENV === 'development') {
           logger.debug('LyricView', '🛑 停止歌词更新循环 - rafId:', this.updateLoopRafId)
         }
@@ -1997,7 +1993,7 @@ export default {
     handleLongLyric() {
       this.getLyricAnimationFrame().layoutDirty = true
       this.$nextTick(() => {
-        if (!this.isDisposed && this.visible) this.syncLongLyric()
+        if (!this.isDisposed && this.visible && !this.pauseUpdates) this.syncLongLyric()
       })
     },
 

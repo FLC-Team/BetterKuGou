@@ -47,10 +47,9 @@ function mountControl(t, overrides = {}) {
   }
   const body = node('body')
   document.body = body
-  const timeouts = new Set()
   const sandbox = vm.createContext({ module: { exports: {} }, document, window, AnimatedSlider: loadAnimatedSlider(),
-    setTimeout: callback => { timeouts.add(callback); return callback }, clearTimeout: callback => timeouts.delete(callback),
     sound0Icon: 'mute.svg', sound1Icon: 'low.svg', sound2Icon: 'medium.svg', sound3Icon: 'high.svg' })
+  vm.runInContext(fs.readFileSync(path.join(root, 'electron/volumeControl.mjs'), 'utf8').replace(/^export /gm, ''), sandbox)
   vm.runInContext(fs.readFileSync(path.join(root, 'src/utils/contextMenuManager.js'), 'utf8')
     .replace('export default new ContextMenuManager()', 'globalThis.contextMenuManager = new ContextMenuManager()'), sandbox)
   vm.runInContext(descriptor.script.content.replace(/^import[^\n]*\n/gm, '')
@@ -99,7 +98,6 @@ function mountControl(t, overrides = {}) {
   const byClass = name => find(item => String(item.props.class || '').split(' ').includes(name))
   const input = () => find(item => item.props['aria-label'] === '音量百分比')
   return { state, changes, document, window, body, container, node, find, byClass, input, all, notices,
-    hold() { for (const callback of [...timeouts]) { timeouts.delete(callback); callback() } },
     get control() { return control }, get toggles() { return toggles }, unmount,
     menuManager: sandbox.contextMenuManager }
 }
@@ -112,23 +110,88 @@ function dispatch(target, name, values = {}) {
   return event
 }
 
-test('a held speaker adjusts volume vertically, reverses from the limit and leaves ordinary clicks available', async t => {
+/** Use pointer timestamps to make speed comparisons independent of the test runner clock. */
+function beginTimedDrag(fixture) {
+  const pointer = { pointerId: 4, pointerType: 'mouse', button: 0, buttons: 1, isPrimary: true,
+    clientX: 12, clientY: 100, timeStamp: 1000 }
+  dispatch(fixture.byClass('volume-button'), 'pointerdown', pointer)
+  return (distanceUp, elapsed) => fixture.window.dispatch('pointermove', {
+    ...pointer, clientY: pointer.clientY - distanceUp, timeStamp: pointer.timeStamp + elapsed
+  })
+}
+
+test('drag speed controls vertical sensitivity independently of the number of pointer events', async t => {
+  const fixture = mountControl(t, { volume: 50 })
+  for (const steps of [1, 4, 20]) {
+    for (const [elapsed, expected] of [[200, 54], [50, 60], [20, 70]]) {
+      fixture.state.volume = 50
+      await vue.nextTick()
+      const move = beginTimedDrag(fixture)
+      for (let i = 1; i <= steps; i++) move(20 * i / steps, elapsed * i / steps)
+      assert.equal(fixture.state.volume, expected, `20px in ${elapsed}ms over ${steps} events`)
+      fixture.window.dispatch('pointerup', { pointerId: 4 })
+    }
+  }
+})
+
+test('speaker dragging smooths speed changes and stops exactly when vertical movement stops', t => {
+  const fixture = mountControl(t, { volume: 50 })
+  const move = beginTimedDrag(fixture)
+  move(8, 8)
+  move(12, 48)
+  move(17, 548)
+  assert.deepEqual(fixture.changes, [58, 60, 61])
+  move(17, 556)
+  move(17, 1100)
+  assert.deepEqual(fixture.changes, [58, 60, 61])
+})
+
+test('fast lyric speaker drags discard overshoot and speed when reversing at either limit', t => {
+  const fixture = mountControl(t, { variant: 'lyric', volume: 50 })
+  const move = beginTimedDrag(fixture)
+  move(120, 120)
+  move(115, 170)
+  move(-100, 370)
+  move(-95, 420)
+  assert.deepEqual(fixture.changes, [100, 99, 0, 1])
+})
+
+test('duplicate pointer timestamps fall back to fixed sensitivity and recover on the next sample', t => {
+  const fixture = mountControl(t, { volume: 50 })
+  const move = beginTimedDrag(fixture)
+  move(10, 10)
+  move(20, 10)
+  move(25, 60)
+  assert.deepEqual(fixture.changes, [60, 65, 66])
+})
+
+test('speaker dragging starts at five vertical pixels and leaves ordinary clicks available', async t => {
   const fixture = mountControl(t, { variant: 'lyric' })
   const button = fixture.byClass('volume-button')
-  const pointer = { pointerId: 1, pointerType: 'mouse', button: 0, buttons: 1, isPrimary: true, clientX: 12, clientY: 100 }
+  const pointer = { pointerId: 1, pointerType: 'mouse', button: 0, buttons: 1, isPrimary: true,
+    clientX: 12, clientY: 100 }
+
+  dispatch(button, 'pointerdown', { ...pointer, timeStamp: 1000 })
+  fixture.window.dispatch('pointermove', { ...pointer, clientX: 200, clientY: 96, timeStamp: 1500 })
+  assert.equal(button.capturedPointer, undefined)
+  assert.deepEqual(fixture.changes, [])
+  fixture.window.dispatch('pointerup', pointer)
+  dispatch(button, 'click', { detail: 1 })
+  assert.equal(fixture.toggles, 1)
+
   dispatch(button, 'pointerdown', pointer)
-  fixture.hold()
+  fixture.window.dispatch('pointermove', { ...pointer, clientY: 95 })
   assert.equal(button.capturedPointer, 1)
   fixture.window.dispatch('pointermove', { ...pointer, clientX: 200, clientY: 84 })
   fixture.window.dispatch('pointermove', { ...pointer, clientY: -50 })
   fixture.window.dispatch('pointermove', { ...pointer, clientY: -30 })
   fixture.window.dispatch('pointermove', { ...pointer, clientY: 220 })
   fixture.window.dispatch('pointermove', { ...pointer, clientY: 204 })
-  assert.deepEqual(fixture.changes, [73, 100, 90, 0, 8])
+  assert.deepEqual(fixture.changes, [68, 73, 100, 90, 0, 8])
   fixture.window.dispatch('pointerup', pointer)
   assert.equal(button.capturedPointer, null)
   dispatch(button, 'click', { detail: 1 })
-  assert.equal(fixture.toggles, 0)
+  assert.equal(fixture.toggles, 1)
   await vue.nextTick()
   assert.equal(fixture.byClass('volume-slider').props.value, 8)
 
@@ -136,13 +199,12 @@ test('a held speaker adjusts volume vertically, reverses from the limit and leav
   fixture.window.dispatch('pointerup', pointer)
   dispatch(button, 'click', { detail: 1 })
   dispatch(button, 'click', { detail: 0 })
-  assert.equal(fixture.toggles, 2)
-  fixture.hold()
+  assert.equal(fixture.toggles, 3)
   assert.equal(button.capturedPointer, null)
 })
 
-test('focus loss, pointer cancellation, deactivation and unmount release held volume controls', async t => {
-  const fixture = mountControl(t)
+test('focus loss, pointer cancellation, deactivation and unmount release volume dragging', async t => {
+  const fixture = mountControl(t, { volume: 100 })
   const button = fixture.byClass('volume-button')
   const pointer = { pointerId: 5, pointerType: 'mouse', button: 0, buttons: 1, isPrimary: true, clientX: 12, clientY: 100 }
   for (const end of [
@@ -154,13 +216,13 @@ test('focus loss, pointer cancellation, deactivation and unmount release held vo
     fixture.state.active = true
     await vue.nextTick()
     dispatch(button, 'pointerdown', pointer)
-    fixture.hold()
+    fixture.window.dispatch('pointermove', { ...pointer, clientY: 94 })
     assert.equal(button.capturedPointer, 5)
     await end()
     assert.equal(button.capturedPointer, null)
     assert.equal(fixture.window.listeners.get('blur')?.size, 0)
     assert.equal(fixture.window.listeners.get('pointermove')?.size, 0)
-    fixture.window.dispatch('pointermove', { ...pointer, clientY: 50 })
+    fixture.window.dispatch('pointermove', { ...pointer, clientY: 150 })
   }
   assert.deepEqual(fixture.changes, [])
 })

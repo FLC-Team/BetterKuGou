@@ -57,7 +57,7 @@ html[data-background-palette] .music-player { --player-surface: var(--color-back
   border: 0;
 }
 .player-style-netease .player-main {
-  grid-template-columns: minmax(0, 1fr) minmax(240px, 1.5fr) minmax(0, 1fr);
+  grid-template-columns: minmax(0, 1fr) minmax(240px, 1.5fr) minmax(max-content, 1fr);
   min-height: 80px;
   max-width: none;
   padding: 10px 20px;

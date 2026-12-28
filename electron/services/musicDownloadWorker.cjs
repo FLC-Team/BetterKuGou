@@ -86,6 +86,7 @@ function createDownloadEngine({root,defaultDownloadPath,apiBase='http://localhos
     if(session) url.searchParams.set('cookie',`token=${encodeURIComponent(session.token)};userid=${encodeURIComponent(session.userid)}`)
     const response=await requestStream(url.href,{signal:run.controller.signal,localApi:true,allowLocalTestUrls}); const body=JSON.parse((await readBody(response)).toString('utf8'))
     if(Number(body.error_code??body.data?.error_code)===20017) {if(current(run)) onAuthExpired({userId:session?.userid,generation}); throw transferError('AUTH_EXPIRED','登录已失效，请重新登录')}
+    if(body.error_code==='UPSTREAM_AUTH_UNCONFIRMED') throw transferError('AUTH_UNCONFIRMED','暂时无法确认登录状态，请稍后重试')
     if(body.status!==undefined && ![1,200].includes(Number(body.status))) throw transferError('PERMISSION','接口未返回可用内容')
     return body
   }
@@ -171,7 +172,7 @@ function createDownloadEngine({root,defaultDownloadPath,apiBase='http://localhos
       t.metadataOnly=false;t.status=t.warnings.length?'completed-with-warning':'completed'; await persist(); publish(); await fsp.rm(dir,{recursive:true,force:true})
     } catch(e) {
       if(run.controller.signal.aborted || !current(run)) return
-      t.status=t.output?(COMPLETE.has(t.previousStatus)?t.previousStatus:'completed-with-warning'):'failed'; t.error=['PERMISSION','AUTH_EXPIRED','INCOMPLETE','INVALID_AUDIO','FILE_CHANGED','NAME_CONFLICT'].includes(e.code)?e.message:e.code==='ENOSPC'?'磁盘空间不足，请释放空间后重试':'下载失败，请检查网络及目录权限后重试'; t.errorCode=e.code||'DOWNLOAD_FAILED'; if(t.output)t.warnings.push('音频文件已保留，任务记录或附加信息尚未完整保存');await persist().catch(()=>{});publish()
+      t.status=t.output?(COMPLETE.has(t.previousStatus)?t.previousStatus:'completed-with-warning'):'failed'; t.error=['PERMISSION','AUTH_EXPIRED','AUTH_UNCONFIRMED','INCOMPLETE','INVALID_AUDIO','FILE_CHANGED','NAME_CONFLICT'].includes(e.code)?e.message:e.code==='ENOSPC'?'磁盘空间不足，请释放空间后重试':'下载失败，请检查网络及目录权限后重试'; t.errorCode=e.code||'DOWNLOAD_FAILED'; if(t.output)t.warnings.push('音频文件已保留，任务记录或附加信息尚未完整保存');await persist().catch(()=>{});publish()
     } finally {active.delete(t.id);schedule()}
   }
   function schedule() {

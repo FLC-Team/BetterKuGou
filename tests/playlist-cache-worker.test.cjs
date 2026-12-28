@@ -298,6 +298,21 @@ test('current auth errors are generation-bound and pause downloads without persi
   assert.equal(f.calls.length, 1)
 })
 
+test('inconclusive API checks stop the cache request without logging out or retrying automatically', async t => {
+  const f = await fixture(t)
+  f.responses.set('/audio', (request, response) => {
+    assert.equal(request.headers['user-agent'], 'BetterKuGou/OfflineCache')
+    response.writeHead(502)
+    response.end(JSON.stringify({ status: 0, error_code: 'UPSTREAM_AUTH_UNCONFIRMED' }))
+  })
+  await f.playlist()
+  await f.play()
+  await until(() => f.engine().snapshot().playlists[0].status === 'failed')
+  assert.equal(f.engine().snapshot().playlists[0].error.code, 'AUTH_UNCONFIRMED')
+  assert.equal(f.auth.length, 0)
+  assert.equal(f.calls.length, 1)
+})
+
 test('HTTP 502 business responses still expire the current account before HTTP failure classification', async t => {
   const f = await fixture(t)
   f.responses.set('/audio', (request, response) => { response.writeHead(502, { 'Content-Type': 'application/json' }); response.end(JSON.stringify({ status: 0, error_code: 20017 })) })

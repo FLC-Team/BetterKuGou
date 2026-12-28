@@ -30,11 +30,11 @@ test('calibration combines source and user offsets before clipping KRC words and
   assert.equal(second.time, 0)
   assert.deepEqual([first.translation, second.translation], ['早', '迟'])
   assert.deepEqual([first.romanization, second.romanization], romanizationRows)
-  assert.equal(first.duration, 1000000 / 1050)
+  assert.equal(first.duration, 1000)
   assert.equal(first.words[0].startTime, 0)
-  assert.equal(first.words[0].duration, 300000 / 1050)
+  assert.equal(first.words[0].duration, 300)
   assert.equal(first.words[1].endTime, first.duration)
-  assert.equal(parse('[offset:1000]\n[00:00.60]原文', null, { timing: { offsetMs: -1000 } })[0].time, 600)
+  assert.equal(parse('[offset:1000]\n[00:00.60]原文', null, { timing: { offsetMs: -1000 } })[0].time, 100)
 })
 
 test('desktop KRC preserves literal angle brackets, spaces and complete Unicode codepoints', () => {

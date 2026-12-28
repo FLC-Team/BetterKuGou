@@ -7,6 +7,8 @@
 ## 重要文件与约定
 
 - `login*.js`、`captcha_sent.js`：登录、验证码与登录状态协议，沿用现有加解密工具。
+- `login_qr_key.js` 和 `login_qr_check.js` 可同时传入 `platform=lite` 获取概念版授权。`_listen_together_common.js` 为 `listen_together_*.js` 固定单次请求使用概念版参数，按 `operation` 路由到众乐房、自习室、房间、聊天和发现模块的操作，认证令牌与数字账号取自显式凭证。
+- `register_dev.js` 返回的 `data.dfid` 由桌面服务按设备保管。`song_url*.js` 和手机登录沿用传入的设备，缺少 dfid 时使用协议占位值。合并授权取址的两步使用同一份 Cookie，授权失败时终止取址。
 - `user_detail.js`：读取当前账号资料。`user_update.js`：校验登录和昵称、签名、性别、生日，按上游独立用户服务进行 RSA 认证。`user_update_avatar.js`：登录后上传图片，使用已上传的头像文件名调用资料写入逻辑。
 - `user_playlist.js`、`playlist_track_all*.js`：账号目录和公开/自有曲目读取，保留不同资源 ID 的语义。
 - `playlist_add.js`、`playlist_del.js`、`playlist_tracks_add.js`、`playlist_tracks_del.js`：歌单和所选条目的写操作，结构化参数校验先于上游调用。

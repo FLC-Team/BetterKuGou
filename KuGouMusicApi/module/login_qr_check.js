@@ -1,4 +1,5 @@
 const { srcappid, appid } = require('../util');
+const { liteAppid } = require('../util/config.json');
 
 // 酷狗二维码状态检测
 // 0 为二维码过期，1 为等待扫码，2 为待确认，4 为授权登录成功（4 状态码下会返回 token）
@@ -8,9 +9,10 @@ module.exports = (params, useAxios) => {
       baseURL: 'https://login-user.kugou.com',
       url: '/v2/get_userinfo_qrcode',
       method: 'GET',
+      platform: params?.platform === 'lite' ? 'lite' : undefined,
       params: {
         plat: 4,
-        appid,
+        appid: params?.platform === 'lite' ? liteAppid : appid,
         srcappid,
         qrcode: params?.key,
         dev: params?.cookie?.KUGOU_API_DEV,

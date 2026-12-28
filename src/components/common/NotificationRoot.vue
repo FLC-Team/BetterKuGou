@@ -11,6 +11,8 @@ let host
 let readyFrame
 let disposed = false
 let previousFocus
+let noticeDrag = null
+const closeSelector = '.fue-alert:not(.fue-alert-leave-active) .fue-alert__close:enabled'
 const quitAfterStartupFailure = () => window.electronAPI?.quitAfterStartupFailure?.()
 const startupLogsApi = window.electronAPI?.logs
 const startupLogExportRevision = ref(0)
@@ -63,6 +65,57 @@ function protectLeavingNotice(event) {
   event.preventDefault()
   event.stopImmediatePropagation()
 }
+
+/** 在 Shadow DOM 内捕获气泡本身，保留 Fue 的悬停计时和按钮点击。 */
+function startNoticeDrag(event) {
+  // Electron 转发的鼠标事件可能没有 pointerType，触控和笔仍沿用原行为。
+  if (noticeDrag || event.button !== 0 || (event.pointerType && event.pointerType !== 'mouse')) return
+  const origin = event.composedPath()[0]
+  if (origin.closest('button, a, input, select, textarea')) return
+  const item = origin.closest('.fue-message-item:not(.fue-message-leave-active)')
+  const close = item?.querySelector(closeSelector)
+  if (!close) return
+
+  event.preventDefault()
+  item.setPointerCapture(event.pointerId)
+  const listeners = new AbortController()
+  // 最大化时从卡片右端起拖，也能在光标碰到屏幕边缘前达到阈值。
+  const roomToRight = window.innerWidth - event.clientX
+  noticeDrag = {
+    item, close, listeners, pointerId: event.pointerId, startX: event.clientX, startY: event.clientY,
+    threshold: Math.min(80, item.offsetWidth / 4, roomToRight * 0.8)
+  }
+  item.dataset.dragging = ''
+  const options = { signal: listeners.signal }
+  window.addEventListener('pointermove', moveNoticeDrag, options)
+  window.addEventListener('pointerup', finishNoticeDrag, options)
+  window.addEventListener('pointercancel', finishNoticeDrag, options)
+  window.addEventListener('lostpointercapture', finishNoticeDrag, options)
+  window.addEventListener('blur', finishNoticeDrag, options)
+}
+
+function moveNoticeDrag(event) {
+  if (event.pointerId !== noticeDrag?.pointerId) return
+  const { item, startX } = noticeDrag
+  // 独立位移让进度条一起跟手，不覆盖 Fue 堆叠动画的 transform。
+  item.style.translate = `${Math.max(0, event.clientX - startX)}px`
+}
+
+/** 只有向右拖够距离并松手才触发原关闭按钮，失焦、取消或通知替换时复位。 */
+function finishNoticeDrag(event) {
+  if (!noticeDrag || (event?.pointerId != null && event.pointerId !== noticeDrag.pointerId)) return
+  const { item, close, listeners, pointerId, startX, startY, threshold } = noticeDrag
+  noticeDrag = null
+  listeners.abort()
+  if (item.hasPointerCapture(pointerId)) item.releasePointerCapture(pointerId)
+  const dx = event?.clientX - startX
+  const dismiss = event?.type === 'pointerup' && dx >= threshold && dx > Math.abs(event.clientY - startY) &&
+    item.isConnected && item.querySelector(closeSelector) === close
+  delete item.dataset.dragging
+  item.style.translate = dismiss ? 'calc(100% + 16px)' : ''
+  if (dismiss) close.click()
+}
+
 function isolateNotificationKeys(event) {
   event.stopPropagation()
   if (event.key !== 'Escape') return
@@ -96,6 +149,9 @@ onMounted(async () => {
     .notification-config .fue-message-list{right:20px;bottom:110px;width:min(380px,calc(100vw - 32px));max-height:calc(100dvh - 150px);overflow-x:hidden;overflow-y:auto;scrollbar-width:none;padding:4px;box-sizing:border-box}
     .fue-message-list::-webkit-scrollbar{display:none}
     .fue-message-item{flex-shrink:0;-webkit-app-region:no-drag}
+    .fue-alert--closable{cursor:grab}
+    .fue-message-item[data-dragging] .fue-alert{cursor:grabbing}
+    @media(prefers-reduced-motion:no-preference){:where(.fue-message-item:not([data-dragging])){transition:translate .2s cubic-bezier(.2,.8,.25,1)}}
     .bk-notice-actions{display:flex;flex-wrap:wrap;gap:8px;margin-top:10px}
     .fue-alert .bk-notice-actions button{width:auto;height:auto;font-size:12px}
     .fue-alert-leave-active,.fue-message-leave-active{pointer-events:none}
@@ -109,6 +165,7 @@ onMounted(async () => {
   host.addEventListener('keydown', isolateNotificationKeys)
   host.addEventListener('keydown', protectLeavingNotice, true)
   host.addEventListener('click', protectLeavingNotice, true)
+  host.addEventListener('pointerdown', startNoticeDrag)
   document.addEventListener('keydown', focusNotifications, true)
   target.value = container
   await nextTick()
@@ -116,11 +173,13 @@ onMounted(async () => {
 })
 onBeforeUnmount(() => {
   disposed = true
+  finishNoticeDrag()
   cancelAnimationFrame(readyFrame)
   document.removeEventListener('keydown', focusNotifications, true)
   host?.removeEventListener('keydown', isolateNotificationKeys)
   host?.removeEventListener('keydown', protectLeavingNotice, true)
   host?.removeEventListener('click', protectLeavingNotice, true)
+  host?.removeEventListener('pointerdown', startNoticeDrag)
   host?.remove()
 })
 </script>

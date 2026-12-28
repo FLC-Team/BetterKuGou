@@ -1,5 +1,5 @@
 // 引入 Electron 模块
-const { app, BrowserWindow, ipcMain, dialog, globalShortcut, shell, Tray, Menu, nativeImage, nativeTheme, clipboard, protocol, screen } = require('electron')
+const { app, BrowserWindow, ipcMain, dialog, globalShortcut, shell, Tray, Menu, nativeImage, nativeTheme, clipboard, protocol, screen, powerMonitor } = require('electron')
 const ownsAppInstance = app.requestSingleInstanceLock()
 if (!ownsAppInstance) app.exit(0)
 const logger = require('./logger')
@@ -15,7 +15,7 @@ if (ownsAppInstance && process.platform === 'win32' && !process.env.BK_SKIP_CHCP
   }
 }
 const path = require('path')
-const { existsSync, readFileSync } = require('fs')
+const { readFileSync } = require('fs')
 const { pathToFileURL, URL } = require('url')
 const { randomUUID } = require('node:crypto')
 const { createBackendService } = require('./services/backendService')
@@ -69,17 +69,22 @@ let hasCreatedMainWindow = false
 let loadingWindow = null
 let desktopLyricWindow = null
 let tray = null
+let trayPanel = null
+let trayDefaultCursor = false
+const pendingTrayWidgets = new Set()
 // 应用退出状态标志，防止重复清理
 let isQuitting = false
 let cleanupPromise = null
 let cleanupComplete = false
 let mainWindowReady = false
+let mainWindowDisplay = null
 let mainWindowDocumentGeneration = 0
 let logExportInProgress = false
 let startupFailure = null
 let startupFailureTimer = null
 let unsubscribeSettings = null
 let updateService = null
+let startupUpdate = null
 let networkProxyService = null
 let mediaProxyServer = ''
 let mediaProxyModules = null
@@ -107,6 +112,7 @@ let currentTrack = {
   cover: null // 可以是文件路径或 dataURL/base64
 }
 let currentTrackInstanceId = null
+let currentVolume = null
 let isPlaying = false
 let taskbarIcons = null
 let currentDesktopLyrics = []
@@ -280,10 +286,10 @@ function updateTaskbarButtons() {
 function resolveIcon(p) {
   if (!p) return null
   try {
-    if (p.startsWith('data:')) {
+    if (p.startsWith('data:image/')) {
       return nativeImage.createFromDataURL(p)
     }
-    return nativeImage.createFromPath(p)
+    return path.isAbsolute(p) && !p.startsWith('//') ? nativeImage.createFromPath(p) : null
   } catch (error) {
     logger.trace('main', '解析托盘封面失败，使用默认图标', { name: error.name })
     return null
@@ -300,83 +306,167 @@ function getAppTrayIcon() {
     path.join(process.resourcesPath, 'assets/logo.png')
   ]
   for (const c of candidates) {
-    if (existsSync(c)) return c
+    if (require('fs').existsSync(c)) return c
   }
   return bundledIcon
 }
 
-function updateTrayMenu() {
-  if (!tray) return
-  const coverImg = resolveIcon(currentTrack.cover) || nativeImage.createFromPath(getAppTrayIcon())
-  // 缩小封面
-  const albumImg = coverImg.isEmpty() ? null : coverImg.resize({ width: 16, height: 16 })
-  const playPauseLabel = isPlaying ? '暂停' : '播放'
-  const desktopLyricLabel = `${desktopLyricEnabled ? '禁用' : '启用'}桌面歌词`
-  const islandLyricLabel = `${islandLyricEnabled ? '禁用' : '启用'}灵动岛歌词`
+/** 托盘两个呈现方式共用开关、找回和解锁动作。仅在锁定时提供独立解锁。 */
+function trayWidgets() {
   const visualizer = audioVisualizerService?.state()
-
-  const contextMenu = Menu.buildFromTemplate([
-    { label: currentTrack.title, icon: albumImg, enabled: false, tooltip: currentTrack.title },
-    { type: 'separator' },
-    { label: playPauseLabel, click: () => {
-        broadcastPlayerControl(isPlaying ? 'pause' : 'play')
-      }
+  const widgets = [
+    {
+      id: 'desktop', label: '桌面歌词', active: desktopLyricEnabled,
+      toggle: () => desktopLyricEnabled ? closeDesktopLyricWindow()
+        : runDesktopTrayAction(showDesktopLyricWindow, '打开桌面歌词失败，请重试。'),
+      unlock: desktopWindowStates.get(desktopLyricWindow)?.locked
+        ? () => runDesktopTrayAction(() => saveDesktopPreference({ desktopLyrics: { locked: false } }), '解锁桌面歌词失败，请重试。')
+        : null,
+      recover: () => runDesktopTrayAction(resetDesktopLyricPosition, '找回桌面歌词失败，请重试。')
     },
-    { label: '上一首', click: () => { broadcastPlayerControl('prev') } },
-    { label: '下一首', click: () => { broadcastPlayerControl('next') } },
-    { type: 'separator' },
-    { label: desktopLyricLabel, click: () => { void toggleDesktopLyricWindow() } },
-    { label: '解锁桌面歌词', enabled: desktopLyricEnabled, click: () => { void runDesktopTrayAction(() => saveDesktopPreference({ desktopLyrics: { locked: false } }), '解锁桌面歌词失败，请重试。') } },
-    { label: '找回桌面歌词', click: () => { void runDesktopTrayAction(resetDesktopLyricPosition, '找回桌面歌词失败，请重试。') } },
-    { label: islandLyricLabel, click: () => { void runIslandTrayAction(() => saveIslandEnabled(!islandLyricEnabled, true)) } },
-    ...(visualizer?.capabilities.floating ? [
-      { label: `${visualizer.visible ? '关闭' : '显示'}音频可视化`, click: () => {
-        void runVisualizerTrayAction(() => visualizer.visible ? audioVisualizerService.hide() : audioVisualizerService.show())
-      } },
-      { label: '解锁音频可视化', enabled: visualizer.preferences.clickThrough,
-        click: () => { void runVisualizerTrayAction(() => audioVisualizerService.setPreferences({ clickThrough: false })) } },
-      { label: '找回音频可视化', click: () => {
-        void runVisualizerTrayAction(async () => {
-          await audioVisualizerService.setPreferences({ clickThrough: false })
-          await audioVisualizerService.resetPosition()
-          await audioVisualizerService.show()
-        })
-      } }
-    ] : []),
-    ...(process.platform === 'win32' ? [
-      { label: `${taskbarLyricEnabled ? '禁用' : '启用'}任务栏歌词`, click: () => { void runTaskbarTrayAction(() => saveTaskbarEnabled(!taskbarLyricEnabled, true)) } },
-      { label: '找回任务栏歌词', click: () => { void runTaskbarTrayAction(resetTaskbarLyricPosition) } }
-    ] : []),
-    { type: 'separator' },
-    { label: '显示主界面', click: () => {
-        noteMainWindowOpen()
-        if (!mainWindow) {
-          createWindow()
-        } else {
-          if (mainWindow.isMinimized()) mainWindow.restore()
-          mainWindow.show(); mainWindow.focus()
-        }
-      }
-    },
-    { label: '退出应用', click: async () => {
-        logger.trace('main', '👆 用户点击托盘退出应用')
-        // 设置用户主动退出标志
-        userRequestedQuit = true
-        // 执行完整的清理流程，然后退出应用
-        await performApplicationCleanup()
-        app.quit()
-      }
+    {
+      id: 'island', label: '灵动岛歌词', active: islandLyricEnabled,
+      toggle: () => runIslandTrayAction(() => saveIslandEnabled(!islandLyricEnabled, true)),
+      recover: () => runIslandTrayAction(() => saveIslandEnabled(true, true))
     }
+  ]
+  if (process.platform === 'win32') widgets.push({
+    id: 'taskbar', label: '任务栏歌词', active: taskbarLyricEnabled,
+    toggle: () => runTaskbarTrayAction(() => saveTaskbarEnabled(!taskbarLyricEnabled, true)),
+    recover: () => runTaskbarTrayAction(resetTaskbarLyricPosition)
+  })
+  if (visualizer?.capabilities.floating) widgets.push({
+    id: 'visualizer', label: '音频可视化', active: visualizer.visible,
+    toggle: () => runVisualizerTrayAction(() => visualizer.visible ? audioVisualizerService.hide() : audioVisualizerService.show()),
+    unlock: visualizer.preferences.clickThrough
+      ? () => runVisualizerTrayAction(() => audioVisualizerService.setPreferences({ clickThrough: false }))
+      : null,
+    recover: () => runVisualizerTrayAction(async () => {
+      await audioVisualizerService.setPreferences({ clickThrough: false })
+      await audioVisualizerService.resetPosition()
+      await audioVisualizerService.show()
+    })
+  })
+  return widgets
+}
+
+/** 沿用主动退出时的快速更新交接与清理顺序。 */
+async function quitFromTray() {
+  if (handleExitUpdate()) return
+  userRequestedQuit = true
+  await performApplicationCleanup()
+  app.quit()
+}
+
+/** macOS、Linux 和 Windows 面板不可用时保留系统菜单，同类操作收在二级菜单。 */
+function nativeTrayMenu() {
+  const widgets = trayWidgets()
+  const cover = resolveIcon(currentTrack.cover)
+  const icon = cover && !cover.isEmpty() ? cover : nativeImage.createFromPath(getAppTrayIcon())
+  const title = [currentTrack.title, currentTrack.artist].filter(Boolean).join(' · ')
+  return Menu.buildFromTemplate([
+    { label: title.length > 38 ? title.slice(0, 37) + '…' : title, enabled: false,
+      icon: icon.isEmpty() ? undefined : icon.resize({ width: 16, height: 16 }) },
+    { type: 'separator' },
+    { label: isPlaying ? '暂停' : '播放', click: () => broadcastPlayerControl(isPlaying ? 'pause' : 'play') },
+    { label: '上一首', click: () => broadcastPlayerControl('prev') },
+    { label: '下一首', click: () => broadcastPlayerControl('next') },
+    { type: 'separator' },
+    { label: '歌词与悬浮窗', submenu: [
+      ...widgets.map(item => ({
+        label: item.label, type: 'checkbox', checked: item.active,
+        async click() {
+          // 原生复选框先行翻转，保存失败后也要恢复实际状态。
+          try { await item.toggle() } finally { updateTrayMenu() }
+        }
+      })),
+      { type: 'separator' },
+      ...widgets.filter(item => item.unlock).map(item => ({ label: '解锁' + item.label, click: item.unlock })),
+      ...widgets.map(item => ({ label: '找回' + item.label, click: item.recover }))
+    ] },
+    { label: '显示主界面', click: restoreMainWindowOnActivate },
+    { type: 'separator' },
+    { label: '退出应用', click: quitFromTray }
   ])
-  tray.setContextMenu(contextMenu)
-  tray.setToolTip(`BetterKugou\n${currentTrack.title}${isPlaying ? '' : ' (已暂停)'}`)
+}
+
+function trayPanelSnapshot() {
+  return {
+    ...desktopPlaybackSnapshot(),
+    track: currentTrack.title === '暂无播放' ? null : {
+      title: currentTrack.title, artist: currentTrack.artist, cover: currentTrack.cover
+    },
+    widgets: trayWidgets().map(({ id, label, active, unlock }) => ({
+      id, label, active, locked: Boolean(unlock), busy: pendingTrayWidgets.has(id)
+    })),
+    theme: audioVisualizerService?.state().theme,
+    defaultCursor: trayDefaultCursor
+  }
+}
+
+/** 只分发当前可用的固定动作，异步窗口操作在同一行完成前不重复提交。 */
+async function handleTrayPanelAction(action) {
+  if (isQuitting || userRequestedQuit || installPreparation) return
+  if (action === 'open' || action === 'quit') {
+    trayPanel.hide()
+    if (action === 'open') restoreMainWindowOnActivate()
+    else await quitFromTray()
+    return
+  }
+  if (['prev', 'toggle', 'next'].includes(action)) {
+    if (desktopPlaybackSnapshot().available) {
+      broadcastPlayerControl(action === 'toggle' ? (isPlaying ? 'pause' : 'play') : action)
+    }
+    return
+  }
+  const match = /^(toggle|unlock|recover):([a-z]+)$/.exec(action)
+  if (!match || !mainWindowReady) return
+  const [, operation, id] = match
+  const item = trayWidgets().find(widget => widget.id === id)
+  if (!item?.[operation] || pendingTrayWidgets.has(id)) return
+  pendingTrayWidgets.add(id)
+  trayPanel.refresh()
+  try {
+    await item[operation]()
+  } finally {
+    pendingTrayWidgets.delete(id)
+    trayPanel?.refresh()
+  }
+}
+
+function updateTrayMenu() {
+  if (!tray || isQuitting) return
+  if (process.platform === 'win32') trayPanel?.refresh()
+  else tray.setContextMenu(nativeTrayMenu())
+  const song = [currentTrack.title, currentTrack.artist].filter(Boolean).join(' · ')
+  tray.setToolTip('BetterKuGou\n' + song + (!isPlaying && currentTrack.artist ? ' (已暂停)' : ''))
+}
+
+/** Windows 使用独立小窗，初始化期间和加载失败时仍能直接打开系统菜单。 */
+function openTrayPanel(_event, bounds) {
+  if (isQuitting || userRequestedQuit || installPreparation) return
+  const fallback = () => {
+    if (!isQuitting && tray) tray.popUpContextMenu(nativeTrayMenu())
+  }
+  if (!mainWindowReady || startupFailure) return fallback()
+  if (!trayPanel) {
+    const { createTrayPanelService } = require('./services/trayPanelService')
+    trayDefaultCursor = getSettings().custom?.disableDynamicCursor === true
+    trayPanel = createTrayPanelService({
+      BrowserWindow, screen, ipcMain, directory: __dirname, logger,
+      snapshot: trayPanelSnapshot, onAction: handleTrayPanelAction, onFailure: fallback
+    })
+  }
+  void trayPanel.open(bounds)
 }
 
 function createTray() {
   if (tray) return tray
   const iconPath = getAppTrayIcon()
   tray = new Tray(iconPath)
+  if (process.platform === 'win32') tray.on('right-click', openTrayPanel)
   tray.on('click', () => {
+    trayPanel?.hide()
     // 左键单击显示/隐藏窗口
     if (mainWindow) {
       if (mainWindow.isVisible()) {
@@ -693,6 +783,7 @@ function replayIslandLyrics() {
   islandLyricService?.send('island-lyric:lyric-update', currentDesktopLyrics)
   islandLyricService?.send('island-lyric:time-update', currentDesktopTime, { duration: currentDesktopDuration })
   islandLyricService?.send('island-lyric:playback-update', desktopPlaybackSnapshot())
+  if (currentVolume) islandLyricService?.send('island-lyric:volume-update', currentVolume)
   syncIslandLyricView()
 }
 
@@ -1017,6 +1108,7 @@ function syncDesktopLyricSettings(settings) {
     if (preferences.locked) windowState.resize = null
     desktopLyricWindow.setMovable(!preferences.locked)
     temporarilyHidden = setLyricWindowFocusable(desktopLyricWindow, !preferences.locked)
+    updateTrayMenu()
   }
   updateDesktopLyricPolicy(temporarilyHidden)
   const custom = settings?.custom
@@ -1045,8 +1137,12 @@ function subscribeToSettingsUpdates() {
     syncTelemetryConsent(nextSettings)
     void networkProxyService?.configure(nextSettings.software.proxy).catch(error => logger.warn('network-proxy', '应用已保存的代理设置失败', { code: error.code || error.name }))
     BrowserWindow.getAllWindows().forEach((win) => {
-      if (!win.isDestroyed()) win.webContents.send('settings:updated', nextSettings)
+      if (!win.isDestroyed() && !trayPanel?.owns(win)) win.webContents.send('settings:updated', nextSettings)
     })
+    if (trayDefaultCursor !== (nextSettings.custom?.disableDynamicCursor === true)) {
+      trayDefaultCursor = nextSettings.custom?.disableDynamicCursor === true
+      trayPanel?.refresh()
+    }
     syncDesktopLyricSettings(nextSettings)
     syncIslandLyricSettings(nextSettings)
     syncTaskbarLyricSettings(nextSettings)
@@ -1152,7 +1248,10 @@ function initializeAudioVisualizer() {
     if (isMainWindowSender(event) && !isQuitting) audioVisualizerService.setPreview(active)
   })
   ipcMain.on('audio-visualizer:theme', (event, theme) => {
-    if (isMainWindowSender(event) && !isQuitting) audioVisualizerService.setTheme(theme)
+    if (isMainWindowSender(event) && !isQuitting) {
+      audioVisualizerService.setTheme(theme)
+      trayPanel?.refresh()
+    }
   })
   ipcMain.on('audio-visualizer:frame', (event, frame) => {
     if (isMainWindowSender(event) && !isQuitting) audioVisualizerService.acceptFrame(frame)
@@ -1176,6 +1275,7 @@ function resetAudioOutput() {
 /** 更新进程使用 Chromium 网络栈和系统代理，启动窗口无需等待。 */
 function initializeUpdateService() {
   const { utilityProcess } = require('electron')
+  let previousStatus = 'idle'
   updateService = createUpdateService({
     utilityProcess,
     workerPath: app.isPackaged
@@ -1183,14 +1283,23 @@ function initializeUpdateService() {
       : path.join(app.getAppPath(), 'electron', 'services', 'updateWorker.cjs'),
     downloadRoot: path.join(app.getPath('userData'), 'updates'),
     currentVersion: app.getVersion(),
+    executable: app.isPackaged && process.platform === 'win32' ? process.execPath : undefined,
     platform: process.platform,
     arch: process.arch,
     preferredFormat: getInstalledUpdateFormat(),
     logger,
+    onQuickFailure: (message, exiting) => {
+      if (isQuitting) return
+      showAppNotice({ type: 'error', title: '更新未完成', message }, { reveal: exiting })
+    },
     onState: (state) => {
       if (!isQuitting && mainWindow && !mainWindow.isDestroyed()) {
         mainWindow.webContents.send('updates:state', state)
+        if (state.status === 'readyToRestart' && previousStatus !== state.status) {
+          showAppNotice({ type: 'success', title: '更新已就绪', message: '可在「更新与备份」立即重启，也可继续听歌，下次退出时更新。' })
+        }
       }
+      previousStatus = state.status
     }
   })
   updateService.configure(getSettings().software.updates)
@@ -1431,8 +1540,40 @@ ipcMain.handle('updates:reveal', async (event) => {
   }
 })
 
+/** 仅在用户明确要求退出时交接。托盘驻留、后台清理和外部安装器退出都不重复触发。 */
+function handleExitUpdate() {
+  if (installPreparation || isQuitting || userRequestedQuit) return true
+  const status = updateService?.getState?.().status
+  if (status === 'applying') return true
+  if (status !== 'readyToRestart' || startupFailure) return false
+  updateService.applyUpdate(false)
+  return true
+}
+
+/** 快速更新的桥接不接收安装路径、命令行、授权标识或重启参数。 */
+function quickAction(event, action) {
+  try {
+    const updates = getUpdatesForSender(event)
+    if (!mainWindowReady || installRequest || installPreparation || userRequestedQuit) return { canceled: true }
+    if (action === 'restart') updates.applyUpdate(true)
+    else if (action === 'defer') updates.deferUpdate()
+    else updates.prepareUpdate()
+    return { success: true }
+  } catch (error) {
+    return { success: false, error: error.message }
+  }
+}
+
+ipcMain.handle('updates:restart', event => quickAction(event, 'restart'))
+ipcMain.handle('updates:defer', event => quickAction(event, 'defer'))
+ipcMain.handle('updates:install', event => {
+  if (updateService?.getState?.().quickUpdate) return quickAction(event, 'prepare')
+  return openManualInstaller(event)
+})
+ipcMain.handle('updates:open-installer', event => openManualInstaller(event))
+
 /** 用户在主窗口确认后重新验证安装包，保持应用运行。 */
-ipcMain.handle('updates:install', async (event) => {
+async function openManualInstaller(event) {
   let updates
   try {
     updates = getUpdatesForSender(event)
@@ -1473,7 +1614,7 @@ ipcMain.handle('updates:install', async (event) => {
     return { success: false, error: error.message }
   }).finally(() => { installRequest = null })
   return installRequest
-})
+}
 // 存储已注册的全局快捷键映射: accelerator -> action
 const registeredShortcuts = new Map()
 // 内存清理定时器
@@ -1629,6 +1770,10 @@ function stopMemoryCleanup() {
 function performApplicationCleanup() {
   if (cleanupPromise) return cleanupPromise
   isQuitting = true
+  mainWindowDisplay?.dispose()
+  mainWindowDisplay = null
+  trayPanel?.dispose()
+  trayPanel = null
   cancelAppDialogs(mainWindow, true)
   pendingAppNotices.length = 0
   if (startupFailureTimer) clearTimeout(startupFailureTimer)
@@ -1814,6 +1959,7 @@ async function requestMainWindowClose(window) {
       window.hide()
       logger.trace('main', '应用已最小化到系统托盘')
     } else {
+      if (handleExitUpdate()) return
       userRequestedQuit = true
       app.quit()
     }
@@ -1827,6 +1973,70 @@ async function requestMainWindowClose(window) {
       }, { reveal: true })
     } catch (dialogError) {
       logger.error('main', '显示关闭失败提示失败', dialogError)
+    }
+  }
+}
+
+/** 播放时不能依赖 document.hidden。用原生窗口状态暂停视觉更新，恢复绘制时保留原文档和音源。 */
+function watchMainWindowDisplay(window) {
+  const contents = window.webContents
+  let lastVisible = true
+  let repaintTimer = null
+  const ready = () => mainWindow === window && mainWindowReady && !isQuitting && !userRequestedQuit &&
+    !window.isDestroyed() && !contents.isDestroyed?.() && !contents.isCrashed?.()
+  const visible = () => window.isVisible?.() !== false && !window.isMinimized?.()
+
+  function cancelRepaint() {
+    if (repaintTimer !== null) clearTimeout(repaintTimer)
+    repaintTimer = null
+  }
+
+  // 等窗口或 GPU 完成切换，将同一次还原、显示和聚焦合并为一次整窗重绘。
+  function repaint() {
+    if (repaintTimer !== null || !ready() || !visible()) return
+    repaintTimer = setTimeout(() => {
+      repaintTimer = null
+      if (!ready() || !visible()) return
+      try {
+        contents.invalidate()
+      } catch (error) {
+        logger.warn('main', '请求主窗口重绘失败', error)
+      }
+    }, 150)
+  }
+
+  function syncVisibility() {
+    if (!ready()) return
+    const active = visible()
+    if (lastVisible !== active) {
+      lastVisible = active
+      contents.send('window:visibility', active)
+    }
+    if (active) repaint()
+    else cancelRepaint()
+  }
+
+  function onChildGone(_event, details) {
+    if (details?.type !== 'GPU' || details.reason === 'clean-exit' || isQuitting) return
+    logger.diagnostic?.('main', 'warn', 'main', 'gpu.exited', { reason: details.reason, exitCode: details.exitCode })
+    repaint()
+  }
+
+  const listeners = [
+    ...['show', 'hide', 'minimize', 'restore'].map(event => [window, event, syncVisibility]),
+    // 部分窗口管理器的 restore 早于可见状态更新，聚焦、唤醒时再核对一次。
+    [window, 'focus', syncVisibility], [window, 'responsive', syncVisibility],
+    [window, 'moved', repaint], [window, 'resized', repaint],
+    [app, 'child-process-gone', onChildGone], [app, 'gpu-info-update', repaint],
+    [powerMonitor, 'resume', syncVisibility], [powerMonitor, 'unlock-screen', syncVisibility]
+  ]
+  for (const [target, event, handler] of listeners) target?.on?.(event, handler)
+  return {
+    repaint, syncVisibility,
+    reset() { cancelRepaint(); lastVisible = true },
+    dispose() {
+      cancelRepaint()
+      for (const [target, event, handler] of listeners) target?.removeListener?.(event, handler)
     }
   }
 }
@@ -1869,6 +2079,7 @@ function createWindow() {
     if (mainWindowReady) countNextRefocus = true
   })
   const window = mainWindow
+  mainWindowDisplay = watchMainWindowDisplay(window)
   const syncLyricPolicy = () => { if (mainWindow === window) { updateDesktopLyricPolicy(); syncIslandLyricView() } }
   for (const event of ['show', 'hide', 'minimize', 'restore', 'move', 'resize']) mainWindow.on(event, syncLyricPolicy)
   for (const event of ['show', 'hide', 'minimize', 'restore']) {
@@ -1876,8 +2087,11 @@ function createWindow() {
   }
   const resetTaskbarPlayback = () => {
     if (mainWindow !== window) return
+    mainWindowDisplay?.reset()
     clearWindowShortcuts()
     mainWindowReady = false
+    updateIslandVolume(null)
+    trayPanel?.hide()
     cancelAppDialogs(window, true)
     audioEffectsIntegration?.reset()
     audioVisualizerService?.resetSource()
@@ -1945,6 +2159,8 @@ function createWindow() {
 
   mainWindow.on('closed', () => {
     if (mainWindow !== window) return
+    mainWindowDisplay?.dispose()
+    mainWindowDisplay = null
     clearWindowShortcuts()
     cancelAppDialogs(window)
     audioEffectsIntegration?.reset()
@@ -1953,6 +2169,8 @@ function createWindow() {
     mainWindow = null
     syncIslandLyricView()
     mainWindowReady = false
+    updateIslandVolume(null)
+    trayPanel?.hide()
     isPlaying = false
     mainLyricViewVisible = false
     sendDesktopLyric('desktop-lyric:playback-update', desktopPlaybackSnapshot())
@@ -1989,11 +2207,24 @@ function restoreMainWindowOnActivate() {
   if (window.isMinimized?.()) window.restore()
   window.show()
   window.focus()
+  if (window === mainWindow) mainWindowDisplay?.syncVisibility()
 }
 
 /** 只有持有应用锁的实例会创建窗口、初始化设置并启动后台服务。 */
 async function initializeApplication() {
   if (isQuitting) return
+  if (app.isPackaged && process.platform === 'win32' && process.execPath) {
+    const { inspectQuickUpdates } = require('./services/quickUpdateService')
+    startupUpdate = await inspectQuickUpdates({
+      downloadRoot: path.join(app.getPath('userData'), 'updates'),
+      currentVersion: app.getVersion(), executable: process.execPath, logger
+    })
+    if (startupUpdate.waitForInstaller) {
+      app.exit(0)
+      return
+    }
+    if (isQuitting) return
+  }
   try {
     void logger.startSession?.(path.join(app.getPath('userData'), 'diagnostic-logs'), {
       version: app.getVersion(), platform: process.platform, arch: process.arch
@@ -2089,6 +2320,7 @@ async function initializeApplication() {
 if (ownsAppInstance) {
   app.on('second-instance', (_event, argv) => {
     if (Array.isArray(argv) && require('./autoLaunch').isLoginLaunchCommand(argv)) return
+    if (updateService?.reopenDuringUpdate?.()) return
     if (!mainWindowReady && !isQuitting && !installPreparation) countNextWindowReady = true
     restoreMainWindowOnActivate()
   })
@@ -2107,12 +2339,18 @@ ipcMain.on('renderer:ready', (event) => {
   if (startupFailureTimer) clearTimeout(startupFailureTimer)
   startupFailureTimer = null
   mainWindow.show()
+  mainWindowDisplay?.syncVisibility()
   pendingAppNotices.splice(0).forEach(notice => mainWindow.webContents.send('app:notice', notice))
   updateTaskbarButtons()
   sendDesktopLyric('desktop-lyric:playback-update', desktopPlaybackSnapshot())
   mainWindow.focus()
   closeLoadingWindow()
   if (startupFailure) { pendingPlayerControls.length = 0; return }
+  if (startupUpdate?.notice) {
+    showAppNotice(startupUpdate.notice)
+    void startupUpdate.complete?.()
+    startupUpdate = null
+  }
   logger.diagnostic?.('main', 'info', 'main', 'app.ready')
   if (countNextWindowReady) {
     countNextWindowReady = false
@@ -2236,6 +2474,7 @@ function notifyInstallPreparation(payload) {
     [window, 'closed', cancel]
   ]
   installPreparation = { requestId, window, contents, frame: contents.mainFrame, listeners }
+  trayPanel?.hide()
   cancelAppDialogs(window, true)
   updateTaskbarButtons()
   sendDesktopLyric('desktop-lyric:playback-update', desktopPlaybackSnapshot())
@@ -2251,8 +2490,13 @@ function initializeInstallQuitService() {
     const { createInstallQuitService } = require('./services/installQuitService')
     installQuitService = createInstallQuitService({
       logger,
+      authorizeQuickQuit: id => !isQuitting && !userRequestedQuit && !installPreparation &&
+        mainWindowReady && updateService?.authorizeQuickQuit?.(id) === true,
+      confirmQuickQuit: () => updateService?.confirmQuickQuit?.() === true,
+      isApplyingQuickUpdate: () => updateService?.getState?.().status === 'applying',
       onPrepare: notifyInstallPreparation,
-      onQuit() {
+      onQuit(quick) {
+        if (quick) updateService?.handOffQuickUpdate()
         releaseInstallPreparation()
         userRequestedQuit = true
         app.quit()
@@ -2688,6 +2932,7 @@ ipcMain.on('player:track-update', (event, payload, instance) => {
     audioVisualizerService?.clearPlayback()
   }
   currentTrack = next
+  if (trackChanged) mainWindowDisplay?.repaint()
   updateTrayMenu()
   updateTaskbarButtons()
   sendDesktopLyric('desktop-lyric:song-update', payload === null ? null : currentTrack)
@@ -2721,6 +2966,18 @@ ipcMain.on('player:playback-state', (event, state) => {
   updateDesktopLyricPolicy()
 })
 
+/** 单独转发播放器的原始百分比与静音状态，连续调节时不重置歌词插值时钟。 */
+function updateIslandVolume(state) {
+  currentVolume = state
+  islandLyricService?.send('island-lyric:volume-update', state)
+}
+
+ipcMain.on('player:volume-update', (event, volume, isMuted) => {
+  if (isQuitting || !isMainWindowSender(event) || !Number.isFinite(volume) ||
+      volume < 0 || volume > 100 || typeof isMuted !== 'boolean') return
+  updateIslandVolume({ volume, isMuted })
+})
+
 // 接收并转发歌词数据
 ipcMain.on('player:lyric-update', (event, lyrics, trackId) => {
   if (isQuitting || !isMainWindowSender(event) || !Array.isArray(lyrics) ||
@@ -2740,6 +2997,7 @@ ipcMain.on('player:time-update', (event, time, meta) => {
   currentDesktopTime = time
   if (Number.isFinite(meta?.duration) && meta.duration >= 0) currentDesktopDuration = meta.duration
   currentDesktopPlaybackRate = Number.isFinite(meta?.playbackRate) && meta.playbackRate > 0 ? meta.playbackRate : 1
+  trayPanel?.time(currentDesktopTime, currentDesktopDuration)
   sendDesktopLyric('desktop-lyric:time-update', time, { duration: currentDesktopDuration,
     playbackRate: currentDesktopPlaybackRate, advancing: meta?.advancing === true, discontinuity: meta?.discontinuity === true })
 })
@@ -2810,10 +3068,19 @@ ipcMain.on('island-lyric:open-main', event => {
 ipcMain.on('island-lyric:raise', event => {
   if (islandLyricService?.isSender(event)) islandLyricService.requestRaise()
 })
-ipcMain.handle('island-lyric:control', (event, action) => {
-  if (!islandLyricService?.isSender(event) || !desktopPlaybackSnapshot().available || !['prev', 'toggle', 'next'].includes(action)) {
+ipcMain.handle('island-lyric:control', (event, action, volume) => {
+  if (!islandLyricService?.isSender(event) || !desktopPlaybackSnapshot().available) {
     return { success: false, error: '播放器尚未就绪，请先播放歌曲。' }
   }
+  if (action === 'set-volume' || action === 'toggle-mute') {
+    if (!currentVolume || !mainWindow || mainWindow.isDestroyed()) return { success: false, error: '播放器音量尚未就绪。' }
+    if (action === 'set-volume') {
+      if (!Number.isInteger(volume) || volume < 0 || volume > 100) return { success: false, error: '请输入 0–100 之间的整数' }
+      mainWindow.webContents.send('player:control', action, volume)
+    } else mainWindow.webContents.send('player:control', action)
+    return { success: true }
+  }
+  if (!['prev', 'toggle', 'next'].includes(action)) return { success: false, error: '无效的播放操作' }
   broadcastPlayerControl(action === 'toggle' ? (isPlaying ? 'pause' : 'play') : action)
   return { success: true }
 })

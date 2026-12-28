@@ -7,21 +7,13 @@
     <div class="timing-row">
       <label :for="offsetId">整体偏移</label>
       <div class="timing-range">
-        <AnimatedSlider :id="offsetId" :model-value="timing.offsetMs" :aria-valuetext="offsetLabel" :disabled="unavailable"
-          min="-5000" max="5000" step="50" @update:model-value="update('offsetMs', $event)" />
+        <AnimatedSlider :id="offsetId" :model-value="offsetMs" :aria-valuetext="offsetLabel" :disabled="unavailable"
+          min="-500" max="500" step="50" @update:model-value="setOffset" />
         <output :for="offsetId">{{ offsetLabel }}</output>
       </div>
     </div>
-    <div class="timing-row">
-      <label :for="rateId">歌词速度</label>
-      <div class="timing-range">
-        <AnimatedSlider :id="rateId" :model-value="timing.rate" :aria-valuetext="rateLabel" :disabled="unavailable"
-          min="950" max="1050" step="1" @update:model-value="update('rate', $event)" />
-        <output :for="rateId">{{ rateLabel }}</output>
-      </div>
-    </div>
-    <button type="button" class="timing-reset" :disabled="unavailable || isDefaultTiming && !snapshot?.error"
-      @click="change(defaultTiming)">恢复默认</button>
+    <button type="button" class="timing-reset" :disabled="unavailable || offsetMs === 0 && !snapshot?.error"
+      @click="setOffset(0)">恢复默认</button>
     <AppNotice :message="unavailable ? '' : snapshot?.error" type="error" title="歌词同步"
       :actions="[{ label: '重试', run: retry }]" />
   </section>
@@ -36,23 +28,17 @@ const emit = defineEmits(['change', 'retry'])
 const id = useId()
 const headingId = `${id}-lyric-timing`
 const offsetId = `${id}-lyric-offset`
-const rateId = `${id}-lyric-rate`
-const defaultTiming = { offsetMs: 0, rate: 1000 }
-const timing = computed(() => props.snapshot?.timing ?? defaultTiming)
-const isDefaultTiming = computed(() => timing.value.offsetMs === defaultTiming.offsetMs && timing.value.rate === defaultTiming.rate)
+const offsetMs = computed(() => props.snapshot?.timing?.offsetMs ?? 0)
 const unavailable = computed(() => props.disabled || !props.snapshot?.key)
 const offsetLabel = computed(() => {
-  const offset = timing.value.offsetMs
+  const offset = offsetMs.value
   return offset ? `${offset > 0 ? '提前' : '延后'} ${Math.abs(offset)} ms` : '0 ms'
 })
-const rateLabel = computed(() => `${(timing.value.rate / 10).toFixed(1)}%`)
 
-function change(value) {
-  if (!unavailable.value) emit('change', { key: props.snapshot.key, timing: value })
-}
-
-function update(field, value) {
-  if (Number.isFinite(value)) change({ ...timing.value, [field]: value })
+function setOffset(value) {
+  if (!unavailable.value && Number.isFinite(value)) {
+    emit('change', { key: props.snapshot.key, timing: { offsetMs: value } })
+  }
 }
 
 function retry() {
@@ -65,7 +51,6 @@ function retry() {
 .lyric-timing h3 { margin: 0 0 8px; font-size: var(--font-size-sm); font-weight: 600; }
 .timing-description { margin: 5px 0 0; color: var(--color-text-secondary); font-size: var(--font-size-xs); overflow-wrap: anywhere; }
 .timing-row { display: flex; align-items: center; justify-content: space-between; gap: 16px; padding: 16px 0; }
-.timing-row + .timing-row { border-top: 1px solid color-mix(in srgb, var(--color-border) 55%, transparent); }
 .timing-row label { color: var(--color-text); font-size: var(--font-size-sm); line-height: 1.7; }
 .timing-range { display: flex; align-items: center; gap: 10px; width: min(230px, 62%); }
 .timing-range output { min-width: 11ch; text-align: end; white-space: nowrap; color: var(--color-text-secondary); font-size: var(--font-size-xs); font-variant-numeric: tabular-nums; }

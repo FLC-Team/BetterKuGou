@@ -6,7 +6,7 @@ const vm = require('node:vm')
 const { EventEmitter } = require('node:events')
 const http = require('node:http')
 
-function createService({ exitsOnKill = true, platform = 'win32', signalError = null, forkError = null, entryExists = true, httpAdapter = null } = {}) {
+function createService({ exitsOnKill = true, platform = 'win32', signalError = null, forkError = null, entryExists = true, httpAdapter = null, app, env = {} } = {}) {
   const timers = new Map()
   const statuses = []
   const processes = []
@@ -21,7 +21,7 @@ function createService({ exitsOnKill = true, platform = 'win32', signalError = n
     module: { exports: {} },
     process: {
       platform,
-      env: {},
+      env,
       kill(pid, signal) {
         signals.push({ pid, signal })
         if (signalError) throw signalError
@@ -38,10 +38,12 @@ function createService({ exitsOnKill = true, platform = 'win32', signalError = n
       if (name === '../logger') return logger
       if (name === 'fs') return { existsSync: () => entryExists }
       if (name === 'electron') return {
+        app,
         utilityProcess: {
-          fork() {
+          fork(_entry, _args, options) {
             if (forkError) throw forkError
             const child = new EventEmitter()
+            child.env = options.env
             child.stdout = new EventEmitter()
             child.stderr = new EventEmitter()
             child.pid = 100 + processes.length
@@ -100,6 +102,25 @@ function createService({ exitsOnKill = true, platform = 'win32', signalError = n
     }
   }
 }
+
+test('backend resolves the device file from the active userData directory only at launch', async () => {
+  const env = { BK_DEVICE_FILE: 'untrusted-override' }
+  const calls = []
+  const fixture = createService({ env, app: { getPath(name) { calls.push(name); return '/profile/app data' } } })
+  assert.deepEqual(calls, [])
+  const expected = path.join('/profile/app data', 'kugou-device.json')
+  for (let attempt = 0; attempt < 2; attempt++) {
+    const child = fixture.service.start()
+    assert.equal(child.env.BK_DEVICE_FILE, expected)
+    assert.equal(fixture.service.start(), child)
+    await fixture.service.stop()
+  }
+  assert.deepEqual(calls, ['userData', 'userData'])
+  assert.equal(env.BK_DEVICE_FILE, 'untrusted-override')
+  const isolated = createService({ env })
+  assert.equal(isolated.service.start().env.BK_DEVICE_FILE, undefined)
+  await isolated.service.stop()
+})
 
 test('normal shutdown clears its timeout and temporary exit listener', async () => {
   const fixture = createService()
@@ -176,6 +197,33 @@ test('typed request diagnostics from the active API continue after HTTP readines
     fields: { route: '/song/url', status: 504, code: 'UPSTREAM_TIMEOUT', elapsedMs: 7500 }
   }])
   assert.doesNotMatch(JSON.stringify(fixture.logs), /private-/)
+  await fixture.service.stop()
+})
+
+test('auth checks from the active API include only the allowed route, code, source, change flag and result', async () => {
+  const fixture = createService()
+  const old = fixture.service.start()
+  await fixture.service.stop()
+  const child = fixture.service.start()
+  const message = { type: 'backend:diagnostic', event: 'auth.check', route: '/song/url', source: 'preload',
+    code: 20017, deviceChanged: false, result: 'pending', token: 'private-token', dfid: 'private-device' }
+  old.emit('message', message)
+  for (const invalid of [{ route: '/song/url?token=private-query' }, { route: '/user/12345678' },
+    { code: '20017' }, { code: -1 }, { code: 100_000_000 }, { source: 'private-source' },
+    { deviceChanged: 'false' }, { result: 'private-result' }]) {
+    child.emit('message', { ...message, ...invalid })
+  }
+  const expected = []
+  for (const [source, code, deviceChanged, result] of [
+    ['preload', 20017, false, 'pending'], ['renderer', 0, false, 'valid'], ['cache', 20017, true, 'expired'],
+    ['download', 0, false, 'unknown'], ['renderer', 34139, true, 'challenge']
+  ]) {
+    const fields = { route: '/song/url', code, source, deviceChanged, result }
+    child.emit('message', { ...message, ...fields })
+    expected.push({ source: 'backend', level: result === 'valid' ? 'info' : 'warn', module: 'kugou-api', event: 'auth.check', fields })
+  }
+  assert.deepEqual(fixture.diagnostics.filter(entry => entry.event === 'auth.check'), expected)
+  assert.doesNotMatch(JSON.stringify([fixture.logs, fixture.diagnostics]), /private-/)
   await fixture.service.stop()
 })
 

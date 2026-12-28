@@ -20,11 +20,10 @@ function readTranslations(content, rawData) {
   }
 }
 
-/** Validate stored and interactive timing values in milliseconds and thousandths of normal speed. */
+/** Clamp stored and interactive offsets to the supported range in milliseconds. */
 export function normalizeLyricTiming(timing) {
-  const offsetMs = Number.isFinite(timing?.offsetMs) ? Math.min(5000, Math.max(-5000, Math.round(timing.offsetMs))) : 0
-  const rate = Number.isFinite(timing?.rate) ? Math.min(1050, Math.max(950, Math.round(timing.rate))) : 1000
-  return { offsetMs, rate }
+  const offsetMs = Number.isFinite(timing?.offsetMs) ? Math.min(500, Math.max(-500, Math.round(timing.offsetMs))) : 0
+  return { offsetMs }
 }
 
 /** Preserve literal text and transform both ends of every word before clipping at track start. */
@@ -56,8 +55,8 @@ export function parseDesktopLyrics(content, rawData = null, { timing, romanizati
   content = content.replace(/^\ufeff/, '')
   const offsetMatches = Array.from(content.matchAll(/^\s*\[offset:\s*([+-]?\d+)\s*\]\s*$/gim))
   const offset = offsetMatches.length ? Number(offsetMatches.at(-1)[1]) : 0
-  const { offsetMs, rate } = normalizeLyricTiming(timing)
-  const toPlaybackTime = time => Math.max(0, (time - offset - offsetMs) * 1000 / rate)
+  const { offsetMs } = normalizeLyricTiming(timing)
+  const toPlaybackTime = time => Math.max(0, time - offset - offsetMs)
   const translations = readTranslations(content, rawData)
   const result = []
   let sourceIndex = 0

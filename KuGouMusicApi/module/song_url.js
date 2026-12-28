@@ -1,5 +1,3 @@
-const { randomString } = require('../util/util');
-
 // 获取音乐urls
 // quality 支持 魔法音乐
 // piano 钢琴
@@ -47,6 +45,6 @@ module.exports = (params, useAxios) => {
     headers: { 'x-router': 'trackercdn.kugou.com'},
     encryptKey: true,
     notSign: true,
-    cookie: Object.assign({}, {dfid: randomString(24)}, params?.cookie ),
+    cookie: params?.cookie || {},
   });
 };

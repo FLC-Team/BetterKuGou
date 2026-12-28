@@ -280,7 +280,11 @@ export interface LoginQqParams extends CommonParams {
 }
 
 /** 二维码 key 生成参数 */
-export interface LoginQrKeyParams extends CommonParams {}
+export interface LoginQrKeyParams extends CommonParams {
+  type?: string;
+  /** 指定本次二维码为概念版，检测扫码时保持一致 */
+  platform?: 'lite';
+}
 
 /** 二维码生成参数 */
 export interface LoginQrCreateParams extends CommonParams {
@@ -292,6 +296,7 @@ export interface LoginQrCreateParams extends CommonParams {
 
 /** 二维码扫码状态检测参数 */
 export interface LoginQrCheckParams extends CommonParams {
+  platform?: 'lite';
   /** 由 `/login/qr/key` 生成的 key（必选） */
   key: string;
 }
@@ -1807,6 +1812,8 @@ export interface ModuleDefinition {
 export interface RequestConfig {
   /** 客户端 IP */
   ip?: string;
+  /** 在单次请求使用概念版应用参数 */
+  platform?: 'lite';
   [key: string]: any;
 }
 

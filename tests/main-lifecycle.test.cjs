@@ -31,6 +31,7 @@ function loadMain({ uninitialized = false, failInitialization = false, platform 
   let signalBackendStop
   const backendStopStarted = new Promise(resolve => { signalBackendStop = resolve })
   const app = new EventEmitter()
+  const powerMonitor = new EventEmitter()
   app.isPackaged = packaged
   app.commandLine = { appendSwitch() {} }
   app.requestSingleInstanceLock = () => ownsAppInstance
@@ -64,6 +65,7 @@ function loadMain({ uninitialized = false, failInitialization = false, platform 
       this.showCalls = 0
       this.focusCalls = 0
       this.reloadCalls = 0
+      this.repaints = 0
       this.sent = []
       this.thumbarCalls = []
       this.thumbarButtons = null
@@ -78,7 +80,9 @@ function loadMain({ uninitialized = false, failInitialization = false, platform 
           this.sent.push(args)
         },
         mainFrame: {},
+        setWindowOpenHandler: handler => { this.windowOpenHandler = handler },
         isCrashed: () => Boolean(this.crashed),
+        invalidate: () => { this.repaints++ },
         isLoadingMainFrame: () => Boolean(this.reloading),
         reload: () => { this.reloadCalls += 1; this.reloading = true },
         openDevTools() {}, session: { clearCache: async () => {} },
@@ -122,7 +126,11 @@ function loadMain({ uninitialized = false, failInitialization = false, platform 
   const handlers = new Map()
   const ipcMain = Object.assign(new EventEmitter(), { handle: (channel, callback) => handlers.set(channel, callback) })
   const electron = {
-    app, BrowserWindow: Window,
+    app, powerMonitor, BrowserWindow: Window,
+    screen: {
+      getCursorScreenPoint: () => ({ x: 1750, y: 1050 }),
+      getDisplayNearestPoint: () => ({ workArea: { x: 0, y: 0, width: 1920, height: 1040 } })
+    },
     ipcMain,
     globalShortcut: {
       register(key, callback) { if (globalBindings.has(key)) return false; globalBindings.set(key, callback); return true },
@@ -139,13 +147,19 @@ function loadMain({ uninitialized = false, failInitialization = false, platform 
       const image = { path: filename, isEmpty: () => missingIcon, resize: () => image }
       return image
     } },
-    Tray: class extends EventEmitter { setContextMenu() {} setToolTip() {} destroy() {} },
+    Tray: class extends EventEmitter {
+      setContextMenu(items) { this.menu = items }
+      popUpContextMenu(items) { this.popup = items }
+      setToolTip(text) { this.tooltip = text }
+      destroy() {}
+    },
     Menu: { buildFromTemplate: value => value }
   }
   const silent = Object.fromEntries(['log', 'debug', 'info', 'warn', 'error', 'trace'].map(method => [method, () => {}]))
   silent.warn = (...args) => warnings.push(args)
   const context = vm.createContext({
     require(name) {
+      if (name === './services/trayPanelService') return require('../electron/services/trayPanelService')
       if (name === './services/audioVisualizerService') return require('../electron/services/audioVisualizerService')
       if (name === './services/desktopLyricPolicy') return require('../electron/services/desktopLyricPolicy')
       if (name === './services/windowsForeground') return require('../electron/services/windowsForeground')
@@ -190,8 +204,8 @@ function loadMain({ uninitialized = false, failInitialization = false, platform 
     clearInterval(id) { timers.delete(id) }
   })
   vm.runInContext(fs.readFileSync(path.join(__dirname, '../electron/main.js'), 'utf8'), context)
-  const api = vm.runInContext('({ createWindow, createLoadingWindow, createDesktopLyricWindow, performApplicationCleanup, startMemoryCleanup, stopMemoryCleanup, broadcastPlayerControl, updateTaskbarButtons, notifyInstallPreparation, restoreMainWindowOnActivate, getCleanupTask: () => cleanupPromise })', context)
-  return { api, app, windows, timers, releaseStop, releaseReady, releaseBackend, backendStopStarted, ipcMain, handlers, iconPaths, warnings, telemetryCalls,
+  const api = vm.runInContext('({ createTray, createWindow, createLoadingWindow, createDesktopLyricWindow, performApplicationCleanup, startMemoryCleanup, stopMemoryCleanup, broadcastPlayerControl, updateTaskbarButtons, notifyInstallPreparation, restoreMainWindowOnActivate, getCleanupTask: () => cleanupPromise })', context)
+  return { api, app, powerMonitor, windows, timers, releaseStop, releaseReady, releaseBackend, backendStopStarted, ipcMain, handlers, iconPaths, warnings, telemetryCalls,
     dialogs, dialogTransport, errors, settings, settingsWrites, settingsWrite, globalBindings,
     respond: (prompt, action, checked = false, event = mainEvent(prompt.window)) =>
       ipcMain.emit('app-dialog:response', event, prompt.options.requestId, { action, checked }),
@@ -1017,6 +1031,69 @@ function playerActions(window) {
   return window.sent.filter(([channel]) => channel === 'player:control').map(([, action]) => action)
 }
 
+test('Windows tray shows confirmed playback and routes only current, available actions without raising the player', async () => {
+  const f = loadMain({ platform: 'win32' })
+  const tray = f.api.createTray()
+  assert.equal(tray.menu, undefined)
+  tray.emit('right-click')
+  assert.equal(f.windows.length, 0)
+  assert.ok(tray.popup.some(item => item.label === '退出应用'))
+  const main = openMain(f)
+  tray.emit('right-click')
+  await settleCloseRequest()
+  const popup = f.windows.at(-1)
+  const state = () => popup.sent.findLast(([name]) => name === 'tray-panel:state')[1]
+  const send = action => f.ipcMain.emit('tray-panel:action', mainEvent(popup), action)
+  assert.equal(state().track, null)
+  assert.equal(state().available, false)
+  send('next')
+  f.ipcMain.emit('player:track-update', mainEvent(main), { title: 'Song', artist: 'Artist', trackId: 'one' })
+  f.ipcMain.emit('player:playback-state', mainEvent(main), 'playing')
+  assert.equal(state().track.artist, 'Artist')
+  assert.equal(state().playing, true)
+  assert.deepEqual(Array.from(state().widgets, item => item.id), ['desktop', 'island', 'taskbar'])
+  f.ipcMain.emit('player:time-update', mainEvent(main), 1100, { trackId: 'one', duration: 4000 })
+  f.ipcMain.emit('player:time-update', mainEvent(main), 80, { trackId: 'old' })
+  assert.deepEqual(popup.sent.at(-1), ['tray-panel:time', 1100, 4000])
+  for (const action of ['next', 'toggle', 'prev', 'play', 'close', 'toggle:unknown', 'toggle:visualizer']) send(action)
+  f.ipcMain.emit('player:playback-state', mainEvent(main), 'paused')
+  send('toggle')
+  assert.deepEqual(playerActions(main), ['next', 'pause', 'prev', 'play'])
+  assert.equal(main.showCalls, 1)
+  send('open')
+  assert.equal(main.showCalls, 2)
+  assert.equal(popup.hidden, true)
+  tray.emit('right-click')
+  assert.equal(popup.hidden, false)
+  f.api.notifyInstallPreparation({ requestId: 'test', phase: 'prepare' })
+  assert.equal(popup.hidden, true)
+  send('next')
+  assert.equal(playerActions(main).length, 4)
+  f.releaseStop()
+  await f.api.performApplicationCleanup()
+  assert.equal(popup.destroyed, true)
+})
+
+test('native tray keeps playback and exit directly accessible and groups only supported windows', async () => {
+  for (const platform of ['linux', 'darwin']) {
+    const f = loadMain({ platform })
+    const tray = f.api.createTray()
+    const main = openMain(f)
+    const labels = () => Array.from(tray.menu, item => item.label).filter(Boolean)
+    assert.deepEqual(labels(), ['暂无播放', '播放', '上一首', '下一首', '歌词与悬浮窗', '显示主界面', '退出应用'])
+    const submenu = () => tray.menu.find(item => item.submenu).submenu
+    assert.deepEqual(Array.from(submenu().filter(item => item.type === 'checkbox'), item => item.label), ['桌面歌词', '灵动岛歌词'])
+    f.ipcMain.emit('player:playback-state', mainEvent(main), 'playing')
+    tray.menu.find(item => item.label === '暂停').click()
+    assert.deepEqual(playerActions(main), ['pause'])
+    const island = submenu().find(item => item.label === '灵动岛歌词')
+    island.checked = true
+    f.settingsWrite.beforeCommit = () => { throw new Error('disk full') }
+    await island.click()
+    assert.equal(submenu().find(item => item.label === '灵动岛歌词').checked, false)
+  }
+})
+
 test('Windows thumbnail controls wait for renderer readiness and reuse the existing player channel', () => {
   const fixture = loadMain({ platform: 'win32' })
   fixture.api.createWindow()
@@ -1054,6 +1131,93 @@ test('only the main frame changes visualizer colors and an empty track invalidat
   fixture.ipcMain.emit('player:track-update', event, null)
   assert.ok(state().revision > revision)
   assert.equal(state().previewActive, true)
+})
+
+/** 只推进短时重绘任务，保留主进程的长期维护定时器。 */
+function flushRepaints(fixture) {
+  for (const [id, timer] of [...fixture.timers]) {
+    if (timer.delay > 1000) continue
+    fixture.timers.delete(id)
+    timer.callback()
+  }
+}
+
+test('display recovery coalesces GPU and resume events without navigating, focusing or interrupting playback', async () => {
+  const records = []
+  const f = loadMain({ logIO: { logger: { diagnostic: (...args) => records.push(args) } } })
+  const main = openMain(f)
+  flushRepaints(f)
+  const initial = main.repaints
+  const event = mainEvent(main)
+  f.ipcMain.emit('player:playback-state', event, 'playing')
+  f.app.emit('child-process-gone', {}, { type: 'Utility', reason: 'crashed' })
+  f.app.emit('child-process-gone', {}, { type: 'GPU', reason: 'clean-exit' })
+  flushRepaints(f)
+  assert.equal(main.repaints, initial)
+  f.app.emit('child-process-gone', {}, { type: 'GPU', reason: 'crashed', exitCode: -3, name: 'private' })
+  f.app.emit('gpu-info-update')
+  f.powerMonitor.emit('resume')
+  f.powerMonitor.emit('unlock-screen')
+  main.emit('moved')
+  main.emit('resized')
+  main.emit('responsive')
+  main.emit('focus')
+  flushRepaints(f)
+  assert.equal(main.repaints, initial + 1)
+  assert.deepEqual(JSON.parse(JSON.stringify(records.filter(args => args[3] === 'gpu.exited'))),
+    [['main', 'warn', 'main', 'gpu.exited', { reason: 'crashed', exitCode: -3 }]])
+  f.ipcMain.emit('player:track-update', event, { trackId: 'next', title: 'Next' })
+  flushRepaints(f)
+  assert.equal(main.repaints, initial + 2)
+  assert.equal(main.reloadCalls, 0)
+  assert.equal(main.focusCalls, 1)
+  assert.equal(main.showCalls, 1)
+  assert.equal(main.backgroundThrottling, false)
+  main.emit('focus')
+  const cleanup = f.api.performApplicationCleanup()
+  f.releaseStop()
+  await cleanup
+  assert.equal(f.timers.size, 0)
+  assert.equal(f.app.listenerCount('child-process-gone'), 0)
+  assert.equal(f.powerMonitor.listenerCount('resume'), 0)
+  assert.equal(main.listenerCount('resized'), 0)
+})
+
+test('native visibility suspends only visuals and repaint cannot outlive a hidden or replaced document', () => {
+  const f = loadMain()
+  const main = openMain(f)
+  main.isVisible = () => !main.hidden
+  f.ipcMain.emit('player:playback-state', mainEvent(main), 'playing')
+  const visibility = () => main.sent.filter(([name]) => name === 'window:visibility').map(args => args[1])
+  main.minimized = true
+  main.emit('minimize')
+  main.hide()
+  main.emit('hide')
+  f.powerMonitor.emit('resume')
+  flushRepaints(f)
+  assert.equal(main.repaints, 0)
+  assert.deepEqual(visibility(), [false])
+  assert.equal(main.backgroundThrottling, false)
+  main.restore()
+  main.emit('restore')
+  assert.deepEqual(visibility(), [false], 'restore can arrive while the native window is still hidden')
+  main.hidden = false
+  main.emit('focus')
+  f.powerMonitor.emit('unlock-screen')
+  flushRepaints(f)
+  assert.deepEqual(visibility(), [false, true])
+  assert.equal(main.repaints, 1)
+  main.emit('focus')
+  main.webContents.emit('did-start-navigation', {}, 'app://reload', false, true)
+  flushRepaints(f)
+  assert.equal(main.repaints, 1)
+  f.ipcMain.emit('renderer:ready', mainEvent(main))
+  main.destroy()
+  f.powerMonitor.emit('resume')
+  flushRepaints(f)
+  assert.equal(main.repaints, 1)
+  assert.equal(f.powerMonitor.listenerCount('resume'), 0)
+  f.api.stopMemoryCleanup()
 })
 
 test('audio scheduling remains responsive in the background and restores throttling on pause, clear and reload', () => {

@@ -9,8 +9,7 @@
       </div>
       <span v-if="saveState === 'pending' || saveState === 'saving'" class="save-status" :class="'is-' + saveState" role="status" aria-live="polite"><Transition name="ui-fade" mode="out-in"><span :key="saveState">{{ saveStatusText }}</span></Transition></span>
     </header>
-    <AppNotice :message="settingsSaveError" title="设置保存失败" type="error" :actions="[{ label: '重试保存', run: flushEditableSettings, disabled: saveState === 'saving' }]" />
-    <AppNotice :message="saveState === 'saved' && settingsSaveRevision ? '所有更改已保存' : ''" type="success" :revision="settingsSaveRevision" />
+    <AppNotice :message="settingsSaveError" :revision="settingsSaveErrorRevision" title="设置保存失败" type="error" :actions="[{ label: '重试保存', run: flushEditableSettings, disabled: saveState === 'saving' }]" />
     <AppNotice :message="actionMessage" :type="actionMessageType" :revision="actionMessageRevision" @close="actionMessage = ''" />
     <div class="settings-body">
       <aside class="settings-sidebar">
@@ -259,7 +258,7 @@
 
         <section class="settings-section" id="network-section" :ref="sectionRefs.network" data-section="network" :hidden="!isSectionVisible('network')" :inert="!isSectionVisible('network') || isImporting" :class="{ 'is-active': isSectionVisible('network') }" aria-labelledby="network-heading">
           <header class="section-header"><div><p class="eyebrow">{{ activeCategory }}</p><h2 id="network-heading" tabindex="-1">代理设置</h2><p>选择酷狗服务、媒体与应用更新的连接方式。</p></div></header>
-          <NetworkProxySettings v-model="localSettings.software.proxy" :before-action="flushEditableSettings" />
+          <NetworkProxySettings v-model="localSettings.software.proxy" :active="isSectionVisible('network') && !isImporting" :before-action="flushEditableSettings" />
         </section>
 
         <section class="settings-section" id="privacy-section" :ref="sectionRefs.privacy" data-section="privacy" :hidden="!isSectionVisible('privacy') || isImporting" :inert="!isSectionVisible('privacy') || isImporting" :class="{ 'is-active': isSectionVisible('privacy') }" aria-labelledby="privacy-heading">
@@ -395,6 +394,7 @@ const qualityOptions = [
 const defaultPageOptions = [{ value: 'home', label: '推荐首页' }, { value: 'favorites', label: '我的收藏' }]
 const closeActionOptions = [{ value: true, label: '最小化到托盘' }, { value: false, label: '退出程序' }]
 const playbackOptions = [
+  { id: 'volumeCurveEnabled', label: '非线性音量曲线', description: '低音量时调节更细，高音量时变化更快。滑块在 50% 时，输出增益约为 32.3%。关闭后恢复线性音量。' },
   { id: 'smoothTrackSwitch', label: '切歌声音平滑过渡', description: '手动切歌采用约 150 毫秒的交叉淡化，自然续播约 600 毫秒；新歌准备好后立即衔接。' },
   { id: 'preloadNextTrack', label: '提前准备下一首歌曲', description: '只提前准备当前队列的下一首，减少切歌等待；预加载不写入离线缓存。' },
   { id: 'skipTrailingSilence', label: '智能跳过歌曲结尾无声', description: '仅在当前歌曲已有可分析的完整缓存、确认结尾无声后提前续播；不确定时保留原曲尾部。' },
@@ -606,7 +606,7 @@ const isExporting = ref(false)
 const isImporting = ref(false)
 const isChoosingPath = ref(false)
 const settingsSaveError = ref('')
-const settingsSaveRevision = ref(0)
+const settingsSaveErrorRevision = ref(0)
 const actionMessage = ref('')
 const actionMessageType = ref('success')
 const actionMessageRevision = ref(0)
@@ -634,7 +634,7 @@ const telemetryPreviewLabel = computed(() => {
 const saveState = ref('saved')
 let saveTask = null
 let recoveringAppearance = false
-const saveStatusText = computed(() => ({ saved: '所有更改已保存', pending: '等待保存…', saving: '正在保存…', error: '更改尚未保存' })[saveState.value])
+const saveStatusText = computed(() => ({ pending: '等待保存…', saving: '正在保存…' })[saveState.value])
 
 async function changeTelemetryConsent(enabled) {
   if (!telemetryApi || !ready.value || isImporting.value) return
@@ -764,11 +764,12 @@ async function persistEditableSettings() {
       isSyncingFromStore.value = false
       settingsSaveError.value = ''
       saveState.value = Object.keys(laterEdits).length ? 'pending' : 'saved'
-      if (saveState.value === 'saved') settingsSaveRevision.value++
       emit('settings-changed', cloneDeep(localSettings))
       return true
     } catch (err) {
       settingsSaveError.value = '保存失败，你的修改仍保留在此页。请重试保存。'
+      // 旧提示可能已被拖走，新一次失败仍需提供重试入口。
+      settingsSaveErrorRevision.value++
       saveState.value = 'error'
       logger.error('SettingsView', '[SettingsView] 更新设置失败:', err)
       return false

@@ -8,6 +8,38 @@ import { initSettings } from './stores/settingsStore.js'
 import NotificationRoot from './components/common/NotificationRoot.vue'
 import AppNotice from './components/common/AppNotice.vue'
 
+const errorNames = new Set(['Error', 'TypeError', 'ReferenceError', 'SyntaxError', 'RangeError',
+	'URIError', 'EvalError', 'AggregateError', 'DOMException', 'AbortError', 'InvalidStateError', 'QuotaExceededError'])
+const lastErrorReport = new Map()
+const errorListeners = window.electronAPI?.writeLog ? new AbortController() : null
+
+/** 三类异常分别限频。只保留已知类型，去掉堆栈首行的异常正文后交由日志模块筛选应用内位置。 */
+function reportRendererError(event, thrown) {
+	if (!errorListeners || errorListeners.signal.aborted) return
+	const now = performance.now()
+	if (now - (lastErrorReport.get(event) ?? -Infinity) < 10000) return
+	lastErrorReport.set(event, now)
+	const error = new Error()
+	error.stack = ''
+	try {
+		const name = thrown?.name
+		if (errorNames.has(name)) error.name = name
+		const stack = thrown?.stack
+		if (typeof stack === 'string' && window.location?.href) {
+			error.stack = stack.slice(0, 8000).replace(/^[^\n]*/, error.name)
+		}
+	} catch {
+		// 任意拒绝值的属性访问也可能抛错，此时只记录类别。
+	}
+	logger.diagnostic('error', 'main', event, { error })
+}
+
+if (errorListeners) {
+	const { signal } = errorListeners
+	window.addEventListener('error', event => reportRendererError('window.error', event.error), { signal })
+	window.addEventListener('unhandledrejection', event => reportRendererError('promise.rejected', event.reason), { signal })
+}
+
 async function readStartupFailure() {
 	try { return await window.electronAPI?.getStartupFailure?.() ?? null }
 	catch (error) {
@@ -35,7 +67,12 @@ async function bootstrap() {
 	} catch (err) {
 		logger.error('main', '初始化设置失败', err)
 	} finally {
-		const app = createApp({ render: () => h(NotificationRoot, { startupFailure }, { default: () => h(App) }) })
+		const app = createApp({
+			// 保持 Vue 原有错误传播与开发环境提示，不因局部异常重载播放器。
+			errorCaptured(error) { reportRendererError('vue.error', error) },
+			unmounted() { errorListeners?.abort() },
+			render: () => h(NotificationRoot, { startupFailure }, { default: () => h(App) })
+		})
 		app.component('AppNotice', AppNotice)
 		app.mount('#app')
 	}

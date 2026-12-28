@@ -28,6 +28,7 @@ if (managed) {
 // 仅在本进程完成绑定后通知父进程，避免旧监听者的 HTTP 响应冒充新服务。
 require('./server').startService({
   retryBind: managed,
+  desktop: managed ? { filePath: process.env.BK_DEVICE_FILE } : undefined,
   onBindConflict: managed ? () => parentPort.postMessage('backend:waiting-for-port') : undefined,
   onDiagnostic: managed ? (event) => parentPort.postMessage(event) : undefined,
 })

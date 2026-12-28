@@ -7,6 +7,7 @@
 ## 直接文件
 
 - `settingsStore.js`：默认设置、迁移、初始化、更新、导入导出及会话快照。
+- `listenTogether.js`：本次登录的一起听大厅与房间状态。通过账号会话查询恢复已有房间，创建私密众乐房只初始化所选曲目。独立调度播放同步、聊天、房间资料和心跳。听众跟随最近队列，房主按游标读取歌单、串行提交播放操作与处理点歌。离房、失效或切号后取消请求和定时器，忽略过期回包。
 
 ## 状态与接口
 
@@ -47,7 +48,7 @@
 - `playback.syncPlayHistory` 默认 true，双端非法值回退 true，关闭后不向酷狗账号写听歌记录，已有播放列表恢复快照仍独立保存。
 - `download.offlineCachePath` 默认空，表示沿用主进程默认缓存目录；非空值由主进程完成目录迁移后专用提交并广播。渲染草稿不直接编辑此字段，普通保存、导入和重置不能改变已提交目录；旧 `downloadPath/cachePath` 继续保留兼容。
 - `updateSettings()` 默认合并，`overwriteSettings()` 替换，均保留响应式对象引用。
-- `saveSessionSnapshot()` 合并队列、当前歌曲、索引及播放时间、音量和模式。可选的 `session.playbackState.shuffle` 保存随机轮次、历史游标、收听区间与临时偏好，清除时由 App 显式写入 null。随本机会话排除在设置备份之外。
+- `saveSessionSnapshot()` 仅提交调用方提供的会话字段，单独保存音量时保留现有队列、歌曲、索引与进度。桌面增量保存直接使用主进程返回的完整设置，无回执快照时仅重放截至发送版本的修改。可选的 `session.playbackState.shuffle` 保存随机轮次、历史游标、收听区间与临时偏好，清除时由 App 显式写入 null。随本机会话排除在设置备份之外。
 - `flushPendingSettings()` 等待已有串行写入及其间新增的事务，传播持久化失败；供安装前保存确认使用，不能把队列用于恢复的 catch 当作保存成功。
 
 ## 持久化流程
@@ -77,6 +78,7 @@
 | playback.fullscreenLyrics / enqueueFullPlaylist | App 自动歌词及列表入队；设置“播放”。 |
 | playback.showTranslation / romanization / preferSimplifiedChinese / segmentLyrics / showProfanity / lyricLibrary | 设置“歌词内容”管理翻译、文字处理及歌词版本库；翻译也可在全屏和桌面歌词工具栏内切换。 |
 | playback.quality | 播放器请求的普通音质偏好；底栏与全屏歌词快速切换当前歌，设置“播放”选择后续歌曲偏好。 |
+| playback.volumeCurveEnabled | 设置“播放”中的非线性音量曲线。仅布尔 true 开启，默认关闭。曲线开关随偏好备份，音量百分比随本机会话保存。 |
 | playback.restartOnPreviousNearEnd | 设置“播放”的末尾重播开关；开启后歌曲实际剩余 0–10 秒时上一首从头播放当前歌，关闭时保持正常上一首导航。 |
 | playback.smoothTrackSwitch / preloadNextTrack / skipTrailingSilence | 设置“播放”的独立开关；控制手动约 150ms / 自然约 600ms 的声音过渡、下一首预加载和保守的尾部静音跳过。 |
 | desktopLyrics.fontSize / theme / locked / bounds | 独立歌词窗口字号、配色、原生锁定穿透及位置尺寸；设置与窗口工具栏同步，位置由主进程保存；托盘/设置支持解锁和找回。 |

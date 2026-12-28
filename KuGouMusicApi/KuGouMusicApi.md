@@ -36,13 +36,14 @@ HTTP 请求 → CORS、设备 Cookie 和请求体解析 → 公开请求缓存 �
 
 ## 兼容与安全保障
 
-- `util/device.js` 为 HTTP 和程序调用提供相同的设备标识默认值。显式账号凭证覆盖已有账号字段，同时保留设备标识。查询参数优先于请求体，原始请求体保留在 `body`。`application/octet-stream` 字节提供给模块的 `data`。
+- 独立服务和程序调用通过 `util/device.js` 提供进程内默认设备，保留显式 Cookie。桌面服务通过 [util](util/util.md) 持久化设备并复核会话，只使用当前请求显式提供的账号，忽略 localhost 的浏览器 Cookie，也不向浏览器下发登录 Cookie。查询参数优先于请求体，原始请求体保留在 `body`。`application/octet-stream` 字节提供给模块的 `data`。
 - `playlist_tracks_add` 接受 JSON `songs` 数组，校验 1–1000 项的曲名、hash 和数字 ID 后映射上游结构，保留曲名中的逗号与竖线；旧 `data` 分隔字符串继续兼容。非法结构在上游调用前返回 HTTP 400，不能回退为另一种写入。
 - 自有歌单曲目 `/playlist/track/all/new` 使用真实 `listid`，请求上游 `/v4/get_list_all_file_v3`；公共曲目使用 `global_collection_id`，移除条目使用 `fileid`。`playhistory_upload` 接受秒级 `time` 并映射为上游 `ot`。
 - 仅公开、无凭证、无请求体且使用默认设备标识的 GET 可缓存。缓存按 Origin 隔离，模块下发 Cookie 或验证响应时跳过缓存。
+- 一起听和概念版授权二维码 POST 路由跳过公开缓存，在客户端断开或等待超过 7.5 秒时中止上游请求，超时不自动重放。一起听使用单次请求的概念版参数，与默认平台并发运行。
 - 榜单、每日推荐、AI 推荐、用户歌单目录、公共与自有歌单曲目及 `GET /song/url` 从进入路由起最多等待上游 7.5 秒。客户端断开时取消上游请求，达到时限时本地返回 HTTP 504 `UPSTREAM_TIMEOUT`。
 - `GET /song/url` 在首个上游请求开始后的 3 秒内遇到未收到 HTTP 响应的连接重置或超时时，沿同一网关、请求参数和代理用新连接重试一次。重试共享 7.5 秒总时限。连接重置返回 HTTP 502 `UPSTREAM_CONNECTION_RESET`，其他连接故障返回 HTTP 502 `UPSTREAM_NETWORK_ERROR`，异常上下文留在服务端脱敏日志。
-- 这些读取在上游确实返回 HTTP 429 时，向客户端返回 HTTP 429 `UPSTREAM_RATE_LIMITED`，并在有有效值时暴露换算为秒、上限 120 秒的 `Retry-After`。过期登录及曲目授权等上游业务结果沿用原有响应。
+- 这些读取在上游确实返回 HTTP 429 时，向客户端返回 HTTP 429 `UPSTREAM_RATE_LIMITED`，并在有有效值时暴露换算为秒、上限 120 秒的 `Retry-After`。桌面业务请求的 20017 须经独立只读接口确认才通知客户端退出，未确认返回 HTTP 502 `UPSTREAM_AUTH_UNCONFIRMED`。登录和独立 API 保留原有业务响应。
 - 独立 API 的成功请求只在 `DEBUG` 时记录，错误日志沿用现有脱敏与异常上下文。桌面管理模式通过 `process.parentPort` 发送固定路由、HTTP 状态、有限错误码和耗时，不发送查询参数、请求数据、自由文本和响应正文。
 - Token、密码、验证码、二维码 key、Cookie 及用户标识等查询字段脱敏，响应仍保持上游协议。
 - 桌面应用固定监听 `localhost:6500`；独立服务的环境变量默认值不替代 Electron 的明确启动参数。

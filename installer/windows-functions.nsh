@@ -907,6 +907,11 @@ Function BKLicenseChanged
 FunctionEnd
 
 Function BKPreparePage
+  ${If} $BKQuickMode == apply
+    ; Builder may have reset $INSTDIR while choosing its install mode.
+    StrCpy $INSTDIR $BKExistingPath
+    Abort
+  ${EndIf}
   StrCpy $BKBusy 0
   StrCpy $BKStepText "02 / 安装设置"
   ${If} $BKExisting == 1
@@ -998,21 +1003,7 @@ Function BKPrepareLeave
     ${EndIf}
   ${EndIf}
 
-  !insertmacro BKRunFileHelper validate
-  ${If} $BKFilesExit != 0
-    MessageBox MB_OK|MB_ICONEXCLAMATION "$BKFilesResult"
-    Abort
-  ${EndIf}
-  StrCpy $0 $BKFilesResult 7
-  ${If} $0 == "backup|"
-    StrCpy $INSTDIR $BKFilesResult "" 7
-    MessageBox MB_YESNO|MB_DEFBUTTON2|MB_ICONEXCLAMATION "原安装目录 $INSTDIR 含有旧版文件或其他文件。继续后，旧目录中的内容会一起移到同一磁盘上的备份目录，原位置将用于新版。如果其他应用也使用此目录，请先取消。是否继续？" IDYES +2
-    Abort
-    StrCpy $BKAllowBackup 1
-  ${ElseIf} $BKFilesResult != ""
-    StrCpy $INSTDIR $BKFilesResult
-  ${EndIf}
-  Call BKValidateInstallSpace
+  Call BKValidateDestination
 
   ${If} $BKAction == "降级"
     MessageBox MB_YESNO|MB_DEFBUTTON2|MB_ICONEXCLAMATION "即将从 $BKOldVersion 降级到 ${VERSION}。用户数据会保留，旧版本可能无法读取较新设置。确定继续降级吗？" IDYES +2
@@ -1039,6 +1030,36 @@ Function BKPrepareLeave
   EnableWindow $BKClose 0
 FunctionEnd
 
+; Called either by the manual LEAVE callback or inside the locked quick
+; section. Abort in these two contexts stops progress instead of skipping UI.
+Function BKValidateDestination
+  !insertmacro BKRunFileHelper validate
+  ${If} $BKFilesExit != 0
+    ${If} $BKQuickMode == apply
+      StrCpy $BKInstallError $BKFilesResult
+      Abort "$BKInstallError"
+    ${EndIf}
+    MessageBox MB_OK|MB_ICONEXCLAMATION "$BKFilesResult"
+    Abort
+  ${EndIf}
+  StrCpy $0 $BKFilesResult 7
+  ${If} $0 == "backup|"
+    StrCpy $INSTDIR $BKFilesResult "" 7
+    MessageBox MB_YESNO|MB_DEFBUTTON2|MB_ICONEXCLAMATION "原安装目录 $INSTDIR 含有旧版文件或其他文件。继续后，旧目录中的内容会一起移到同一磁盘上的备份目录，原位置将用于新版。如果其他应用也使用此目录，请先取消。是否继续？" IDYES bkBackupAccepted
+    ${If} $BKQuickMode == apply
+      SetErrorLevel 1223
+      StrCpy $BKInstallError "已取消备份和更新。"
+      Abort "$BKInstallError"
+    ${EndIf}
+    Abort
+    bkBackupAccepted:
+    StrCpy $BKAllowBackup 1
+  ${ElseIf} $BKFilesResult != ""
+    StrCpy $INSTDIR $BKFilesResult
+  ${EndIf}
+  Call BKValidateInstallSpace
+FunctionEnd
+
 ; A full payload is staged on the target volume while its ZIP lives in the
 ; system temporary directory. Check both before asking the app to quit.
 Function BKValidateInstallSpace
@@ -1048,6 +1069,7 @@ Function BKValidateInstallSpace
   ${GetRoot} "$PLUGINSDIR" $1
   StrCpy $2 $BKRequired
   ${If} $0 == $1
+  ${AndIf} $BKQuickMode != apply
     IntOp $2 $2 * 2
   ${EndIf}
   System::Call 'kernel32::GetDiskFreeSpaceExW(w "$0\", *l .r3, p 0, p 0)i.r4'
@@ -1057,11 +1079,16 @@ Function BKValidateInstallSpace
     System::Int64Op $3 < $2
     Pop $4
     ${If} $4 != 0
+      ${If} $BKQuickMode == apply
+        StrCpy $BKInstallError "安装位置的可用空间不足，请释放磁盘空间后重试。"
+        Abort "$BKInstallError"
+      ${EndIf}
       MessageBox MB_OK|MB_ICONEXCLAMATION "安装位置的可用空间不足，请释放磁盘空间后重试。"
       Abort
     ${EndIf}
   ${EndIf}
   ${If} $0 != $1
+  ${AndIf} $BKQuickMode != apply
     System::Call 'kernel32::GetDiskFreeSpaceExW(w "$1\", *l .r3, p 0, p 0)i.r4'
     ${If} $4 != 0
       System::Int64Op $3 / 1024
@@ -1245,11 +1272,18 @@ Function BKProgressLeave
   ${If} $BKInstallError == ""
     StrCpy $BKInstallError "请查看下方详情，关闭后可重新运行安装包。"
   ${EndIf}
-  SendMessage $BKProgressSubtitle ${WM_SETTEXT} 0 "STR:$BKInstallError"
+  ${If} $BKQuickMode == apply
+    SendMessage $BKProgressSubtitle ${WM_SETTEXT} 0 "STR:请先关闭此窗口，再返回应用重试或手动安装。$\r$\n$BKInstallError"
+  ${Else}
+    SendMessage $BKProgressSubtitle ${WM_SETTEXT} 0 "STR:$BKInstallError"
+  ${EndIf}
   EnableWindow $BKCancel 1
   ShowWindow $BKCancel 1
   SendMessage $BKCancel ${WM_SETTEXT} 0 "STR:关闭"
   !insertmacro BKButton $BKCancel quiet
+  ${If} $BKQuickMode == apply
+    System::Call 'user32::SetFocus(p $BKCancel)'
+  ${EndIf}
   ; Failure details reclaim the decoration's space and remain scrollable.
   !insertmacro BKMove $BKPage 268 208 448 198
   GetDlgItem $0 $BKPage 1006
@@ -1270,6 +1304,11 @@ Function .onInstFailed
   SendMessage $BKCancel ${WM_SETTEXT} 0 "STR:关闭"
   !insertmacro BKButton $BKCancel quiet
   SetDetailsView show
+  ${If} $BKQuickMode == apply
+    ; The progress page already showed the error. Closing it must immediately
+    ; release the waiting client rather than opening another modal prompt.
+    Return
+  ${EndIf}
   ${If} $BKInstallError == ""
     StrCpy $BKInstallError "请查看安装详情，检查磁盘空间、目标文件夹权限及正在运行的 BetterKuGou，然后重新运行安装包。"
   ${EndIf}
@@ -1308,6 +1347,10 @@ Function .onGUIEnd
 FunctionEnd
 
 Function BKFinishPage
+  ${If} $BKQuickMode == apply
+  ${AndIf} $BKDone == 1
+    Abort
+  ${EndIf}
   StrCpy $BKBusy 0
   StrCpy $BKStepText "04 / 安装完成"
   ${If} $BKExisting == 1
@@ -1370,6 +1413,7 @@ FunctionEnd
 
 Function BKFinishLeave
   ${If} $BKDone == 1
+  ${AndIf} $BKQuickMode != apply
     ${StdUtils.ExecShellAsUser} $0 "$launchLink" "open" ""
   ${EndIf}
 FunctionEnd
@@ -1539,7 +1583,17 @@ Function BKRequestQuit
   ${If} $BKReply != "READY/1$\n"
     Goto bkPipeFailure
   ${EndIf}
-  System::Call 'kernel32::WriteFile(p $BKPipe, m "QUIT/1$\n", i 7, *i .r0, p 0)i.r1'
+  ${If} $BKQuickMode == apply
+    ${If} $BKProcessPid != $BKQuickPid
+      Goto bkPipeFailure
+    ${EndIf}
+    System::Call 'kernel32::WriteFile(p $BKPipe, m "QUICK/1 $BKQuickId$\n", i 41, *i .r0, p 0)i.r1'
+    ${If} $0 != 41
+      Goto bkPipeFailure
+    ${EndIf}
+  ${Else}
+    System::Call 'kernel32::WriteFile(p $BKPipe, m "QUIT/1$\n", i 7, *i .r0, p 0)i.r1'
+  ${EndIf}
   ${If} $1 == 0
     Goto bkPipeFailure
   ${EndIf}

@@ -6,7 +6,7 @@
         class="progress-bar"
         variant="seek"
         :max="barSongIsUnconfirmed ? 0 : duration"
-        :disabled="barSongIsUnconfirmed || isSongPending || !Number.isFinite(duration) || duration <= 0"
+        :disabled="(together && !together.room?.owner) || barSongIsUnconfirmed || isSongPending || !Number.isFinite(duration) || duration <= 0"
         :model-value="barSongIsUnconfirmed ? 0 : displayPlayTime"
         aria-label="歌曲进度"
         :aria-valuetext="barSongIsUnconfirmed ? '等待歌曲就绪' : `${formatTime(displayPlayTime)} / ${formatTime(duration)}`"
@@ -100,8 +100,8 @@
             @contextmenu.prevent.stop="showPlayModeMenu"
             :title="playModeText" :aria-label="playModeText"
           >
-            <span class="control-state-stage" aria-hidden="true"><Transition name="control-state"><span :key="playMode" class="control-state-icon"><img v-if="playMode === 'loop'" :src="repeatAllIcon" alt="列表循环" width="18" height="18" />
-            <img v-else-if="playMode === 'single'" :src="repeatOneIcon" alt="单曲循环" width="18" height="18" />
+            <span class="control-state-stage" aria-hidden="true"><Transition name="control-state"><span :key="displayedMode" class="control-state-icon"><img v-if="displayedMode === 'loop'" :src="repeatAllIcon" alt="列表循环" width="18" height="18" />
+            <img v-else-if="displayedMode === 'single'" :src="repeatOneIcon" alt="单曲循环" width="18" height="18" />
             <img v-else :src="shuffleIcon" alt="随机播放" width="18" height="18" /></span></Transition></span>
           </button>
         </div>
@@ -138,7 +138,7 @@
               class="progress-bar"
               variant="seek"
               :max="barSongIsUnconfirmed ? 0 : duration"
-              :disabled="barSongIsUnconfirmed || isSongPending || !Number.isFinite(duration) || duration <= 0"
+              :disabled="(together && !together.room?.owner) || barSongIsUnconfirmed || isSongPending || !Number.isFinite(duration) || duration <= 0"
               :model-value="barSongIsUnconfirmed ? 0 : displayPlayTime"
               aria-label="歌曲进度"
               :aria-valuetext="barSongIsUnconfirmed ? '等待歌曲就绪' : `${formatTime(displayPlayTime)} / ${formatTime(duration)}`"
@@ -171,8 +171,8 @@
           @contextmenu.prevent.stop="showPlayModeMenu"
           :title="playModeText" :aria-label="playModeText"
         >
-          <span class="control-state-stage" aria-hidden="true"><Transition name="control-state"><span :key="playMode" class="control-state-icon"><img v-if="playMode === 'loop'" :src="repeatAllIcon" alt="列表循环" width="18" height="18" />
-          <img v-else-if="playMode === 'single'" :src="repeatOneIcon" alt="单曲循环" width="18" height="18" />
+          <span class="control-state-stage" aria-hidden="true"><Transition name="control-state"><span :key="displayedMode" class="control-state-icon"><img v-if="displayedMode === 'loop'" :src="repeatAllIcon" alt="列表循环" width="18" height="18" />
+          <img v-else-if="displayedMode === 'single'" :src="repeatOneIcon" alt="单曲循环" width="18" height="18" />
           <img v-else :src="shuffleIcon" alt="随机播放" width="18" height="18" /></span></Transition></span>
         </button>
 
@@ -184,8 +184,8 @@
         </button>
         <LibraryActions v-if="currentSong" :song="currentSong" more-only />
 
-        <button class="icon-btn" @click="togglePlaylist" title="播放列表">
-          <img :src="playlistIcon" alt="播放列表" width="18" height="18" />
+        <button class="icon-btn" :class="{ active: together }" @click="togglePlaylist" :title="together ? '返回一起听房间' : '播放列表'">
+          <img :src="playlistIcon" :alt="together ? '返回一起听房间' : '播放列表'" width="18" height="18" />
         </button>
       </div>
     </div>
@@ -231,10 +231,11 @@
     <!-- 播放列表抽屉 -->
     <Teleport to="body">
       <PlaylistDrawer
+        v-if="!together"
         :visible="showPlaylist"
         :playlist="playlist"
         :upcoming="playNextQueue"
-        :single-repeat="playMode === 'single'"
+        :single-repeat="displayedMode === 'single'"
         :currentSong="currentSong"
         :current-index="currentIndex"
         :isPlaying="isPlaying"
@@ -274,15 +275,15 @@
           :stop-background-beat="stopBackgroundBeat"
           :preview-time="seekPreviewTime"
           :duration="presentedDuration"
-          :seek-enabled="!presentedPlaybackSnapshot"
+          :seek-enabled="!presentedPlaybackSnapshot && (!together || together.room?.owner)"
           :is-playing="isPlaying"
           :volume="volume"
           :is-muted="isMuted"
-          :play-mode="playMode"
+          :play-mode="displayedMode"
           :is-favorite="presentedPlaybackSnapshot ? Boolean(musicLibrary?.isFavorite(presentedSong)) : isFavorite"
           :favorite-pending="favoritePending || Boolean(presentedPlaybackSnapshot)"
           :quality-switch-available="qualitySwitchAvailable"
-          :pause-updates="false"
+          :pause-updates="!windowVisible"
           :switching-track-name="isSongPending && barSongIsUnconfirmed ? getSongName(barSong) : ''"
           :quality-options="qualityOptions"
           :quality-preference="qualityPreference"

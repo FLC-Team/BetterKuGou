@@ -13,6 +13,7 @@ import { createMusicLibrary } from './utils/musicLibrary.js'
 import { buildSongShareText } from './utils/musicSharing.js'
 import { findQueueSongIndex, librarySongKey } from './utils/libraryMetadata.js'
 import { useSettingsStore } from './stores/settingsStore.js'
+import { createListenTogether } from './stores/listenTogether.js'
 import { cloneDeep } from './utils/objectUtils.js'
 import { normalizeShortcut, shortcutFromEvent } from './utils/keyboardShortcuts.js'
 import { getSongSearchKeyword } from './utils/songMetadata.js'
@@ -51,6 +52,7 @@ const ArtistView = createLazyView('歌手', () => import('./views/ArtistView.vue
 const AlbumDetailView = createLazyView('专辑', () => import('./views/AlbumDetailView.vue'))
 const DiscoverView = createLazyView('发现', () => import('./views/DiscoverView.vue'))
 const MyMusicView = createLazyView('我的音乐', () => import('./views/MyMusicView.vue'))
+const ListenTogetherView = createLazyView('一起听', () => import('./views/ListenTogetherView.vue'))
 const SongDetailsPanel = createLazyView('歌曲详情', () => import('./components/common/SongDetailsPanel.vue'), { floating: true })
 const PlaylistDialog = createLazyView('歌单管理', () => import('./components/common/PlaylistDialog.vue'), { floating: true })
 const ThemeStudio = createLazyView('外观编辑器', () => import('./components/common/ThemeStudio.vue'), { floating: true })
@@ -109,8 +111,7 @@ async function handleInstallPreparation(message) {
   installPreparationRequestId = requestId
   setInstallPreparation(true)
   clearAutoLyricTimer()
-  if (sessionPersistTimer) clearTimeout(sessionPersistTimer)
-  sessionPersistTimer = null
+  cancelPendingSessionSave()
   const isCurrent = () => installPreparationRequestId === requestId && !isAppUnmounting
   try {
     await nextTick()
@@ -192,12 +193,6 @@ async function prepareThemeRecovery(base) {
 }
 
 logger.trace('App', 'App.vue loaded')
-
-// 全局错误处理
-const handleGlobalError = (error, info) => {
-  logger.error('App', '全局错误:', error, info)
-  // 这里可以添加错误报告或用户提示
-}
 
 // 控制显示登录界面
 const showLogin = ref(false)
@@ -318,6 +313,7 @@ const removedPlaylistIds = new Set()
 
 /** 账户改变后释放私有页面缓存；仅打开登录页面不影响已有页面。 */
 const resetPageSession = () => {
+  together.reset()
   musicPlayerRef.value?.resetShuffleAccount?.()
   profileEditorOpen.value = false
   resetAccountMusicReads()
@@ -437,7 +433,17 @@ const currentSong = ref(null)
 const playlist = ref([])
 const playlistIndex = ref(0)
 let playlistIntentVersion = 0
-const hasPlayer = computed(() => Boolean(currentSong.value && typeof currentSong.value === 'object' &&
+const together = createListenTogether({
+  user: () => userInfo.value,
+  player: () => musicPlayerRef.value,
+  notify: showLibraryNotice,
+  enter: suspendPersonalPlayback,
+  exit: resumePersonalQueue,
+  copy: text => window.electronAPI?.writeClipboardText
+    ? window.electronAPI.writeClipboardText(text) : navigator.clipboard.writeText(text)
+})
+const playingSong = computed(() => together.room ? together.song : currentSong.value)
+const hasPlayer = computed(() => together.room ? Boolean(together.song) : Boolean(currentSong.value && typeof currentSong.value === 'object' &&
   Array.isArray(playlist.value) && playlist.value.length > 0))
 
 /** 唯一账号收藏来源；旧本地键只保存云端确认的快照，不推断同步差集。 */
@@ -641,7 +647,12 @@ const handleLoginSuccess = (data) => {
 }
 
 // 退出登录处理
-const handleLogout = () => {
+const handleLogout = async () => {
+  if (together.room) {
+    const account = pageSessionVersion.value
+    await together.leave()
+    if (account !== pageSessionVersion.value || isAppUnmounting) return
+  }
   logger.trace('App', '退出登录')
   // 清除本地存储
   clearLoginInfo()
@@ -751,7 +762,7 @@ const handleGoBack = () => {
 }
 
 const handleNavigate = (view, data) => {
-  const pageViews = ['home', 'discover', 'my-music', 'favorite', 'playlist', 'personal-fm', 'daily-recommend', 'rank', 'search', 'artist', 'album', 'settings']
+  const pageViews = ['home', 'discover', 'my-music', 'together', 'favorite', 'playlist', 'personal-fm', 'daily-recommend', 'rank', 'search', 'artist', 'album', 'settings']
   if (!pageViews.includes(view)) return false
   if (['rank', 'artist', 'album', 'playlist'].includes(view) && (!data || typeof data !== 'object')) return false
   logger.trace('App', 'Navigate to:', view, data)
@@ -860,9 +871,31 @@ function startQueueSelection(song, index, preferOffline = false) {
   }
 }
 
+/** Ordinary double-clicks must never publish a track to other listeners without a deliberate choice. */
+async function chooseRoomPlayback(song, playLocally) {
+  const room = together.room
+  if (!room || together.busy) return false
+  const canOrder = room.domain === 'music' && together.canOrder(song)
+  const result = await askAppDialog({
+    eyebrow: '一起听', title: '正在房间中跟听',
+    message: canOrder ? '可以把这首歌提交到房间，也可以离开房间后在本机播放。' : '离开一起听后才能使用本机队列播放。',
+    actions: [{ id: 'cancel', label: '取消' }, { id: 'leave', label: '离开并播放' },
+      ...(canOrder ? [{ id: 'order', label: room.owner ? '添加到房间' : '向房主点歌', variant: 'primary' }] : [])],
+    defaultAction: 'cancel'
+  })
+  if (room !== together.room || isAppUnmounting || preparingInstall.value) return false
+  if (canOrder && result?.action === 'order') return together.order(song)
+  const account = pageSessionVersion.value
+  if (result?.action !== 'leave' || !await together.leave()) return false
+  await nextTick()
+  if (!together.room && account === pageSessionVersion.value && !isAppUnmounting) return playLocally()
+  return false
+}
+
 /** 点播已入队歌曲时沿用其位置，新曲紧跟当前选择，保留后续曲目及插播。 */
 const handlePlay = (song, preferOffline = false) => {
   if (!librarySongKey(song)) return
+  if (together.room) return chooseRoomPlayback(song, () => handlePlay(song, preferOffline))
   restoredPlaybackState.value = null
   const queue = playlist.value
   let index = findQueueSongIndex(queue, song, playlistIndex.value)
@@ -875,6 +908,7 @@ const handlePlay = (song, preferOffline = false) => {
 
 /** 一次替换整份队列。歌单行可指定起播位置，显式播放全部默认从首项开始。 */
 const handlePlayAll = async (songs, startIndex = 0) => {
+  if (together.room) return chooseRoomPlayback(null, () => handlePlayAll(songs, startIndex))
   if (process.env.NODE_ENV === 'development') {
     logger.trace('App', 'Play all songs:', songs)
   }
@@ -906,6 +940,7 @@ const handlePlayAll = async (songs, startIndex = 0) => {
 /** 空队列直接播放首项；挂载期间先保留入队意图，现有播放器沿原优先队列接管。 */
 const handlePlayNext = async (song) => {
   if (!song?.hash || preparingInstall.value || isAppUnmounting) return false
+  if (together.room) return chooseRoomPlayback(song, () => handlePlayNext(song))
   logger.trace('App', '下一首播放:', song)
   if (!hasPlayer.value) {
     handlePlay(song)
@@ -927,6 +962,7 @@ const handlePlayNext = async (song) => {
 
 // 处理从播放列表移除
 const handleRemoveFromPlaylist = (song) => {
+  if (together.room) return
   logger.trace('App', '从播放列表移除:', song)
   if (musicPlayerRef.value) {
     musicPlayerRef.value.removeFromPlaylist(song)
@@ -1065,13 +1101,54 @@ const defaultSessionTemplate = cloneDeep(getSettingsDefaults().session)
 const hasAppliedDefaultPage = ref(false)
 const hasRestoredSession = ref(false)
 const restoredPlaybackState = ref(null)
-let sessionPersistTimer = null
+let suspended = null
+
+/** Checkpoint the personal queue once. Room tracks, messages and membership never become startup state. */
+function suspendPersonalPlayback() {
+  playlistIntentVersion++
+  const player = musicPlayerRef.value
+  const snapshot = player?.getPlaybackSnapshot?.()
+  const index = findQueueSongIndex(playlist.value, snapshot?.currentSong, playlistIndex.value)
+  if (index >= 0) {
+    playlistIndex.value = index
+    currentSong.value = playlist.value[index]
+  }
+  suspended = {
+    playback: { ...(index >= 0 ? snapshot.playbackState : restoredPlaybackState.value), isPlaying: false },
+    output: { volume: player?.volume ?? restoredPlaybackState.value?.volume, isMuted: player?.isMuted,
+      lastAudibleVolume: player?.lastAudibleVolume },
+    queue: [...(player?.playNextQueue || [])]
+  }
+  player?.closeLyrics?.()
+  handleLyricViewChanged(false)
+  cancelPendingSessionSave()
+  void queueSessionPersist({ immediate: true })
+}
+
+/** Restore paused so leaving a room or signing out never starts unexpected audio. */
+function resumePersonalQueue() {
+  if (!suspended) return
+  const saved = suspended
+  suspended = null
+  handleLyricViewChanged(false)
+  const player = musicPlayerRef.value
+  const output = player ? { volume: player.volume, isMuted: player.isMuted, lastAudibleVolume: player.lastAudibleVolume } : saved.output
+  restoredPlaybackState.value = currentSong.value
+    ? { ...saved.playback, songHash: currentSong.value.hash, ...output } : null
+  const version = ++playlistIntentVersion
+  nextTick(() => {
+    if (version !== playlistIntentVersion || together.room || isAppUnmounting) return
+    for (const song of saved.queue) musicPlayerRef.value?.addToPlayNextQueue?.(song, playlist.value)
+  })
+}
+let pendingSessionSave = null
 let sessionCheckpointTimer = null
 let isRestoringSession = false
 const SESSION_CHECKPOINT_INTERVAL = 5000
 
 // 歌词界面显示状态
 const isLyricViewVisible = ref(false)
+const windowVisible = ref(true)
 
 // 自动全屏歌词相关状态
 const autoLyricTimer = ref(null)
@@ -1085,7 +1162,7 @@ const handleLyricViewChanged = (isVisible) => {
   window.electronAPI?.islandLyric?.setLyricViewOpen?.(Boolean(isVisible))
 
   // 如果用户手动切换歌词界面，重置自动全屏计时器
-  if (!isVisible && settings.playback?.fullscreenLyrics && currentSong.value) {
+  if (!isVisible && settings.playback?.fullscreenLyrics && playingSong.value) {
     logger.trace('App', '🎵 [App.vue] 用户关闭歌词界面，重置自动全屏计时器')
     resetAutoLyricTimer()
   } else if (isVisible) {
@@ -1113,6 +1190,10 @@ const handleNext = () => {
 
 // 处理歌曲切换事件
 const handleSongChanged = (song) => {
+  if (together.room) {
+    if (settings.playback?.fullscreenLyrics && !isLyricViewVisible.value) resetAutoLyricTimer()
+    return
+  }
   logger.trace('App', '🎵 [App.vue] handleSongChanged - 歌曲已切换:', song.name || song.filename)
   logger.trace('App', '🎵 [App.vue] 歌曲 hash:', song.hash)
   restoredPlaybackState.value = null
@@ -1160,7 +1241,7 @@ const updateUserActivity = (event) => {
   }
 
   // 如果开启了自动全屏且有歌曲播放，重置计时器
-  if (settings.playback?.fullscreenLyrics && currentSong.value && !isLyricViewVisible.value) {
+  if (settings.playback?.fullscreenLyrics && playingSong.value && !isLyricViewVisible.value) {
     resetAutoLyricTimer()
   }
 }
@@ -1172,8 +1253,8 @@ const startAutoLyricTimer = () => {
   logger.trace('App', '🎵 [App.vue] 启动自动全屏计时器，60秒后进入全屏歌词')
   autoLyricTimer.value = setTimeout(() => {
     // 检查是否满足自动全屏条件
-    if (settings.playback?.fullscreenLyrics &&
-        currentSong.value &&
+    if (windowVisible.value && !preparingInstall.value && settings.playback?.fullscreenLyrics &&
+        playingSong.value &&
         !isLyricViewVisible.value &&
         musicPlayerRef.value?.isPlaying) {
 
@@ -1193,8 +1274,8 @@ const clearAutoLyricTimer = () => {
 
 const resetAutoLyricTimer = () => {
   // 只在满足条件时才重置计时器
-  if (settings.playback?.fullscreenLyrics &&
-      currentSong.value &&
+  if (windowVisible.value && !preparingInstall.value && settings.playback?.fullscreenLyrics &&
+      playingSong.value &&
       !isLyricViewVisible.value) {
 
     logger.trace('App', '🎵 [App.vue] 重置自动全屏计时器')
@@ -1259,6 +1340,7 @@ let shortcutGeneration = 0
 let isAppUnmounting = false
 let unsubscribeGlobalShortcut = null
 let unsubscribeMemoryCleanup = null
+let unsubscribeWindowVisibility = null
 
 // 串行更新快捷键；IPC 注册结果异步返回，过期任务不能继续注册。
 function registerGlobalShortcuts() {
@@ -1334,6 +1416,12 @@ onMounted(() => {
 onMounted(() => {
 
   unsubscribeInstallPreparation = window.electronAPI?.updates?.onPrepareForInstall?.(handleInstallPreparation)
+  // 后台播放保留计时精度，只有主窗口可见时才绘制全屏歌词、累计无操作时间。
+  unsubscribeWindowVisibility = window.electronAPI?.onWindowVisibility?.(visible => {
+    if (typeof visible !== 'boolean' || windowVisible.value === visible) return
+    windowVisible.value = visible
+    resetAutoLyricTimer()
+  })
 
   // 添加快捷键监听
   document.addEventListener('keydown', handleKeyDown)
@@ -1368,6 +1456,7 @@ onBeforeUnmount(() => {
   resetAccountMusicReads()
   musicLibrary.reset()
   isAppUnmounting = true
+  together.reset()
   navigationVersion++
   navigationPending.value = false
   installPreparationRequestId = null
@@ -1382,6 +1471,7 @@ onBeforeUnmount(() => {
   shortcutGeneration += 1
   unsubscribeGlobalShortcut?.()
   unsubscribeMemoryCleanup?.()
+  unsubscribeWindowVisibility?.()
   stopSessionCheckpoint()
   // 移除快捷键监听
   document.removeEventListener('keydown', handleKeyDown)
@@ -1400,10 +1490,7 @@ onBeforeUnmount(() => {
     logger.error('App', '退出时注销全局快捷键失败:', err)
   })
 
-  if (sessionPersistTimer) {
-    clearTimeout(sessionPersistTimer)
-    sessionPersistTimer = null
-  }
+  cancelPendingSessionSave()
   if (typeof window !== 'undefined') {
     window.removeEventListener('beforeunload', handleBeforeUnload)
     window.removeEventListener(KUGOU_AUTH_EXPIRED_EVENT, handleAuthExpired)
@@ -1459,12 +1546,32 @@ function shouldPersistSession() {
   return Boolean(settings.software?.restorePlaylist || settings.software?.restorePlaybackState)
 }
 
-function collectSessionSnapshot() {
+function collectSessionSnapshot(volumeOnly = false) {
   const player = musicPlayerRef.value
+  if (suspended) {
+    const snapshot = {}
+    if (!volumeOnly && settings.software?.restorePlaylist) {
+      snapshot.playlist = cloneDeep(playlist.value)
+      snapshot.playlistIndex = playlistIndex.value
+      snapshot.currentSong = cloneDeep(currentSong.value)
+    }
+    if (settings.software?.restorePlaybackState) {
+      const volume = player?.volume ?? suspended.playback.volume
+      snapshot.playbackState = volumeOnly ? { volume } : {
+        ...cloneDeep(defaultSessionTemplate.playbackState), ...suspended.playback,
+        ...(volume != null ? { volume } : {}), ...(!settings.software?.restorePlaylist ? { shuffle: null } : {})
+      }
+    }
+    return snapshot
+  }
   const confirmed = hasPlayer.value ? player?.getPlaybackSnapshot?.() : null
   // 父级 currentSong 也承载待选目标。首曲尚未确认或新队列尚未接管音源时，
   // 保留磁盘上的有效会话，不能把新歌身份与旧音源进度拼在一起。
   if (hasPlayer.value && (!confirmed || !playlist.value.some(song => librarySongKey(song) === librarySongKey(confirmed.currentSong)))) return {}
+  if (volumeOnly) {
+    if (!confirmed || !settings.software?.restorePlaybackState) return {}
+    return { playbackState: { volume: confirmed.playbackState.volume } }
+  }
   const snapshot = {}
   if (settings.software?.restorePlaylist) {
     snapshot.playlist = cloneDeep(playlist.value)
@@ -1481,15 +1588,20 @@ function collectSessionSnapshot() {
   return snapshot
 }
 
-function queueSessionPersist({ immediate = false } = {}) {
+function cancelPendingSessionSave() {
+  if (pendingSessionSave) clearTimeout(pendingSessionSave.timer)
+  pendingSessionSave = null
+}
+
+/** 音量只需保存最后一个值。若同时有队列编辑或检查点待保存，保留完整快照的优先级。 */
+function queueSessionPersist({ immediate = false, volumeOnly = false } = {}) {
   if (!settingsReady.value || !hasRestoredSession.value || isRestoringSession || isAppUnmounting || preparingInstall.value) return
+  if (together.room && !volumeOnly) return
 
-  if (!shouldPersistSession()) {
-    return
-  }
+  if (!shouldPersistSession() || (volumeOnly && !settings.software?.restorePlaybackState)) return
 
-  const persist = async () => {
-    const snapshot = collectSessionSnapshot()
+  const persist = async (onlyVolume) => {
+    const snapshot = collectSessionSnapshot(onlyVolume)
     const hasPlaylistData = Object.prototype.hasOwnProperty.call(snapshot, 'playlist')
     const hasPlaybackState = Object.prototype.hasOwnProperty.call(snapshot, 'playbackState')
     if (!hasPlaylistData && !hasPlaybackState) return
@@ -1500,19 +1612,16 @@ function queueSessionPersist({ immediate = false } = {}) {
     }
   }
 
-  if (immediate) {
-    if (sessionPersistTimer) clearTimeout(sessionPersistTimer)
-    sessionPersistTimer = null
-    return persist()
-  }
+  const onlyVolume = volumeOnly && (!pendingSessionSave || pendingSessionSave.volumeOnly)
+  cancelPendingSessionSave()
+  if (immediate) return persist(false)
 
-  if (sessionPersistTimer) {
-    clearTimeout(sessionPersistTimer)
-  }
-  sessionPersistTimer = setTimeout(() => {
-    sessionPersistTimer = null
-    void persist()
+  const pending = { volumeOnly: onlyVolume, timer: null }
+  pending.timer = setTimeout(() => {
+    pendingSessionSave = null
+    void persist(pending.volumeOnly)
   }, 300)
+  pendingSessionSave = pending
 }
 
 /** 持续播放也定期落盘；等待本次保存后再计时，慢磁盘不会累积检查点任务。 */
@@ -1520,7 +1629,9 @@ function startSessionCheckpoint() {
   stopSessionCheckpoint()
   sessionCheckpointTimer = setTimeout(async () => {
     sessionCheckpointTimer = null
-    await queueSessionPersist({ immediate: true })
+    // 拖动期间到了检查点，等操作停下再一并采样，避免中途复制整个播放队列。
+    if (pendingSessionSave) pendingSessionSave.volumeOnly = false
+    else await queueSessionPersist({ immediate: true })
     if (!isAppUnmounting) startSessionCheckpoint()
   }, SESSION_CHECKPOINT_INTERVAL)
 }
@@ -1611,10 +1722,11 @@ watch(currentSong, (newVal, oldVal) => {
 }, { deep: true })
 
 watch(
-  [() => musicPlayerRef.value?.isPlaying, () => musicPlayerRef.value?.volume, () => musicPlayerRef.value?.playMode],
-  () => {
+  [() => musicPlayerRef.value?.isPlaying, () => musicPlayerRef.value?.playMode, () => musicPlayerRef.value?.volume],
+  ([playing, mode, volume], [previousPlaying, previousMode, previousVolume]) => {
     if (isRestoringSession) return
-    queueSessionPersist({ immediate: true })
+    const volumeOnly = volume !== previousVolume && playing === previousPlaying && mode === previousMode
+    queueSessionPersist({ immediate: !volumeOnly, volumeOnly })
   }
 )
 
@@ -1657,6 +1769,7 @@ watch(
 
 function handleBeforeUnload() {
   queueSessionPersist({ immediate: true })
+  if (together.room) void together.leave()
 }
 
 // 渲染进程内存清理
@@ -1736,6 +1849,7 @@ provide('songActions', songActionEvents)
         <!-- 侧边栏（始终显示）-->
         <Sidebar
           :playlists="userPlaylists"
+          :together-active="Boolean(together.room)"
           :currentView="showLogin ? 'login' : currentView"
           :userLoggedIn="userLoggedIn"
           :userInfo="userInfo"
@@ -1770,11 +1884,14 @@ provide('songActions', songActionEvents)
                 :favorites-revision="favoritesRevision"
                 @navigate="handleNavigate" @play="handlePlay" @search="handleSearch"
               />
+              <ListenTogetherView v-else-if="currentView === 'together' && userLoggedIn" key="together" class="page-view"
+                :session="together" :current-song="currentSong" :playlist="playlist"
+                @navigate="handleNavigate" @search="handleSearch" />
               <DiscoverView v-else-if="currentView === 'discover'" key="discover" class="page-view"
-                :current-song="currentSong" v-on="songActionEvents"
+                :current-song="playingSong" v-on="songActionEvents"
                 @navigate="handleNavigate" @play="handlePlay" @play-all="handlePlayAll" @play-next="handlePlayNext" @search="handleSearch" />
               <MyMusicView v-else-if="currentView === 'my-music'" key="my-music" class="page-view"
-                :current-song="currentSong" :user-logged-in="userLoggedIn" :user-id="userInfo?.userid || ''" v-on="songActionEvents"
+                :current-song="playingSong" :user-logged-in="userLoggedIn" :user-id="userInfo?.userid || ''" v-on="songActionEvents"
                 @show-login="handleShowLogin" @navigate="handleNavigate" @play="handlePlay" @play-all="handlePlayAll" @play-next="handlePlayNext" @search="handleSearch" />
               <FavoriteView
                 v-else-if="(userLoggedIn && currentView === 'favorite') || currentView === 'playlist'"
@@ -1793,25 +1910,25 @@ provide('songActions', songActionEvents)
               />
               <PersonalFMView
                 v-else-if="currentView === 'personal-fm'" key="personal-fm" class="page-view view-personal-fm"
-                :current-song="currentSong"
+                :current-song="playingSong"
                 @navigate="handleNavigate" @play="handlePlay" @search="handleSearch"
               />
               <DailyRecommendView
                 v-else-if="currentView === 'daily-recommend'" key="daily-recommend" class="page-view view-daily-recommend"
-                :current-song="currentSong"
+                :current-song="playingSong"
                 v-on="songActionEvents"
                 @navigate="handleNavigate" @play="handlePlay" @play-all="handlePlayAll" @search="handleSearch"
               />
               <RankDetailView
                 v-else-if="currentView === 'rank' && rankData"
                 :key="getPageKey('rank', rankData)" class="page-view view-rank-detail"
-                :rank-data="rankData" :current-song="currentSong"
+                :rank-data="rankData" :current-song="playingSong"
                 v-on="songActionEvents"
                 @navigate="handleNavigate" @play="handlePlay" @play-all="handlePlayAll" @search="handleSearch"
               />
               <SearchView
                 v-else-if="currentView === 'search'" :key="getPageKey('search', null, searchQuery)" class="page-view view-search"
-                :search-keyword="searchQuery" :current-song="currentSong"
+                :search-keyword="searchQuery" :current-song="playingSong"
                 v-on="songActionEvents"
                 @navigate="handleNavigate" @play="handlePlay" @play-all="handlePlayAll" @play-next="handlePlayNext" @search="handleSearch"
               />
@@ -1819,7 +1936,7 @@ provide('songActions', songActionEvents)
                 v-else-if="currentView === 'artist' && artistData"
                 :key="getPageKey('artist', artistData)" class="page-view view-artist"
                 :artist-id="artistData.id" :artist-name="artistData.name"
-                :current-song="currentSong"
+                :current-song="playingSong"
                 @navigate="handleNavigate" @play="handlePlay" @search="handleSearch"
               />
               <AlbumDetailView
@@ -1827,7 +1944,7 @@ provide('songActions', songActionEvents)
                 :key="getPageKey('album', albumData)" class="page-view view-album"
                 :album-id="albumData.id" :album-name="albumData.name"
                 :can-go-back="canGoBack" @back="handleGoBack"
-                :current-song="currentSong"
+                :current-song="playingSong"
                 @navigate="handleNavigate" @play="handlePlay" @search="handleSearch"
               />
               <div v-else-if="!userLoggedIn && currentView !== 'home'" class="page-view login-required" key="login-required">
@@ -1850,10 +1967,13 @@ provide('songActions', songActionEvents)
     <Transition name="player-slide">
       <MusicPlayer
         v-if="hasPlayer"
+        :key="together.room ? 'room' : 'personal'"
         ref="musicPlayerRef"
-        :song="currentSong"
-        :playlist="playlist"
-        :initial-playback-state="restoredPlaybackState"
+        :window-visible="windowVisible"
+        :song="playingSong"
+        :playlist="together.room ? together.songs : playlist"
+        :together="together.room ? together : null"
+        :initial-playback-state="together.room ? suspended?.output : restoredPlaybackState"
         :consume-offline-selection="consumeOfflineSelection"
         @previous="handlePrevious"
         @next="handleNext"
@@ -1875,7 +1995,7 @@ provide('songActions', songActionEvents)
   <ProfileEditor v-if="profileEditorOpen && userLoggedIn" :user-info="userInfo" :blocked="preparingInstall"
     @updated="handleProfileUpdated" @close="profileEditorOpen = false" />
   <PlaylistDialog v-if="playlistDialog" v-bind="playlistDialog" :playlists="userPlaylists" @close="playlistDialog = null" @changed="handlePlaylistDirectoryChanged" />
-  <SongDetailsPanel v-if="detailsPanelMounted" :visible="detailsVisible" :song="detailsSong" :resource="detailsResource" :current-song="currentSong"
+  <SongDetailsPanel v-if="detailsPanelMounted" :visible="detailsVisible" :song="detailsSong" :resource="detailsResource" :current-song="playingSong"
     v-on="songActionEvents" @close="detailsVisible = false" @navigate="handleNavigate" @play="handlePlay" @play-all="handlePlayAll" @play-next="handlePlayNext" @search="handleSearch" />
   <ThemeRecovery :prepare-restore="prepareThemeRecovery" />
   <AppNotice :message="wallpaperThemeError" :revision="wallpaperThemeErrorRevision" title="背景主题" type="error"

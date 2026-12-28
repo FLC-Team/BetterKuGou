@@ -68,7 +68,11 @@ function mount(t, options = {}) {
     })
     settings = vue.reactive(defaults())
     globals.useSettingsStore = () => ({ settings, ready: vue.ref(true), revision: vue.ref(0), defaults,
-      async updateSettings(patch) { calls.push(['saveSettings']); globals.mergeDeep(settings, patch) },
+      async updateSettings(patch) {
+        calls.push(['saveSettings'])
+        await options.updateSettings?.(patch)
+        globals.mergeDeep(settings, patch)
+      },
       async importSettings() {
         calls.push(['importSettings'])
         if (options.importSettings) await options.importSettings()
@@ -126,7 +130,7 @@ function mount(t, options = {}) {
     beforeAction: async () => { calls.push(['saveSettings']); return options.beforeAction ? options.beforeAction() : true },
     onClose: () => { closed++ }, 'onProtected-state': value => protection.push(value)
   }) })
-  registerAppNotice(app)
+  const notices = registerAppNotice(app)
   app.mount(root)
   let mounted = true
   const unmount = () => { if (mounted) { mounted = false; app.unmount() } }
@@ -135,7 +139,7 @@ function mount(t, options = {}) {
   const text = item => item.text + item.children.map(text).join('')
   const find = predicate => nodes(root).find(predicate)
   return { calls, protection, preferences, settings, lyricTiming, unmount, prepareLeave: () => componentRef.value.prepareLeave(), publish: event => listener(event), closed: () => closed, unsubscribed: () => unsubscribed,
-    flushSettings: () => componentRef.value.flushEditableSettings(),
+    notices, flushSettings: () => componentRef.value.flushEditableSettings(),
     text: () => text(root), button: label => find(item => item.type === 'button' && text(item).includes(label)),
     field: type => find(item => item.type === type), byId: id => find(item => item.props.id === id),
     inputFor: label => {
@@ -227,29 +231,28 @@ test('current song timing controls in lyric settings forward changes and retry w
   assert.match(ui.text(), /播放有同步歌词的歌曲后可调整/)
   const unavailableOffset = ui.inputFor('整体偏移')
   assert.equal(unavailableOffset.props.disabled, true)
-  assert.equal(ui.inputFor('歌词速度').props.disabled, true)
+  assert.doesNotMatch(ui.text(), /歌词速度/)
   assert.equal(ui.button('恢复默认').props.disabled, true)
   unavailableOffset.props.onInput({ target: { value: '150' } })
   assert.equal(ui.calls.some(([event]) => event === 'changeLyricTiming'), false)
 
-  const snapshot = { key: 'track-a-version-1', songName: '正在播放的测试曲目', timing: { offsetMs: 100, rate: 1000 } }
+  const snapshot = { key: 'track-a-version-1', songName: '正在播放的测试曲目', timing: { offsetMs: 100 } }
   ui.lyricTiming.value = snapshot
   await flush()
   assert.match(ui.text(), /正在播放的测试曲目/)
   const offset = ui.inputFor('整体偏移')
-  const rate = ui.inputFor('歌词速度')
+  assert.equal(offset.props.min, '-500')
+  assert.equal(offset.props.max, '500')
+  assert.equal(offset.props.step, '50')
   assert.equal(offset.props['aria-valuetext'], '提前 100 ms')
-  assert.equal(rate.props['aria-valuetext'], '100.0%')
   assert.equal(offset.props.disabled, false)
   offset.props.onInput({ target: { value: '-150' } })
-  assert.deepEqual(ui.calls.at(-1), ['changeLyricTiming', { key: snapshot.key, timing: { offsetMs: -150, rate: 1000 } }])
-  ui.lyricTiming.value = { ...snapshot, timing: { offsetMs: -150, rate: 1000 } }
+  assert.deepEqual(ui.calls.at(-1), ['changeLyricTiming', { key: snapshot.key, timing: { offsetMs: -150 } }])
+  ui.lyricTiming.value = { ...snapshot, timing: { offsetMs: -150 } }
   await flush()
   assert.equal(offset.props['aria-valuetext'], '延后 150 ms')
-  rate.props.onInput({ target: { value: '1001' } })
-  assert.deepEqual(ui.calls.at(-1), ['changeLyricTiming', { key: snapshot.key, timing: { offsetMs: -150, rate: 1001 } }])
   ui.button('恢复默认').props.onClick()
-  assert.deepEqual(ui.calls.at(-1), ['changeLyricTiming', { key: snapshot.key, timing: { offsetMs: 0, rate: 1000 } }])
+  assert.deepEqual(ui.calls.at(-1), ['changeLyricTiming', { key: snapshot.key, timing: { offsetMs: 0 } }])
 
   ui.lyricTiming.value = { ...snapshot, error: '歌词同步设置保存失败，请重试。' }
   await flush()
@@ -261,6 +264,26 @@ test('current song timing controls in lyric settings forward changes and retry w
   offset.props.onInput({ target: { value: '300' } })
   assert.deepEqual(ui.calls.at(-1), ['retryLyricTiming', snapshot.key])
   assert.doesNotMatch(ui.text(), /歌词同步设置保存失败/)
+})
+
+test('dismissing a settings error still allows the next failure to offer retry and success stays silent', async t => {
+  let fail = true
+  const ui = mount(t, { settingsViewMode: true, updateSettings() { if (fail) throw new Error('Disk full') } })
+  await flush()
+  ui.byId('fullscreen-blur').props['onUpdate:modelValue'](false)
+  await flush()
+  assert.equal(await ui.flushSettings(), false)
+  assert.equal(ui.notices.entries[0].title, '设置保存失败')
+  ui.notices.api.close(ui.notices.entries[0].id)
+  assert.equal(ui.notices.entries.length, 0)
+  assert.equal(await ui.flushSettings(), false)
+  await flush()
+  assert.ok(ui.button('重试保存'))
+  fail = false
+  await ui.button('重试保存').props.onClick()
+  await flush()
+  assert.equal(ui.settings.fullscreenLyrics.blurEnabled, false)
+  assert.equal(ui.notices.entries.length, 0)
 })
 
 test('fullscreen lyric options save separately from playback auto-open and retain disabled blur strength', async t => {
@@ -330,6 +353,8 @@ test('fullscreen lyric options save separately from playback auto-open and retai
   assert.equal(slider.props.disabled, true)
   assert.equal(slider.props.value, 65)
   assert.equal(await ui.flushSettings(), true)
+  await flush()
+  assert.equal(ui.field('notification-outlet').children.length, 0, 'saving preferences should be silent')
   assert.equal(ui.settings.playback.fullscreenLyrics, false)
   assert.deepEqual(ui.settings.fullscreenLyrics, {
     blurEnabled: false, blurPercent: 65, position: 'right', alignment: 'right', backgroundMode: 'custom', backgroundImage: 'placeholder-managed-image',

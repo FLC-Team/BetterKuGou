@@ -1,12 +1,16 @@
 <template>
-  <div class="favorite-view list-page" :class="{ 'has-playlist-scroll-actions': showBackToTop || currentPlayingIndex >= 0 }"
+  <div class="favorite-view list-page"
     :aria-busy="loading" @scroll.passive="updatePlaylistScroll" @keydown.esc="selectionMode && finishSelection(true)">
     <div class="playlist-scroll-actions">
       <Transition name="ui-pop" @before-leave="$event.setAttribute('inert', '')" @before-enter="$event.removeAttribute('inert')" @leave-cancelled="$event.removeAttribute('inert')">
-        <button v-if="currentPlayingIndex >= 0" type="button" class="action-btn" @click="jumpToCurrentSong">定位当前歌曲</button>
+        <button v-if="showBackToTop" type="button" class="playlist-scroll-button" aria-label="返回顶部" title="返回顶部" @click="scrollToPlaylistTop">
+          <span class="playlist-scroll-icon back-to-top" aria-hidden="true"></span>
+        </button>
       </Transition>
       <Transition name="ui-pop" @before-leave="$event.setAttribute('inert', '')" @before-enter="$event.removeAttribute('inert')" @leave-cancelled="$event.removeAttribute('inert')">
-        <button v-if="showBackToTop" type="button" class="action-btn" @click="scrollToPlaylistTop">返回顶部</button>
+        <button v-if="currentPlayingIndex >= 0" type="button" class="playlist-scroll-button" aria-label="定位当前歌曲" title="定位当前歌曲" @click="jumpToCurrentSong">
+          <span class="playlist-scroll-icon locate-song" aria-hidden="true"></span>
+        </button>
       </Transition>
     </div>
     <div class="list-content">

@@ -130,6 +130,16 @@ html[data-background-palette] .sidebar-item.requires-login { opacity: 1; }
 }
 .sidebar-icon-img { width: 24px; height: 24px; object-fit: cover; }
 .user-avatar-icon { border-radius: 50%; }
+.room-dot {
+  position: absolute;
+  top: 1px;
+  right: 0;
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  border: 1px solid var(--sidebar-surface);
+  background: var(--color-primary);
+}
 .sidebar-label {
   margin-left: 15px;
   font-size: 14px;
@@ -157,10 +167,18 @@ html[data-background-palette] .sidebar-item.requires-login { opacity: 1; }
 .sidebar-label-enter-active, .sidebar-label-leave-active { transition: opacity 0.2s ease, scale var(--ui-motion-fast) var(--ui-motion-ease); }
 .sidebar-label-enter-from, .sidebar-label-leave-to { opacity: 0; }
 
-/* 较矮窗口仍保留歌单滚动区，且底部控件不会压到播放器。 */
+/* 让四个常用入口在默认滚动位置都能看到，歌单仍在中段独立滚动。 */
+@media (min-height: 601px) and (max-height: 850px) {
+  .sidebar-container {
+    top: max(calc(var(--titlebar-height) + 16px), 50% - 254px);
+    bottom: max(120px, 50% - 254px);
+  }
+  .sidebar-item { padding-block: clamp(6px, 3vh - 12px, 12px); }
+}
 @media (max-height: 600px) {
-  .sidebar-container { top: calc(var(--titlebar-height) + 16px); bottom: 100px; }
-  .sidebar-item { padding-top: 8px; padding-bottom: 8px; }
+  .sidebar-container { top: calc(var(--titlebar-height) + 8px); bottom: max(100px, var(--page-player-space, 0px)); padding-block: 6px; }
+  .sidebar-item { padding-block: clamp(1px, 5vh - 23px, 6px); }
+  .sidebar-divider { margin-block: 4px; }
 }
 
 @media (prefers-reduced-motion: reduce) {

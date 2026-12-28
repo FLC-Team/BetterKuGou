@@ -1,5 +1,5 @@
 <template>
-  <div class="lyric-view" v-if="visible" :class="{ 'lyrics-on-left': fullscreenPreferences.position === 'left', 'whole-line-highlight': !karaokeEnabled, 'is-playing': isPlaying }"
+  <div class="lyric-view" v-if="visible" :class="{ 'lyrics-on-left': fullscreenPreferences.position === 'left', 'whole-line-highlight': !karaokeEnabled, 'is-playing': isPlaying && !pauseUpdates }"
        :style="lyricTypography" :data-background-mode="backgroundMode" :data-background-motion="backgroundMotion"
        @pointermove="revealPlaybackControls" @focusin="revealPlaybackControls" @keydown.capture="revealPlaybackControls"
        @click="handleLyricBackdropClick" @keydown.esc.stop="handleLyricEscape" role="dialog" aria-label="歌曲歌词">

@@ -76,14 +76,18 @@ function createInstallQuitService(options = {}) {
       armTimeout(connection, handshakeTimeoutMs)
       return
     }
-    if (connection.phase !== 'ready' || line !== 'QUIT/1') {
+    const quick = /^QUICK\/1 ([0-9a-f]{32})$/.exec(line)
+    if (connection.phase !== 'ready' || (line !== 'QUIT/1' && !quick)) {
       if (current?.connection === connection) cancel('PROTOCOL')
       else fail(connection, 'PROTOCOL')
       return
     }
     if (current) return fail(connection, 'BUSY')
+    // 快速替换只接受主进程刚刚启动的这一次请求，不能重放持久化记录。
+    if (quick && options.authorizeQuickQuit?.(quick[1]) !== true) return fail(connection, 'PROTOCOL')
+    if (!quick && options.isApplyingQuickUpdate?.()) return fail(connection, 'BUSY')
     connection.phase = 'preparing'
-    current = { requestId: randomUUID(), connection }
+    current = { requestId: randomUUID(), connection, quick: Boolean(quick) }
     armTimeout(connection, prepareTimeoutMs)
     if (!notify({ requestId: current.requestId, phase: 'prepare' })) cancel('RENDERER_UNAVAILABLE')
   }
@@ -100,7 +104,7 @@ function createInstallQuitService(options = {}) {
     socket.setEncoding('utf8')
     armTimeout(connection, handshakeTimeoutMs)
     socket.on('data', chunk => {
-      // The protocol has two short ASCII commands, never paths, JSON or renderer input.
+      // Fixed short ASCII lines only, never paths, JSON or renderer input.
       if (connection.buffer.length + chunk.length > 64 || /[^\x0a\x0d\x20-\x7e]/.test(chunk)) {
         if (current?.connection === connection) cancel('PROTOCOL')
         else fail(connection, 'PROTOCOL')
@@ -163,6 +167,11 @@ function createInstallQuitService(options = {}) {
       cancel('RENDERER_CHANGED', requestId)
       return false
     }
+    // 最终保存可能同时提交了更新渠道变更，使原来的安装任务失效。
+    if (request.quick && options.confirmQuickQuit?.() !== true) {
+      cancel('PROTOCOL', requestId)
+      return false
+    }
     connection.phase = 'reply'
     armTimeout(connection, handshakeTimeoutMs)
     connection.socket.end('SAVED/1\n', error => {
@@ -171,7 +180,7 @@ function createInstallQuitService(options = {}) {
       current = null
       quitting = true
       try {
-        options.onQuit?.()
+        options.onQuit?.(request.quick)
       } catch (quitError) {
         // Saving has committed and shutdown has begun; never resume the application here.
         logger.error('installer', '保存完成后请求应用退出失败', quitError)

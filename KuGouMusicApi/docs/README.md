@@ -500,6 +500,8 @@ $ set HOST=127.0.0.1 && npm run dev
 
 说明: 二维码登录涉及到 3 个接口,调用务必带上时间戳,防止缓存
 
+此版本允许在 `/login/qr/key` 与 `/login/qr/check` 同时指定 `platform=lite` 获取概念版登录态，未指定时沿用服务默认平台。生成图片的 `/login/qr/create` 不需要切换平台。
+
 ##### 1.二维码 key 生成接口
 
 说明: 调用此接口可生成一个 key
@@ -1411,24 +1413,21 @@ total_ver: 歌单总版本号
 
 说明：调用此接口可实现酷狗音乐"一起听"（音乐室/众乐房）相关功能，包括房间查询、创建、加入、离开、聊天、播放同步、点歌等。
 
-> ⚠️ 前置条件：需要 `platform=lite`（概念版）模式 + 概念版登录态，`userid`/`token` 需通过 cookie 传递（rmservice 系接口的 userid 必须是数字）
+> 本地 API 对一起听单独使用 `platform=lite`，其他业务沿用服务默认平台。登录操作需要概念版登录态，`userid` 和 `token` 通过 cookie 传递，rmservice 的 userid 必须是数字。
 
 一起听按领域拆为 5 个接口，使用 `operation` 选择领域内操作：
 
 | 能力             | 路由                                                                                                                             |
 | ---------------- | -------------------------------------------------------------------------------------------------------------------------------- |
-| 自习室           | `/listen/together/study`：`list/detail/members/configure/sync_player/playlist/request_song`                                      |
-| 众乐房           | `/listen/together/music`：`list/detail/members/initialize/sync_player/playlist/order_song/song_order_list/music_add/remove_song` |
-| 通用房间生命周期 | `/listen/together/room`：`create/join/heartbeat/status/leave/dismiss/check_minor`                                                |
+| 自习室           | `/listen/together/study`：`list/detail/members/configure/sync_player/playlist/created_rooms/delete_created_room` |
+| 众乐房           | `/listen/together/music`：`list/detail/members/initialize/sync_player/playlist/order_song/song_order_list/music_add/remove_song/history/playback_url/switch_song/player_operation/recent_playlist` |
+| 通用房间生命周期 | `/listen/together/room`：`create/join/heartbeat/status/leave/dismiss/check_minor/state/update_chat` |
 | 聊天             | `/listen/together/chat`：`send/history`                                                                                          |
 | 发现与频道       | `/listen/together/discovery`：`channel_search` 等公开发现能力                                                                    |
 
 查询参数和 JSON body 会在模块入口统一合并，复杂数组（例如 `audios`）建议放入 JSON body。
 
-> ⚠️ **缓存注意事项**：服务端对所有成功响应缓存 2 分钟，缓存键为 hostname + 完整 URL（含 query 参数）。请务必注意：
->
-> **有副作用的操作**务必在 URL 末尾追加 `timestamp` 参数使每次请求 URL 不同，否则相同 URL 的重复调用会命中缓存，例如
-> ：`/listen/together/room?operation=join&timestamp=1691256061923`。
+此版本本地服务不缓存一起听请求。桌面端使用带独立 `timestamp` 查询参数的 JSON POST，`cookie` 放在请求体中。通用房间操作与聊天传入 `biz`，众乐房为 `1009`，自习室为 `1000`。
 
 ### 导入外部歌单
 

@@ -6,7 +6,9 @@ const vm = require('node:vm')
 
 const rendererDirectory = path.join(__dirname, '../electron')
 const html = fs.readFileSync(path.join(rendererDirectory, 'islandLyric.html'), 'utf8')
-const source = html.match(/<script>([\s\S]*?)<\/script>/)[1]
+const source = html.match(/<script type="module">([\s\S]*?)<\/script>/)[1]
+  .replace(/import .* from '\.\/volumeControl\.mjs'/, () =>
+    fs.readFileSync(path.join(rendererDirectory, 'volumeControl.mjs'), 'utf8').replace(/^export /gm, ''))
 const motionScript = html.match(/<script src="([^"]+)"><\/script>/)[1]
 const motionSource = fs.readFileSync(path.join(rendererDirectory, motionScript), 'utf8')
 
@@ -25,6 +27,7 @@ function rendererFixture({ reducedMotion = false, actions = {}, lyricBounds = {}
       this._text = ''
       this.clientWidth = 260
       this.disabled = false
+      this.isConnected = true
       this.inert = false
       this.hidden = false
       this.captured = new Set()
@@ -70,11 +73,23 @@ function rendererFixture({ reducedMotion = false, actions = {}, lyricBounds = {}
       if (name === 'src') this.src = ''
       if (name === 'id') this.id = ''
     }
-    addEventListener(name, callback) { this.listeners.set(name, callback) }
-    removeEventListener(name, callback) { if (this.listeners.get(name) === callback) this.listeners.delete(name) }
-    dispatch(name, event = {}) { return this.listeners.get(name)?.({ preventDefault() {}, target: this, currentTarget: this, ...event }) }
+    addEventListener(name, callback) {
+      if (!this.listeners.has(name)) this.listeners.set(name, new Set())
+      this.listeners.get(name).add(callback)
+    }
+    removeEventListener(name, callback) {
+      const callbacks = this.listeners.get(name)
+      callbacks?.delete(callback)
+      if (!callbacks?.size) this.listeners.delete(name)
+    }
+    dispatch(name, event = {}) {
+      let result
+      this.listeners.get(name)?.forEach(callback => { result = callback({ preventDefault() {}, target: this, currentTarget: this, ...event }) })
+      return result
+    }
     click() { return !this.disabled && !this.inert ? this.dispatch('click') : undefined }
     focus() { document.activeElement = this; nodes.get('island').dispatch('focusin') }
+    select() { this.selected = true }
     blur() { if (document.activeElement === this) document.activeElement = document.body; nodes.get('island').dispatch('focusout') }
     contains(element) { return element === this || Boolean(element && this.containsParent(element.parentElement)) }
     containsParent(element) { return Boolean(element && (element === this || this.containsParent(element.parentElement))) }
@@ -132,7 +147,8 @@ function rendererFixture({ reducedMotion = false, actions = {}, lyricBounds = {}
   }
   document.activeElement = document.body
   nodes.forEach(node => { if (node.id !== 'island') node.parentElement = nodes.get('island') })
-  for (const id of ['previousBtn', 'playBtn', 'nextBtn', 'translationBtn', 'closeBtn']) nodes.get(id).parentElement = nodes.get('details')
+  for (const id of ['previousBtn', 'playBtn', 'nextBtn', 'translationBtn', 'closeBtn', 'volumeBtn', 'volumeValue', 'volumeEditor']) nodes.get(id).parentElement = nodes.get('details')
+  for (const id of ['volumeInput', 'volumeCancel']) nodes.get(id).parentElement = nodes.get('volumeEditor')
   for (const id of ['currentViewport', 'nextViewport', 'leftSlot', 'rightSlot']) nodes.get(id).parentElement = nodes.get('notchToggle')
   nodes.get('currentViewport').appendChild(nodes.get('currentLyric'))
   nodes.get('nextViewport').appendChild(nodes.get('nextLyric'))
@@ -140,7 +156,7 @@ function rendererFixture({ reducedMotion = false, actions = {}, lyricBounds = {}
   const calls = []
   const notices = []
   const api = { reportNotice: notice => notices.push(JSON.parse(JSON.stringify(notice))) }
-  for (const name of ['onSongUpdate', 'onLyricUpdate', 'onTimeUpdate', 'onSettingsUpdate', 'onPlaybackUpdate', 'onError', 'onPointerUpdate']) {
+  for (const name of ['onSongUpdate', 'onLyricUpdate', 'onTimeUpdate', 'onSettingsUpdate', 'onPlaybackUpdate', 'onVolumeUpdate', 'onError', 'onPointerUpdate']) {
     api[name] = callback => { subscriptions.set(name, callback); return () => subscriptions.delete(name) }
   }
   for (const name of ['setTranslation', 'control', 'close', 'beginDrag', 'endDrag']) {
@@ -760,6 +776,118 @@ test('controls reflect actual playback, wait for acknowledgement and preserve vi
   await view.node('closeBtn').click()
   assert.equal(view.notices.length, 1, 'successful retry does not repeat the old error')
   view.dispose()
+})
+
+function openVolumeControls() {
+  const view = rendererFixture()
+  view.emit('onSettingsUpdate', { mode: 'floating' })
+  song(view)
+  view.emit('onPlaybackUpdate', { available: true, playing: false })
+  view.window.dispatch('mousemove', { clientX: 140, clientY: 40 })
+  view.node('notchToggle').click()
+  assert.equal(view.node('volumeBtn').disabled, true)
+  view.emit('onVolumeUpdate', { volume: 50, isMuted: false })
+  return view
+}
+
+test('the island shares speaker sensitivity, holds input across transparent margins and ignores the drag click', async () => {
+  const view = openVolumeControls()
+  const button = view.node('volumeBtn')
+  const controls = () => view.calls.filter(call => call.name === 'control').map(call => call.args)
+  const pointer = { button: 0, buttons: 1, pointerType: 'mouse', pointerId: 7, isPrimary: true, clientX: 140, clientY: 110, timeStamp: 100 }
+  button.dispatch('pointerdown', pointer)
+  view.node('island').dispatch('pointerdown', { ...pointer, target: button })
+  const move = (clientY, timeStamp) => view.window.dispatch('pointermove', { ...pointer, clientY, timeStamp })
+  move(106, 140)
+  assert.deepEqual(controls(), [])
+  move(105, 150)
+  song(view, 'next-track')
+  view.emit('onPlaybackUpdate', { available: true, playing: true })
+  assert.equal(button.hasPointerCapture(7), true)
+  view.window.dispatch('mouseleave')
+  view.expire(220)
+  assert.equal(view.node('details').inert, false)
+  assert.equal(view.calls.filter(call => call.name === 'setInteractive').at(-1).args[0], true)
+  move(155, 200)
+  move(165, 210)
+  view.window.dispatch('pointerup', pointer)
+  assert.equal(button.hasPointerCapture(7), false)
+  assert.equal(view.calls.filter(call => call.name === 'setInteractive').at(-1).args[0], false)
+  await button.dispatch('click', { detail: 1 })
+  assert.deepEqual(controls(), [['set-volume', 51], ['set-volume', 1], ['set-volume', 0]])
+  assert.equal(view.calls.some(call => call.name === 'beginDrag'), false)
+  await button.dispatch('click', { detail: 0 })
+  assert.deepEqual(controls().at(-1), ['toggle-mute'])
+  view.emit('onVolumeUpdate', { volume: 75, isMuted: true })
+  assert.equal(view.node('volumeValue').textContent, '0%')
+  assert.equal(button.getAttribute('aria-pressed'), 'true')
+  assert.ok(view.node('muteMark').classList.contains('visible'))
+  view.emit('onVolumeUpdate', { volume: 75, isMuted: false })
+  assert.equal(view.node('volumeValue').textContent, '75%')
+  assert.ok(view.node('wave3').classList.contains('visible'))
+  view.dispose()
+})
+
+test('island volume drafts are isolated from updates and support validation, cancellation and focus restoration', () => {
+  const view = openVolumeControls()
+  const editor = view.node('volumeEditor')
+  const input = view.node('volumeInput')
+  const value = view.node('volumeValue')
+  const island = view.node('island')
+  view.emit('onVolumeUpdate', { volume: 38, isMuted: true })
+  view.node('volumeControl').dispatch('contextmenu')
+  assert.equal(view.document.activeElement, input)
+  assert.equal(input.value, '38')
+  assert.ok(input.selected)
+  island.dispatch('pointerdown', { target: input, button: 0, pointerId: 2, clientX: 150, clientY: 110 })
+  assert.equal(input.hasPointerCapture(2), false)
+  for (const draft of ['', '5.5', '101', '-1']) {
+    input.value = draft
+    editor.dispatch('submit')
+    assert.equal(input.getAttribute('aria-invalid'), 'true')
+    assert.equal(editor.inert, false)
+  }
+  input.value = '27'
+  song(view, 'next-track')
+  view.emit('onPlaybackUpdate', { available: true, playing: true })
+  view.emit('onVolumeUpdate', { volume: 22, isMuted: false })
+  assert.equal(input.value, '27')
+  assert.equal(editor.inert, false)
+  island.dispatch('keydown', { key: 'Escape' })
+  assert.equal(view.node('details').inert, false)
+  assert.equal(view.document.activeElement, value)
+  value.click()
+  assert.equal(input.value, '22')
+  view.node('volumeCancel').click()
+  assert.equal(view.calls.some(call => call.name === 'control'), false)
+  value.click()
+  input.value = '100'
+  editor.dispatch('submit')
+  assert.deepEqual(view.calls.at(-1), { name: 'control', args: ['set-volume', 100] })
+  assert.equal(editor.inert, true)
+  assert.equal(view.document.activeElement, value)
+  value.click()
+  view.emit('onPlaybackUpdate', { available: false })
+  assert.equal(editor.inert, true)
+  assert.ok(value.disabled)
+  view.dispose()
+})
+
+test('island resets an active volume gesture on blur, disable, mode change or unload', () => {
+  for (const finish of [v => v.window.dispatch('blur'), v => v.emit('onPlaybackUpdate', { available: false }),
+    v => v.emit('onSettingsUpdate', { mode: 'mainland' }), v => v.dispose()]) {
+    const view = openVolumeControls()
+    const button = view.node('volumeBtn')
+    const event = { button: 0, buttons: 1, pointerType: 'mouse', pointerId: 3, isPrimary: true, clientY: 120 }
+    button.dispatch('pointerdown', event)
+    view.window.dispatch('pointermove', { ...event, clientY: 108 })
+    assert.equal(button.hasPointerCapture(3), true)
+    finish(view)
+    assert.equal(button.hasPointerCapture(3), false)
+    assert.equal(view.window.listeners.has('pointermove'), false)
+    view.dispose()
+    assert.equal(view.window.listeners.size, 0)
+  }
 })
 
 test('translation settings remain authoritative over delayed acknowledgements and failed saves', async () => {

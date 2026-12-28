@@ -67,6 +67,8 @@ export default {
     AnimatedSlider
   },
   props: {
+    together: { type: Object, default: null },
+    windowVisible: { type: Boolean, default: true },
     song: {
       type: Object,
       default: null
@@ -230,6 +232,15 @@ export default {
     }
   },
   computed: {
+    volumeState() { return this.isComponentReady ? { volume: this.volume, isMuted: this.isMuted } : null },
+    /** 只映射主音量。滑块和会话保留 x，声部及播放淡化仍各自线性叠乘。 */
+    masterVolumeGain() {
+      const x = Math.min(100, Math.max(0, this.volume))
+      if (this.settingsStore?.settings?.playback?.volumeCurveEnabled !== true || x === 0 || x === 100) return x / 100
+      // 取半径 200 的圆在 0–100 内的下半支。端点直接返回，消除圆心小数截断带来的误差。
+      const y = 182.287565553 - Math.sqrt(40000 - (x + 82.287565553) ** 2)
+      return Math.max(0, y) / 100
+    },
     audioEffectsAvailable() { return Boolean(window.electronAPI?.audioEffects) && this.audioEffectsStatus?.supported !== false },
     isFavorite() { return this.musicLibrary?.isFavorite(this.currentSong) || false },
     favoritePending() { return this.musicLibrary?.isFavoritePending(this.currentSong) || false },
@@ -310,13 +321,14 @@ export default {
     displayPlayTime() {
       return this.seekPreviewTime ?? this.currentTime
     },
+    displayedMode() { return this.together?.mode || this.playMode },
     playModeText() {
       const modeMap = {
         loop: '列表循环',
         single: '单曲循环',
         shuffle: '随机播放'
       }
-      return modeMap[this.playMode]
+      return modeMap[this.together?.mode || this.playMode]
     },
     playModeMenuItems() {
       return [
@@ -339,6 +351,24 @@ export default {
     }
   },
   watch: {
+    /** 只暂停主窗口的绘制，音频事件、续播、淡化和独立歌词继续按原时钟运行。 */
+    windowVisible(visible) {
+      if (!visible) {
+        this.stopTimeUpdate()
+        this.cancelProgressDrag()
+      } else if (!this.isDisposed && this.isComponentReady) {
+        const audio = this.getActiveAudio()
+        if (!this.isReplacingQualitySource && !this.replacingPlaybackSnapshot && audio?.getAttribute('src')) {
+          this.currentTime = this.presentationTime(audio)
+        }
+        this.startTimeUpdate()
+      }
+    },
+    // 同一轮调整只发送最终状态，覆盖首次挂载、会话恢复和所有音量入口。
+    volumeState(state) {
+      if (state) window.electronAPI?.updateVolume?.(state.volume, state.isMuted)
+    },
+    'settingsStore.settings.playback.volumeCurveEnabled'() { this.applyDeckVolume() },
     'settingsStore.settings.playback.audioOutput': { deep: true, handler(value) { void audioOutput.configure(value) } },
     'settingsStore.settings.playback.preloadNextTrack'() { this.invalidateNextPreparation() },
     'settingsStore.settings.playback.quality'() { this.invalidateNextPreparation() },
@@ -365,8 +395,14 @@ export default {
         if (this.samePlaybackSource(this.currentSong, newSong) && this.loadedSongHash === newSong.hash &&
             this.getActiveAudio()?.getAttribute('src') && !this.pendingSong &&
             !this.isLoadingSong && !this.isSwitchingSong) return
-        const restoreState = !this.hasRequestedInitialSong && this.initialPlaybackState?.songHash === newSong.hash
-          ? this.initialPlaybackState : null
+        const restoreState = this.together?.playbackState() || (!this.hasRequestedInitialSong && this.initialPlaybackState?.songHash === newSong.hash
+          ? this.initialPlaybackState : null)
+        // Stop the previous room track even if the new one is unavailable to this account.
+        if (this.together && this.currentSong && this.currentSong.hash !== newSong.hash) {
+          this.getAudioTransition().settle()
+          this.getActiveAudio()?.pause()
+          this.playbackFade?.reset(0)
+        }
         this.hasRequestedInitialSong = true
         this.requestSong(newSong, 'select', restoreState ? { restoreState } : {})
       },
@@ -469,16 +505,21 @@ export default {
       }
       try {
         // 从 localStorage 恢复音量和播放模式
-        const savedVolume = localStorage.getItem('player_volume')
+        const savedVolume = this.initialPlaybackState?.volume ?? localStorage.getItem('player_volume')
         if (savedVolume !== null && Number.isFinite(Number(savedVolume))) {
           this.volume = Math.max(0, Math.min(100, Number(savedVolume)))
+          if (this.volume > 0) this.lastAudibleVolume = this.volume
+          this.isMuted = this.volume === 0 || this.initialPlaybackState?.isMuted === true
+          if (this.volume === 0 && this.initialPlaybackState?.lastAudibleVolume > 0) {
+            this.lastAudibleVolume = this.initialPlaybackState.lastAudibleVolume
+          }
         }
         if (this.getActiveAudio()) {
-          this.getActiveAudio().volume = this.volume / 100
+          this.getActiveAudio().volume = this.masterVolumeGain
         }
         
         const savedMode = localStorage.getItem('player_mode')
-        if (savedMode && ['loop', 'single', 'shuffle'].includes(savedMode)) {
+        if (!this.together && savedMode && ['loop', 'single', 'shuffle'].includes(savedMode)) {
           this.playMode = savedMode
         }
         // 初始化系统媒体控制
@@ -603,7 +644,7 @@ export default {
         this.audioEffectsEngine = engine
         await engine.init()
         if (this.isDisposed) return null
-        engine.setMaster(this.volume / 100, this.isMuted)
+        engine.setMaster(this.masterVolumeGain, this.isMuted)
         for (const slot of [0, 1]) {
           const audio = this.getAudioDeck(slot)
           if (!audio) continue
@@ -737,7 +778,7 @@ export default {
     setDeckGain(audio, amount) {
       if (!audio) return
       if (this.audioEffectsEngine?.setDeckGain(audio, amount)) return
-      audio.volume = Math.max(0, Math.min(1, this.volume / 100 * amount * this.playbackGain))
+      audio.volume = Math.max(0, Math.min(1, this.masterVolumeGain * amount * this.playbackGain))
       audio.muted = this.isMuted
     },
     releaseMediaSource(leaseId) {
@@ -786,7 +827,7 @@ export default {
     },
     getAudioTransition() {
       if (!this.audioTransition) this.audioTransition = createPlaybackTransition({
-        getVolume: () => this.volume / 100, getMuted: () => this.isMuted,
+        getVolume: () => this.masterVolumeGain, getMuted: () => this.isMuted,
         setGain: (audio, amount) => this.setDeckGain(audio, amount),
         release: audio => this.releaseAudioDeck(audio),
         finished: () => this.$nextTick(() => this.refreshNextPreparation())
@@ -808,7 +849,7 @@ export default {
       } })
     },
     applyDeckVolume() {
-      this.audioEffectsEngine?.setMaster(this.volume / 100, this.isMuted)
+      this.audioEffectsEngine?.setMaster(this.masterVolumeGain, this.isMuted)
       this.refreshDeckVolumes()
     },
     refreshDeckVolumes() {
@@ -856,14 +897,15 @@ export default {
         attemptedOnline = true
         preparation.source = 'online'
         preparation.phase = 'lookup'
+        const requestOptions = { signal: controller.signal, preload: options.preload }
         if (song.source !== 'cloud' && !preparation.detail.album_audio_id) {
-          const info = await wait(getSongDetail(song.hash, { signal: controller.signal }))
+          const info = await wait(getSongDetail(song.hash, requestOptions))
           if (!valid()) throw Object.assign(new Error('歌曲加载已取消'), { name: 'AbortError' })
           if (info?.status === 1 && info.data?.length) preparation.detail = { ...song, ...info.data[0] }
         }
         const detail = preparation.detail
-        return wait(song.source === 'cloud' ? getCloudSongUrl(detail, { signal: controller.signal })
-          : getSongUrl(detail.hash, detail.album_id || 0, detail.album_audio_id || 0, quality, { signal: controller.signal }))
+        return wait(song.source === 'cloud' ? getCloudSongUrl(detail, requestOptions)
+          : getSongUrl(detail.hash, detail.album_id || 0, detail.album_audio_id || 0, quality, requestOptions))
       }
       preparation.promise = (async () => {
         const install = async (value, source) => {
@@ -1031,6 +1073,7 @@ export default {
     },
     /** Never consume the priority queue or publish/cache a song while preparing the next source. */
     refreshNextPreparation() {
+      if (this.together) return
       if (this.isDisposed || this.isLoadingSong || this.isSwitchingSong || this.pendingSong || this.audioTransition?.active) return
       const enabled = this.settingsStore?.settings?.playback?.preloadNextTrack !== false
       const audio = this.getActiveAudio()
@@ -1042,7 +1085,7 @@ export default {
       const key = this.preparationKey(candidate, quality)
       if (this.preparedNext?.key === key) return
       this.cancelNextPreparation()
-      const preparation = this.createSongPreparation(candidate, quality, 1 - this.activeAudioSlot)
+      const preparation = this.createSongPreparation(candidate, quality, 1 - this.activeAudioSlot, { preload: true })
       this.preparedNext = preparation
       preparation.promise.catch(error => {
         if (this.preparedNext?.deckVersion !== preparation.deckVersion || this.preparedNext?.slot !== preparation.slot) return
@@ -1073,6 +1116,13 @@ export default {
     },
     /** Tail trim, natural crossfade and ended share one cancellable automatic transition per active source. */
     maybeAdvanceAutomatically(ended = false) {
+      if (this.together) {
+        if (ended && !this.isLoadingSong && !this.pendingSong && this.automaticAdvanceVersion !== this.audioSourceVersion) {
+          this.automaticAdvanceVersion = this.audioSourceVersion
+          this.together.advance(1, true)
+        }
+        return
+      }
       const audio = this.getActiveAudio()
       if (this.isDisposed || !audio || !this.currentSong || this.isLoadingSong || this.isSwitchingSong || this.pendingSong ||
           this.isDragging || this.seekPreviewTime !== null || audio.seeking || this.automaticAdvanceVersion === this.audioSourceVersion ||
@@ -1135,7 +1185,7 @@ export default {
       this.tailAnalyzer?.cancel()
       const audio = this.getActiveAudio()
       const api = getPlaylistCacheAPI()
-      if (this.isDisposed || this.settingsStore?.settings?.playback?.skipTrailingSilence === false ||
+      if (this.isDisposed || this.together || this.settingsStore?.settings?.playback?.skipTrailingSilence === false ||
           !this.currentSong || !audio || !api?.getSource || !api?.releaseSource ||
           this.loadedCacheSessionVersion !== getPlaylistCacheSessionVersion()) return
       if (!this.tailAnalyzer) this.tailAnalyzer = createTrailingSilenceAnalyzer({
@@ -1507,7 +1557,8 @@ export default {
         if (restoreState) {
           if (Number.isFinite(restoreState.volume)) {
             this.volume = Math.max(0, Math.min(100, restoreState.volume))
-            this.isMuted = this.volume === 0
+            if (this.volume > 0) this.lastAudibleVolume = this.volume
+            this.isMuted = this.volume === 0 || restoreState.isMuted === true
             this.applyDeckVolume()
           }
           if (['loop', 'single', 'shuffle'].includes(restoreState.playMode)) {
@@ -1569,7 +1620,9 @@ export default {
         const incoming = this.getAudioDeck(preparation.slot)
         this.songLoadStage = '正在缓冲音频…'
         // Sample the old deck after preparation: seeks and pause changes remain authoritative throughout loading.
-        const targetTime = restoreState ? restoreState.currentTime : qualityChange ? previousAudio.currentTime : 0
+        const clock = this.together?.playbackState()
+        if (clock?.songHash === song.hash) this.desiredPlaying = clock.isPlaying
+        const targetTime = clock?.currentTime ?? (restoreState ? restoreState.currentTime : qualityChange ? previousAudio.currentTime : 0)
         if (Number.isFinite(targetTime)) incoming.currentTime = Math.max(0,
           Number.isFinite(incoming.duration) ? Math.min(targetTime, incoming.duration) : targetTime)
         this.setDeckGain(incoming, 0)
@@ -1583,7 +1636,7 @@ export default {
             else {
               await preparation.recoverSource(error)
               if (!this.isCurrentSongRequest(requestId) || !this.isPreparationValid(preparation)) return false
-              const resumeTime = restoreState ? restoreState.currentTime : qualityChange ? previousAudio.currentTime : 0
+              const resumeTime = this.together?.playbackState()?.currentTime ?? (restoreState ? restoreState.currentTime : qualityChange ? previousAudio.currentTime : 0)
               incoming.currentTime = Math.max(0, Number.isFinite(resumeTime) ? resumeTime : 0)
               if (this.desiredPlaying) {
                 try { await waitForPlaybackOperation(incoming.play(), { signal: controller.signal, audio: incoming }) } catch (retryError) {
@@ -1695,8 +1748,9 @@ export default {
             if (options.restartFromBeginning) this.$emit('playback-state-changed')
             this.$nextTick(() => this.refreshNextPreparation())
           }
-          // A failed connection also affects the next song. Keep the requested track retryable without querying the rest of the queue.
+          // A connection or session issue affects the next song too. Leave this track retryable.
           if (failure && failure.code !== 'KUGOU_AUTH_EXPIRED' && !this.isPlaybackNetworkFailure(failure) &&
+              failure.response?.data?.error_code !== 'UPSTREAM_AUTH_UNCONFIRMED' &&
               options.navigation && !this.pendingSong &&
               options.navigation.stopVersion === this.playbackStopVersion &&
               options.navigation.attemptedSongs.length < Math.min(5, this.playlist.length)) {
@@ -2199,10 +2253,30 @@ export default {
       if (this.isLoadingSong || this.playbackFade?.active || this.playbackResumeVersion !== null) return this.desiredPlaying
       return Boolean(audio && !audio.paused && !audio.ended)
     },
-    togglePlay() { return this.setPlaybackIntent(!this.wantsPlayback()) },
+    togglePlay() { return this.together ? this.together.togglePause() : this.setPlaybackIntent(!this.wantsPlayback()) },
+
+    /** Apply one room clock locally. Remote changes bypass the host command path and never echo back. */
+    followRoom(clock, force = false) {
+      if (!this.together || !clock || this.isDisposed || this.isDragging || this.pendingSong) return
+      if (this.isLoadingSong) {
+        if (this.loadingSongHash === clock.songHash && !clock.isPlaying) this.setPlaybackIntent(false, true)
+        return
+      }
+      const audio = this.getActiveAudio()
+      if (!audio || this.loadedSongHash !== clock.songHash || this.currentSong?.hash !== clock.songHash) return
+      if (!clock.isPlaying) this.setPlaybackIntent(false, true)
+      if (this.together.localPaused) return
+      const time = clock.currentTime
+      if (audio.ended && !force && (time == null || time >= audio.duration - 1)) return
+      if (Number.isFinite(time) && (force || Math.abs(audio.currentTime - time) > (clock.isPlaying ? 2 : 0.5))) {
+        this.handleSeek(time, true)
+      }
+      if (clock.isPlaying && !audio.ended) this.setPlaybackIntent(true, true)
+    },
 
     /** Pause after the fade, and reverse an unfinished fade without replaying the media element. */
-    setPlaybackIntent(playing) {
+    setPlaybackIntent(playing, fromRoom = false) {
+      if (this.together && !fromRoom) return this.together.setPlaying(playing)
       const audioEl = this.getActiveAudio()
       if (this.isDisposed || !audioEl || (!audioEl.getAttribute('src') && !this.isLoadingSong)) {
         logger.warn('MusicPlayer', '没有设置音频源')
@@ -2288,6 +2362,7 @@ export default {
 
     /** Preserve the optional near-end previous/restart behavior against confirmed media time. */
     playPrevious() {
+      if (this.together) return this.together.advance(-1)
       if (this.isDisposed || this.playlist.length === 0) return Promise.resolve(false)
       const audio = this.getActiveAudio()
       if (!this.isLoadingSong && !this.pendingSong &&
@@ -2301,6 +2376,7 @@ export default {
       return this.queueNavigation(-1)
     },
     playNext(source = 'next') {
+      if (this.together) return this.together.advance(1, source === 'auto')
       if (this.isDisposed || this.playlist.length === 0) return Promise.resolve(false)
       return this.queueNavigation(1, source === 'auto' ? 'auto' : 'next')
     },
@@ -2309,7 +2385,8 @@ export default {
     updateTimeLoop() {
       try {
         // 检查组件是否已卸载
-        if (!this.$el || !this.getActiveAudio()) {
+        if (this.isDisposed || !this.windowVisible || !this.$el || !this.getActiveAudio()) {
+          this.rafId = null
           return
         }
         
@@ -2333,14 +2410,14 @@ export default {
     
     // 启动时间更新循环
     startTimeUpdate() {
-      if (!this.rafId) {
+      if (this.windowVisible && !this.isDisposed && this.rafId == null) {
         this.rafId = requestAnimationFrame(this.updateTimeLoop)
       }
     },
     
     // 停止时间更新循环
     stopTimeUpdate() {
-      if (this.rafId) {
+      if (this.rafId != null) {
         cancelAnimationFrame(this.rafId)
         this.rafId = null
       }
@@ -2389,7 +2466,7 @@ export default {
       if (hadPreview && audio && Number.isFinite(audio.currentTime)) this.currentTime = this.presentationTime(audio)
     },
     
-    /** 底栏、歌词与快捷键共用真实音量入口，并同步静音和持久化。 */
+    /** 底栏、歌词、灵动岛与快捷键共用真实音量入口，并同步静音和持久化。 */
     handleVolumeChange(value = this.volume) {
       const audioEl = this.getActiveAudio()
       if (!audioEl || this.isDisposed) return
@@ -2400,13 +2477,12 @@ export default {
       this.isMuted = this.volume === 0
       this.applyDeckVolume()
       
-      // 保存音量设置到 localStorage
+      // 本地单值即时保存。App 监听 volume 合并会话写入，避免逐帧触发完整播放快照。
       try {
         localStorage.setItem('player_volume', this.volume)
       } catch (error) {
         logger.warn('MusicPlayer', '保存音量失败', error)
       }
-      this.$emit('playback-state-changed')
     },
     
     // 静音切换
@@ -2471,7 +2547,7 @@ export default {
     // 播放模式切换
     togglePlayMode() {
       const modes = ['loop', 'single', 'shuffle']
-      const currentIndex = modes.indexOf(this.playMode)
+      const currentIndex = modes.indexOf(this.together?.mode || this.playMode)
       const nextMode = modes[(currentIndex + 1) % modes.length]
       
       // 使用 setPlayMode 方法来设置新模式（统一处理逻辑）
@@ -2482,6 +2558,7 @@ export default {
     
     // 设置播放模式（从右键菜单调用）
     setPlayMode(mode) {
+      if (this.together) return this.together.setMode(mode)
       logger.trace('MusicPlayer', '设置播放模式:', mode)
       this.playMode = mode
       
@@ -2525,7 +2602,7 @@ export default {
     // 循环切换播放模式
     cyclePlayMode() {
       const modes = ['loop', 'single', 'shuffle']
-      const currentIndex = modes.indexOf(this.playMode)
+      const currentIndex = modes.indexOf(this.together?.mode || this.playMode)
       const nextIndex = (currentIndex + 1) % modes.length
       this.setPlayMode(modes[nextIndex])
     },
@@ -2614,10 +2691,11 @@ export default {
     },
 
     // 处理歌词界面的进度跳转
-    handleSeek(time) {
+    handleSeek(time, fromRoom = false) {
       const audioEl = this.getActiveAudio()
       if (this.isReplacingQualitySource) return
       if (!audioEl?.src || this.isDisposed || !Number.isFinite(time) || !Number.isFinite(this.duration) || this.duration <= 0) return
+      if (this.together && !fromRoom) return this.together.seek(Math.max(0, Math.min(this.duration, time)))
       this.naturalLoopSeek = null
       const hadDelayedPresentation = Boolean(this.presentedPlaybackSnapshot)
       this.clearPresentedPlayback()
@@ -2647,6 +2725,7 @@ export default {
     
     // 显示/隐藏播放列表
     togglePlaylist() {
+      if (this.together) return this.$emit('navigate', 'together')
       this.showPlaylist = !this.showPlaylist
     },
     
@@ -2962,10 +3041,16 @@ export default {
     initTrayPlayerControlListener() {
       if (window.electronAPI && window.electronAPI.onPlayerControl) {
         try {
-          this.trayControlUnsubscribe = window.electronAPI.onPlayerControl((action) => {
+          this.trayControlUnsubscribe = window.electronAPI.onPlayerControl((action, volume) => {
             logger.trace('MusicPlayer', '🎵 [MusicPlayer] 收到系统托盘控制事件:', action)
             
             switch (action) {
+              case 'set-volume':
+                if (Number.isInteger(volume) && volume >= 0 && volume <= 100) this.handleVolumeChange(volume)
+                break
+              case 'toggle-mute':
+                this.toggleMute()
+                break
               case 'play':
                 this.setPlaybackIntent(true)
                 break

@@ -44,6 +44,24 @@ function assertNotCancelled(signal) {
   if (signal?.aborted) throw updateError('CANCELLED', '更新任务已取消')
 }
 
+/** 仅在官方摘要校验通过后探测安装器的版本资源。旧安装包仍由手动流程打开。 */
+async function quickCapability(fsApi, filename, format, signal) {
+  if (format !== 'exe') return {}
+  const handle = await fsApi.promises.open(filename, 'r')
+  try {
+    const header = Buffer.alloc(1024 * 1024)
+    const { bytesRead } = await handle.read(header, 0, header.length, 0)
+    assertNotCancelled(signal)
+    if (header.readUInt16LE() !== 0x5a4d) return {}
+    const resource = header.subarray(0, bytesRead)
+    const key = resource.indexOf(Buffer.from('BKQuickUpdate\0', 'utf16le'))
+    if (key < 0 || !resource.subarray(key, key + 72).includes(Buffer.from('BKQuickUpdateV1\0', 'utf16le'))) return {}
+    return { quickUpdate: true }
+  } finally {
+    await handle.close()
+  }
+}
+
 /** 严格解析 SemVer；数值保持字符串，避免大版本号或预发布序号的精度丢失。 */
 function parseVersion(input) {
   if (typeof input !== 'string' || input.length > 200) return null
@@ -338,7 +356,8 @@ function createUpdateEngine({ downloadRoot, request, now = Date.now, fsApi = fs,
       for await (const chunk of stream) { assertNotCancelled(signal); hash.update(chunk) }
       if (`sha256:${hash.digest('hex')}` !== file.digest.toLowerCase()) throw updateError('HASH_MISMATCH', '更新文件 SHA256 校验失败，请重新下载')
       assertNotCancelled(signal)
-      return { ...file, path: filename, digest: file.digest.toLowerCase() }
+      const { quickUpdate, ...record } = file
+      return { ...record, path: filename, digest: file.digest.toLowerCase(), ...await quickCapability(fsApi, filename, file.format, signal) }
     } catch (error) {
       assertNotCancelled(signal)
       if (['SIZE_MISMATCH', 'HASH_MISMATCH', 'INVALID_PATH', 'CANCELLED'].includes(error.code)) throw error
@@ -444,7 +463,7 @@ function createUpdateEngine({ downloadRoot, request, now = Date.now, fsApi = fs,
         } catch (error) { throw error.code === 'INVALID_PATH' ? error : updateError('DISK_ERROR', `无法保存更新包：${error.message}`) }
         assertNotCancelled(signal)
         onProgress({ received, total: published.size, percent: 100, source })
-        return { ...baseRecord, source }
+        return { ...baseRecord, source, ...await quickCapability(fsApi, filename, published.format, signal) }
       } catch (error) {
         response?.destroy()
         // pipeline may reject on abort before a pending fs.open has completed.

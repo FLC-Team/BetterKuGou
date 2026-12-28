@@ -102,6 +102,7 @@ const electronAPI = {
   close: () => ipcRenderer.send('window-close'),
   onMaximized: (cb) => subscribe('window-is-maximized', cb),
   onUnmaximized: (cb) => subscribe('window-is-unmaximized', cb),
+  onWindowVisibility: callback => subscribe('window:visibility', callback),
 
   // 外部链接打开 API
   openExternal: (url) => ipcRenderer.invoke('open-external', url),
@@ -173,6 +174,9 @@ const electronAPI = {
     configureMirror: (request) => ipcRenderer.invoke('updates:configure-mirror', request),
     revealDownloadedFile: () => ipcRenderer.invoke('updates:reveal'),
     requestInstall: () => ipcRenderer.invoke('updates:install'),
+    openInstaller: () => ipcRenderer.invoke('updates:open-installer'),
+    restart: () => ipcRenderer.invoke('updates:restart'),
+    defer: () => ipcRenderer.invoke('updates:defer'),
     onState: (callback) => subscribe('updates:state', callback),
     onPrepareForInstall: (callback) => subscribe('updates:prepare-install', callback),
     completePrepareForInstall: (requestId, result) => ipcRenderer.invoke('updates:prepare-install-complete', requestId, result)
@@ -217,6 +221,11 @@ const electronAPI = {
   updatePlaybackState: (isPlaying) => {
     ipcRenderer.send('player:playback-state', isPlaying ? 'playing' : 'paused')
   },
+  updateVolume: (volume, isMuted) => {
+    if (Number.isFinite(volume) && volume >= 0 && volume <= 100 && typeof isMuted === 'boolean') {
+      ipcRenderer.send('player:volume-update', volume, isMuted)
+    }
+  },
   setLyricViewVisible: (visible) => {
     if (typeof visible === 'boolean') ipcRenderer.send('player:lyric-view-visible', visible)
   },
@@ -243,12 +252,7 @@ const electronAPI = {
       })
     }
   },
-  onPlayerControl: (callback) => {
-    if (typeof callback !== 'function') return () => {}
-    const listener = (_e, action) => callback(action)
-    ipcRenderer.on('player:control', listener)
-    return () => ipcRenderer.removeListener('player:control', listener)
-  },
+  onPlayerControl: callback => subscribe('player:control', callback),
 
   // 桌面歌词相关API
   taskbarLyric: {
@@ -418,11 +422,16 @@ contextBridge.exposeInMainWorld('islandLyricAPI', {
   onLyricUpdate: callback => subscribe('island-lyric:lyric-update', callback),
   onTimeUpdate: callback => subscribe('island-lyric:time-update', callback),
   onPlaybackUpdate: callback => subscribe('island-lyric:playback-update', callback),
+  onVolumeUpdate: callback => subscribe('island-lyric:volume-update', callback),
   onSettingsUpdate: callback => subscribe('island-lyric:settings-update', callback),
   onError: callback => subscribe('island-lyric:error', callback),
-  control: action => ['prev', 'toggle', 'next'].includes(action)
-    ? ipcRenderer.invoke('island-lyric:control', action)
-    : Promise.resolve({ success: false, error: '无效的播放操作' }),
+  control: (action, volume) => {
+    if (['prev', 'toggle', 'next', 'toggle-mute'].includes(action)) return ipcRenderer.invoke('island-lyric:control', action)
+    if (action === 'set-volume' && Number.isInteger(volume) && volume >= 0 && volume <= 100) {
+      return ipcRenderer.invoke('island-lyric:control', action, volume)
+    }
+    return Promise.resolve({ success: false, error: '无效的播放操作' })
+  },
   setTranslation: show => typeof show === 'boolean'
     ? ipcRenderer.invoke('island-lyric:set-translation', show)
     : Promise.resolve({ success: false, error: '无效的翻译状态' }),

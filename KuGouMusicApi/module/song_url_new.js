@@ -1,4 +1,4 @@
-const { randomString, appid, cryptoMd5 } = require('../util');
+const { appid, cryptoMd5 } = require('../util');
 module.exports = (params, useAxios) => {
   // const quality = ['piano', 'acappella', 'subwoofer', 'ancient', 'dj', 'surnay'].includes(params.quality)
   //   ? `magic_${params?.quality}`
@@ -8,7 +8,7 @@ module.exports = (params, useAxios) => {
   const token = params?.token || params?.cookie?.token || '';
   const clienttime_ms = Date.now();
   const userid = Number(params?.userid || params?.cookie?.userid || '0');
-  const dfid = params?.dfid || params?.cookie?.dfid || randomString(24); // 自定义
+  const dfid = params?.cookie?.dfid || params?.dfid || '-';
   const vip_type = params?.cookie?.vip_type || params?.vipType || 0;
 
   const dataMap = {

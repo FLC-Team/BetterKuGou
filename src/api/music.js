@@ -43,14 +43,16 @@ export const apiClient = axios.create({
 // 请求拦截器
 apiClient.interceptors.request.use(
   (config) => {
-    if (config.skipKugouAuth) return config
-    // 只为部分 API 添加 token 和 userid 参数
-    // 对于需要完整认证的 API（如 getSongUrl），会在函数内部单独处理
+    if (config.skipKugouAuth && !config.libraryIdentity) return config
+    // 只有本机 API 读取预加载来源，上游协议中不带这个头。
+    if (config.preload) config.headers['X-BK-Source'] = 'preload'
     const token = localStorage.getItem('kugou_token')
     const userid = localStorage.getItem('kugou_userid')
     if (config.libraryIdentity && (config.libraryIdentity.token !== token || config.libraryIdentity.userId !== userid)) {
       return Promise.reject(Object.assign(new Error('账号已变化，请重试'), { code: 'ERR_CANCELED' }))
     }
+    // 一起听复核主账号身份，但使用独立凭证，不能附加主登录参数。
+    if (config.skipKugouAuth) return config
     requestIdentities.set(config, { token, userId: userid })
     
     if (token && !config.params?.cookie) {
@@ -188,14 +190,23 @@ export const getShuffleGenres = async (ids, { shouldStart } = {}) => {
 /**
  * 获取歌曲详情
  * @param {string} hash - 歌曲 hash
- * @param {{ signal?: AbortSignal }} options - 可选的请求取消信号
+ * @param {{ signal?: AbortSignal, preload?: boolean }} options - 请求取消信号及预加载来源
  * @returns {Promise}
  */
 export const getSongDetail = (hash, options = {}) => {
   return apiClient.get('/audio', {
     params: { hash },
+    preload: options.preload,
     signal: options.signal
   })
+}
+
+/** 显式凭证和拦截器使用同一账号快照，切号后不再发送旧请求。 */
+function withAccountCookie(params = {}) {
+  const token = localStorage.getItem('kugou_token')
+  const userId = localStorage.getItem('kugou_userid')
+  if (token && userId) params.cookie = `token=${encodeURIComponent(token)};userid=${encodeURIComponent(userId)}`
+  return { params, libraryIdentity: { token, userId } }
 }
 
 /**
@@ -204,16 +215,10 @@ export const getSongDetail = (hash, options = {}) => {
  * @param {number} album_id - 专辑 ID
  * @param {number} album_audio_id - 专辑音频 ID
  * @param {string} quality - 普通音质：128、320、flac 或 high
- * @param {{ signal?: AbortSignal }} options - 可选的请求取消信号
+ * @param {{ signal?: AbortSignal, preload?: boolean }} options - 请求取消信号及预加载来源
  * @returns {Promise}
  */
 export const getSongUrl = (hash, album_id = 0, album_audio_id = 0, quality = '128', options = {}) => {
-  // 获取认证信息
-  const token = localStorage.getItem('kugou_token') || ''
-  const userid = localStorage.getItem('kugou_userid') || '0'
-  
-  // 构建请求 URL，参考 BetterKugou 的实现方式
-  let url = '/song/url'
   const params = new URLSearchParams({
     hash,
     album_id: album_id.toString(),
@@ -221,16 +226,9 @@ export const getSongUrl = (hash, album_id = 0, album_audio_id = 0, quality = '12
     quality: ['128', '320', 'flac', 'high'].includes(quality) ? quality : '128'
   })
   
-  // 如果已登录，添加 cookie 参数（参考 BetterKugou 的方式）
-  if (token && userid) {
-    const cookieParam = `token=${encodeURIComponent(token)};userid=${encodeURIComponent(userid)}`
-    params.append('cookie', cookieParam)
-  }
-  
-  url += '?' + params.toString()
-  
-  // 使用 axios 直接请求
-  return apiClient.get(url, { signal: options.signal })
+  return apiClient.get('/song/url?' + params.toString(), {
+    signal: options.signal, preload: options.preload, ...withAccountCookie()
+  })
 }
 
 /**
@@ -505,11 +503,5 @@ export const getAlbumDetail = (id) => {
  * @param {number} pagesize 每页数量（预留）
  */
 export const getAlbumSongs = (id, page = 1, pagesize = 30) => {
-  const token = localStorage.getItem('kugou_token') || ''
-  const userid = localStorage.getItem('kugou_userid') || ''
-  const params = { id, page, pagesize }
-  if (token && userid) {
-    params.cookie = `token=${encodeURIComponent(token)};userid=${encodeURIComponent(userid)}`
-  }
-  return apiClient.get('/album/songs', { params })
+  return apiClient.get('/album/songs', withAccountCookie({ id, page, pagesize }))
 }

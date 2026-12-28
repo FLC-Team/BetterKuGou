@@ -16,7 +16,8 @@ function trackPosition(volume) {
 function mountVolume(t) {
   const filename = path.join(__dirname, '../src/components/player/VolumeControl.vue')
   const { descriptor } = parse(fs.readFileSync(filename, 'utf8'), { filename })
-  const component = vm.runInNewContext(descriptor.script.content.replace(/^import[^\n]*\n/gm, '')
+  const volumeModule = fs.readFileSync(path.join(__dirname, '../electron/volumeControl.mjs'), 'utf8').replace(/^export /gm, '')
+  const component = vm.runInNewContext(volumeModule + '\n' + descriptor.script.content.replace(/^import[^\n]*\n/gm, '')
     .replace('export default', 'const component =') + '\ncomponent', {
     contextMenuManager: { unregisterMenu() {} }, AnimatedSlider: loadAnimatedSlider(),
     document: { removeEventListener() {} }, window: { removeEventListener() {} }

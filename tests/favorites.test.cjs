@@ -193,7 +193,7 @@ function mountFavoriteActions(t, ordinaryPlaylist) {
 test('playlist scroll actions follow the visible confirmed song and the page scroll position', async t => {
   const f = mountFavoriteActions(t, true)
   const { instance } = f
-  const button = label => f.buttons().find(element => f.nodeText(element) === label)
+  const button = label => f.buttons().find(element => element.props['aria-label'] === label)
   assert.equal(button('定位当前歌曲'), undefined)
   assert.equal(button('返回顶部'), undefined)
 
@@ -215,6 +215,14 @@ test('playlist scroll actions follow the visible confirmed song and the page scr
   page.scrollTop = 601
   page.props.onScrollPassive()
   await vue.nextTick()
+  instance.searchQuery = ''
+  await vue.nextTick()
+  for (const [label, icon] of [['返回顶部', 'back-to-top'], ['定位当前歌曲', 'locate-song']]) {
+    const control = button(label)
+    assert.equal(control.props.title, label)
+    assert.equal(f.nodeText(control), '')
+    assert.ok(control.children.some(child => child.props['aria-hidden'] === 'true' && child.props.class.split(' ').includes(icon)))
+  }
   const scrolls = []
   page.scrollTo = options => { scrolls.push(options); page.scrollTop = 0; page.props.onScrollPassive() }
   page.ownerDocument.defaultView.matchMedia = () => ({ matches: true })

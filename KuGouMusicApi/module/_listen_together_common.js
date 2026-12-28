@@ -45,7 +45,7 @@ const createDomainHandler = (operations) => (params, useAxios) => {
   const body = parseObject(params?.body);
   const input = { ...params, ...body, cookie: params?.cookie || {} };
   const operation = input.operation;
-  const config = operations[operation];
+  const config = Object.hasOwn(operations, operation) && operations[operation];
   if (!config) {
     return Promise.reject({
       status: 400,
@@ -57,6 +57,7 @@ const createDomainHandler = (operations) => (params, useAxios) => {
     baseURL: config.baseURL || YOUTH_BASE,
     url: config.url,
     method: config.method,
+    platform: 'lite',
     encryptType: 'android',
     cookie: { ...(input.cookie || {}) },
   };

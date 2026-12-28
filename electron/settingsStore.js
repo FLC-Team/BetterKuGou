@@ -256,6 +256,7 @@ function ensureSchema(settings) {
   if (!isPlainObject(normalized.playback)) normalized.playback = cloneDeep(defaultsCache.playback)
   normalized.playback.showTranslation = typeof normalized.playback.showTranslation === 'boolean' ? normalized.playback.showTranslation : true
   normalized.playback.restartOnPreviousNearEnd = normalized.playback.restartOnPreviousNearEnd === true
+  normalized.playback.volumeCurveEnabled = normalized.playback.volumeCurveEnabled === true
   for (const key of ['smoothTrackSwitch', 'preloadNextTrack', 'skipTrailingSilence']) {
     normalized.playback[key] = typeof normalized.playback[key] === 'boolean' ? normalized.playback[key] : true
   }
@@ -375,6 +376,7 @@ function createDefaults(app) {
       fullscreenLyrics: true,
       enqueueFullPlaylist: true,
       restartOnPreviousNearEnd: false,
+      volumeCurveEnabled: false,
       smoothTrackSwitch: true,
       preloadNextTrack: true,
       skipTrailingSilence: true,

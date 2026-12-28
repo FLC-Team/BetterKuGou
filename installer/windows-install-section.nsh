@@ -4,6 +4,10 @@ StrCpy $INSTDIR $BKInstallTarget
 !insertmacro BKLockFiles
 Call BKAssertRegistration
 SetOutPath "$PLUGINSDIR"
+${If} $BKQuickMode == apply
+  StrCpy $BKAllowBackup 0
+  Call BKValidateDestination
+${EndIf}
 !insertmacro BKRunFileHelper prepare
 ${If} $BKFilesExit != 0
   StrCpy $BKInstallError $BKFilesResult
@@ -17,25 +21,24 @@ ${If} $BKStage == ""
   Call BKAbortFileInstall
 ${EndIf}
 
-ClearErrors
-Var /GLOBAL packageArch
-!insertmacro identify_package
-!ifdef COMPRESS
-  SetCompress off
-!endif
-!insertmacro compute_files_for_current_arch
-!ifdef COMPRESS
-  SetCompress "${COMPRESS}"
-!endif
-${If} ${Errors}
-  StrCpy $BKInstallError "无法写入安装压缩包，请检查系统临时盘空间。"
-  Call BKAbortFileInstall
-${EndIf}
-nsisunz::Unzip "$PLUGINSDIR\app-$packageArch.zip" "$BKStage"
-Pop $0
-${If} $0 != "success"
-  StrCpy $BKInstallError "解包失败：$0"
-  Call BKAbortFileInstall
+${If} $BKQuickMode == apply
+  !insertmacro BKRunFileHelper quickcopy
+  ${If} $BKFilesExit != 0
+    StrCpy $BKInstallError $BKFilesResult
+    Call BKAbortFileInstall
+  ${EndIf}
+${Else}
+  Call BKLoadPackage
+  ${If} ${Errors}
+    StrCpy $BKInstallError "无法写入安装压缩包，请检查系统临时盘空间。"
+    Call BKAbortFileInstall
+  ${EndIf}
+  nsisunz::Unzip "$PLUGINSDIR\bk-app.zip" "$BKStage"
+  Pop $0
+  ${If} $0 != "success"
+    StrCpy $BKInstallError "解包失败：$0"
+    Call BKAbortFileInstall
+  ${EndIf}
 ${EndIf}
 
 ClearErrors
@@ -49,10 +52,14 @@ SetOutPath "$PLUGINSDIR"
 
 ; Recheck after extraction, including in the elevated child. A restarted
 ; legacy process can block the swap but can never reach a taskkill branch.
-Call BKCheckRunning
-${If} $BKQuitFailed != 0
-  StrCpy $BKInstallError "BetterKuGou 仍在运行，文件未替换。"
-  Call BKAbortFileInstall
+${If} $BKQuickMode == apply
+  Call BKQuickWaitForExit
+${Else}
+  Call BKCheckRunning
+  ${If} $BKQuitFailed != 0
+    StrCpy $BKInstallError "BetterKuGou 仍在运行，文件未替换。"
+    Call BKAbortFileInstall
+  ${EndIf}
 ${EndIf}
 !insertmacro BKRunFileHelper commit
 ${If} $BKFilesExit != 0

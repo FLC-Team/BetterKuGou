@@ -20,6 +20,24 @@ async function server(t,handler){const s=http.createServer(handler);await new Pr
 async function wait(engine,predicate){for(let i=0;i<300;i++){const state=engine.snapshot();if(predicate(state))return state;await new Promise(resolve=>setTimeout(resolve,10))}throw new Error('download did not reach expected state: '+JSON.stringify(engine.snapshot().tasks))}
 async function engineFor(t,options={}){const dir=await area(t);const output=path.join(dir,'output');const engine=createDownloadEngine({root:path.join(dir,'state'),defaultDownloadPath:output,allowLocalTestUrls:true,...options});await engine.ready;t.after(()=>engine.stop());await engine.dispatch('configure',{download:{downloadPath:output,embedMetadata:false,embedCover:false,saveLyrics:false}});return {engine,dir,output}}
 
+test('an inconclusive session check leaves the download retryable without expiring the account', async t => {
+  const expired = []
+  const apiBase = await server(t, (req, res) => {
+    assert.equal(req.headers['user-agent'], 'BetterKuGou/Download')
+    res.writeHead(502)
+    res.end(JSON.stringify({ status: 0, error_code: 'UPSTREAM_AUTH_UNCONFIRMED' }))
+  })
+  const { engine, dir } = await engineFor(t, { apiBase, onAuthExpired: event => expired.push(event) })
+  await engine.dispatch('setSession', { userid: 'owner', token: 'placeholder' })
+  await engine.dispatch('enqueue', { songs: [{ hash: 'abc' }] })
+  const state = await wait(engine, value => value.tasks[0]?.status === 'failed')
+  assert.match(state.tasks[0].error, /稍后重试/)
+  assert.deepEqual(expired, [])
+  await engine.stop()
+  const saved = JSON.parse(await fs.readFile(path.join(dir, 'state/tasks.json'), 'utf8'))
+  assert.equal(saved.tasks[0].errorCode, 'AUTH_UNCONFIRMED')
+})
+
 test('download normalization excludes secrets and unsafe metadata while preserving cloud identity',()=>{
   const song=songData({hash:'ABC123',source:'cloud',sourceUserId:'user-a',token:'do-not-store',url:'https://example.invalid/private?token=secret',singerinfo:[{name:'歌手甲'},{name:'歌手乙'}],songname:'Song, Part | 2',downloadLyrics:{content:'[00:01.00]一句'}})
   assert.equal(song.hash,'abc123');assert.equal(song.sourceUserId,'user-a');assert.deepEqual(song.artists,['歌手甲','歌手乙']);assert.equal(song.title,'Song, Part | 2');assert.equal(JSON.stringify(song).includes('do-not-store'),false);assert.equal(song.url,undefined)

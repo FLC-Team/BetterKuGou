@@ -61,7 +61,7 @@ function mountUpdates(t, options = {}) {
   const updateAPI = options.browser ? undefined : {
     onState(callback) { order.push('subscribe'); listener = callback; return () => { released++ } },
     getState() { order.push('snapshot'); return Promise.resolve(options.snapshot ?? state()) },
-    ...Object.fromEntries(['check', 'download', 'cancel', 'revealDownloadedFile', 'requestInstall'].map(method => [method, (...args) => {
+    ...Object.fromEntries(['check', 'download', 'cancel', 'revealDownloadedFile', 'requestInstall', 'openInstaller', 'restart', 'defer'].map(method => [method, (...args) => {
       calls.push({ method, args })
       return options[method]?.(...args) ?? Promise.resolve(method === 'check' ? state(1, { status: 'upToDate' }) : { success: true })
     }]))
@@ -266,6 +266,117 @@ test('download completion never installs and explicit installation is deduplicat
   assert.equal(ui.calls.at(-1).method, 'revealDownloadedFile')
 })
 
+const quickState = (revision, status, extra = {}) => state(revision, {
+  status, release: release(), quickUpdate: true, selectedAssetId: 12,
+  downloaded: { name: 'BetterKuGou-setup.exe', version: '1.1.0', format: 'exe' }, ...extra
+})
+
+test('Windows quick update starts only on click, stays cancelable and ignores late results', async t => {
+  const preparation = deferred()
+  const ui = mountUpdates(t, {
+    snapshot: quickState(1, 'downloaded'),
+    requestInstall: () => preparation.promise,
+    cancel: () => quickState(4, 'downloaded')
+  })
+  await flush()
+  assert.deepEqual(ui.calls, [])
+  assert.equal(ui.button('下载更新包'), undefined)
+  const installing = ui.click('安装更新')
+  await flush()
+  assert.deepEqual(ui.calls, [{ method: 'requestInstall', args: [] }])
+  ui.publish(quickState(2, 'preparing', { message: '正在校验更新包…' }))
+  await flush()
+  assert.match(ui.text(), /正在校验更新包/)
+  assert.equal(ui.nodes().find(node => node.type === 'progress').props.value, undefined)
+  assert.equal(ui.button('检查更新'), undefined)
+  assert.equal(ui.button('手动安装'), undefined)
+  assert.equal(ui.button('立即重启'), undefined)
+  ui.publish(quickState(3, 'preparing', { message: '正在准备新版…' }))
+  await flush()
+  assert.match(ui.text(), /正在准备新版/)
+  assert.match(ui.text(), /继续听歌/)
+  await ui.click('取消')
+  preparation.resolve({ success: true, state: quickState(3, 'readyToRestart') })
+  await installing
+  await flush()
+  assert.equal(ui.calls.at(-1).method, 'cancel')
+  assert.doesNotMatch(ui.text(), /安装包已打开|立即重启/)
+  assert.ok(ui.button('安装更新'))
+})
+
+test('a remounted ready update retains the running version and deferral keeps restart available', async t => {
+  const first = mountUpdates(t, { snapshot: quickState(1, 'preparing') })
+  await flush()
+  first.unmount()
+  assert.deepEqual(first.calls, [])
+  const restart = deferred()
+  const ui = mountUpdates(t, {
+    snapshot: quickState(2, 'readyToRestart'),
+    defer: async () => ({ success: true, state: quickState(3, 'readyToRestart', { deferred: true }) }),
+    restart: () => restart.promise
+  })
+  await flush()
+  assert.deepEqual(ui.calls, [])
+  assert.match(ui.text(), /更新已就绪，重启后生效/)
+  assert.match(ui.text(), /下次退出时完成更新/)
+  assert.match(ui.text(), /v1\.1\.0/)
+  assert.equal(ui.versions.at(-1), '1.0.0')
+  assert.equal(ui.button('下载更新包'), undefined)
+  await ui.click('稍后重启')
+  await flush()
+  assert.deepEqual(ui.calls, [{ method: 'defer', args: [] }])
+  assert.equal(ui.button('稍后重启'), undefined)
+  const restarting = ui.click('立即重启')
+  await flush()
+  assert.ok(ui.button('正在准备重启…').props.disabled)
+  await ui.button('正在准备重启…').props.onClick()
+  assert.equal(ui.calls.filter(call => call.method === 'restart').length, 1)
+  restart.resolve({ success: true })
+  await restarting
+  ui.publish(quickState(4, 'applying', { message: '正在保存播放进度…' }))
+  await flush()
+  assert.match(ui.text(), /正在保存播放进度/)
+  assert.equal(ui.button('取消'), undefined)
+  assert.equal(ui.button('立即重启'), undefined)
+  assert.equal(ui.byId('update-channel').props.disabled, true)
+  assert.equal(ui.versions.at(-1), '1.0.0')
+  assert.doesNotMatch(ui.text(), /已更新至|安装包已打开/)
+})
+
+test('a failed save or replacement update while saving cannot consume the original restart click', async t => {
+  const saving = deferred()
+  let saves = 0
+  const ui = mountUpdates(t, {
+    snapshot: quickState(1, 'readyToRestart'),
+    beforeAction: () => ++saves === 1 ? false : saving.promise
+  })
+  await flush()
+  await ui.click('立即重启')
+  await flush()
+  assert.match(ui.text(), /请先重试保存设置/)
+  const restarting = ui.click('立即重启')
+  ui.publish(quickState(2, 'readyToRestart', { channel: 'beta', selectedAssetId: 45 }))
+  saving.resolve(true)
+  await restarting
+  await flush()
+  assert.deepEqual(ui.calls, [])
+  assert.match(ui.text(), /更新状态已改变/)
+})
+
+test('manual fallback stays separate from Windows quick preparation and other formats keep their original flow', async t => {
+  const ui = mountUpdates(t, { snapshot: quickState(1, 'downloaded') })
+  await flush()
+  await ui.click('手动安装')
+  await flush()
+  assert.deepEqual(ui.calls, [{ method: 'openInstaller', args: [] }])
+  assert.match(ui.text(), /安装包已打开/)
+  ui.publish(quickState(2, 'downloaded', { downloaded: { name: 'Mac.dmg', version: '1.1.0', format: 'dmg' } }))
+  await flush()
+  assert.equal(ui.button('安装更新'), undefined)
+  await ui.click('手动安装')
+  assert.equal(ui.calls.at(-1).method, 'requestInstall')
+})
+
 test('opening settings during a background download preserves the asset selection for manual retry after cancellation', async t => {
   const installedRelease = release([
     { id: 23, name: 'linux.AppImage', format: 'AppImage', size: 4096 },
@@ -332,21 +443,6 @@ test('missing platform packages link to the fixed project releases and release n
   assert.deepEqual(ui.opened, ['https://github.com/FLC-Team/BetterKuGou/releases'])
 })
 
-test('architecture and installed Linux format are visible and a missing matching format explains the manual alternative', async t => {
-  const ui = mountUpdates(t, {
-    snapshot: state(1, {
-      status: 'available',
-      target: { platform: 'linux', arch: 'arm64', installedFormat: 'deb' },
-      release: release([{ id: 23, name: 'linux-arm64.AppImage', format: 'AppImage', arch: 'arm64', size: 4096 }])
-    })
-  })
-  await flush()
-  assert.match(ui.text(), /Linux · ARM64 · deb/)
-  assert.match(ui.text(), /AppImage · ARM64 · 4\.0 KB/)
-  assert.match(ui.text(), /暂无 deb 包/)
-  assert.ok(ui.button('下载更新包'))
-})
-
 test('unknown download progress stays indeterminate and a real zero is distinct from missing progress', async t => {
   const ui = mountUpdates(t, { snapshot: state(1, { status: 'downloading', release: release(), progress: { received: 0, total: 0, percent: null } }) })
   await flush()
@@ -387,4 +483,19 @@ test('the active channel badge follows committed service state while the channel
   ui.publish(state(2, { channel: 'beta' }))
   await flush()
   assert.equal(badge().text, '测试版')
+})
+
+test('architecture and installed Linux format are visible and a missing matching format explains the manual alternative', async t => {
+  const ui = mountUpdates(t, {
+    snapshot: state(1, {
+      status: 'available',
+      target: { platform: 'linux', arch: 'arm64', installedFormat: 'deb' },
+      release: release([{ id: 23, name: 'linux-arm64.AppImage', format: 'AppImage', arch: 'arm64', size: 4096 }])
+    })
+  })
+  await flush()
+  assert.match(ui.text(), /Linux · ARM64 · deb/)
+  assert.match(ui.text(), /AppImage · ARM64 · 4\.0 KB/)
+  assert.match(ui.text(), /暂无 deb 包/)
+  assert.ok(ui.button('下载更新包'))
 })

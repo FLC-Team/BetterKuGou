@@ -14,6 +14,7 @@ const BOUNDED_READ_ROUTES = new Set([
 ]);
 const UPSTREAM_READ_TIMEOUT_MS = 7500;
 const DIAGNOSTIC_ERROR_CODES = new Set([
+  'UPSTREAM_AUTH_UNCONFIRMED',
   'UPSTREAM_TIMEOUT', 'UPSTREAM_CONNECTION_RESET', 'UPSTREAM_NETWORK_ERROR', 'UPSTREAM_RATE_LIMITED',
   'ECONNABORTED', 'ECONNREFUSED', 'ECONNRESET', 'EAI_AGAIN', 'ENOTFOUND', 'ETIMEDOUT',
 ]);
@@ -181,10 +182,11 @@ async function getModulesDefinitions(modulesPath, specificRoute, doRequire = tru
  * @param {ModuleDefinition[]} moduleDefs
  * @return {Promise<import('express').Express>}
  */
-async function constructServer(moduleDefs, { onDiagnostic } = {}) {
+async function constructServer(moduleDefs, { onDiagnostic, desktop } = {}) {
   const app = express();
   const { CORS_ALLOW_ORIGIN } = process.env;
-  const deviceCookies = getDeviceCookies();
+  const desktopApi = desktop && require('./util/desktopApi').createDesktopApi(desktop, onDiagnostic);
+  const deviceCookies = desktopApi ? {} : getDeviceCookies();
   app.set('trust proxy', true);
 
   /**
@@ -195,7 +197,7 @@ async function constructServer(moduleDefs, { onDiagnostic } = {}) {
       res.set({
         'Access-Control-Allow-Credentials': true,
         'Access-Control-Allow-Origin': CORS_ALLOW_ORIGIN || req.headers.origin || '*',
-        'Access-Control-Allow-Headers': 'X-Requested-With,Content-Type,Authorization,Cache-Control',
+        'Access-Control-Allow-Headers': 'X-Requested-With,Content-Type,Authorization,Cache-Control,X-BK-Source',
         'Access-Control-Allow-Methods': 'PUT,POST,GET,DELETE,OPTIONS',
         'Content-Type': 'application/json; charset=utf-8',
       });
@@ -204,7 +206,8 @@ async function constructServer(moduleDefs, { onDiagnostic } = {}) {
   });
 
   app.use((req, res, next) => {
-    req.cookies = parseCookies(req.headers.cookie);
+    // BK sends the current session explicitly. Ignore localhost's old device and account cookies.
+    req.cookies = desktopApi ? Object.create(null) : parseCookies(req.headers.cookie);
     const cookieSuffix = req.protocol === 'https' ? '; PATH=/; SameSite=None; Secure' : '; PATH=/';
     for (const [key, value] of Object.entries(deviceCookies)) {
       if (Object.hasOwn(req.cookies, key)) continue;
@@ -253,7 +256,10 @@ async function constructServer(moduleDefs, { onDiagnostic } = {}) {
       const playbackRead = req.path === '/' && moduleDef.route === '/song/url' && req.method === 'GET';
       const catalogRead = req.path === '/' && BOUNDED_READ_ROUTES.has(moduleDef.route)
         && (req.method === 'GET' || req.method === 'POST');
-      const read = playbackRead || catalogRead ? trackUpstreamRead(res, playbackRead, (status, code) => {
+      // 一起听离开时终止在途轮询，限制上游等待时间。超时的写操作不重放。
+      const together = moduleDef.route.startsWith('/listen/together/') ||
+        (moduleDef.route.startsWith('/login/qr/') && req.body?.platform === 'lite');
+      const read = playbackRead || catalogRead || together ? trackUpstreamRead(res, playbackRead, (status, code) => {
         reportRequestFailure(onDiagnostic, req, { level: 'warn', route: moduleDef.route, status, code, startedAt });
       }) : null;
       // 请求体映射到模块顶层，查询参数保留既有优先级，同时兼容直接读取 body 的调用。
@@ -267,21 +273,18 @@ async function constructServer(moduleDefs, { onDiagnostic } = {}) {
           res.status(400).send({ status: 0, msg: '请通过请求体传入图片二进制数据' });
           return;
         }
-        const moduleResponse = await moduleDef.module(query, (config) => {
-          let ip = req.ip;
-          if (ip.substring(0, 7) === '::ffff:') {
-            ip = ip.substring(7);
-          }
-          config.ip = ip;
-          return createRequest(config, { signal: read?.signal, playbackRead });
-        });
-        if (read?.signal.aborted) return;
+        const ip = req.ip.replace(/^::ffff:/, '');
+        const lifecycle = { signal: read?.signal, playbackRead };
+        const moduleResponse = desktopApi
+          ? await desktopApi.run(moduleDef, query, { ...lifecycle, ip, headers: req.headers, closed: () => res.destroyed })
+          : await moduleDef.module(query, config => createRequest({ ...config, ip }, lifecycle));
+        if (read?.signal.aborted || res.destroyed) return;
 
         if (process.env.DEBUG && !onDiagnostic) console.debug('[OK]', getSafeRequestUrl(req.originalUrl));
 
         const cookies = moduleResponse.cookie;
         if (cookies?.length || moduleResponse.headers?.['ssa-code']) res.locals.skipPublicCache = true;
-        if (!query.noCookie) {
+        if (!desktopApi && !query.noCookie) {
           if (Array.isArray(cookies) && cookies.length > 0) {
             if (req.protocol === 'https') {
               // Try to fix CORS SameSite Problem
@@ -304,13 +307,14 @@ async function constructServer(moduleDefs, { onDiagnostic } = {}) {
 
         res.header(moduleResponse.headers).status(moduleResponse.status).send(moduleResponse.body);
       } catch (e) {
-        if (read?.signal.aborted) return;
+        if (read?.signal.aborted || res.destroyed) return;
         const moduleResponse = e || {};
         const upstreamStatus = moduleResponse.status;
         const validUpstreamStatus = Number.isInteger(upstreamStatus) && upstreamStatus >= 400 && upstreamStatus <= 599;
         let status = validUpstreamStatus ? upstreamStatus : 502;
         if (!moduleResponse.body) status = 404;
-        const code = moduleResponse.body?.error_code ?? moduleResponse.body?.code ?? moduleResponse.code;
+        const networkFailure = desktopApi && moduleResponse.body?.msg instanceof Error;
+        const code = networkFailure ? 'UPSTREAM_NETWORK_ERROR' : moduleResponse.body?.error_code ?? moduleResponse.body?.code ?? moduleResponse.code;
         const level = onDiagnostic && moduleResponse.body && status < 500 ? 'warn' : 'error';
         reportRequestFailure(onDiagnostic, req, {
           level, route: moduleDef.route, status: onDiagnostic ? status : upstreamStatus, code, startedAt, error: moduleResponse,
@@ -325,6 +329,11 @@ async function constructServer(moduleDefs, { onDiagnostic } = {}) {
           return;
         }
 
+        // Axios errors can contain the full request, credentials and device identifiers.
+        if (networkFailure) {
+          res.status(status).send({ status: 0, error_code: 'UPSTREAM_NETWORK_ERROR', msg: '暂时无法连接酷狗服务，请稍后重试' });
+          return;
+        }
         if (read && status === 429) res.append('Access-Control-Expose-Headers', 'Retry-After');
         res.header(moduleResponse.headers).status(status).send(moduleResponse.body);
       } finally {
@@ -340,11 +349,11 @@ async function constructServer(moduleDefs, { onDiagnostic } = {}) {
  * 启动 HTTP 服务。桌面重启时短暂等待旧监听退出，独立 API 仍立即报告绑定错误。
  * @returns {Promise<import('express').Express & ExpressExtension>}
  */
-async function startService({ retryBind = false, onBindConflict, onDiagnostic } = {}) {
+async function startService({ retryBind = false, onBindConflict, onDiagnostic, desktop } = {}) {
   const port = Number(process.env.PORT || '6500');
   const host = process.env.HOST || '';
 
-  const app = await constructServer(undefined, { onDiagnostic });
+  const app = await constructServer(undefined, { onDiagnostic, desktop });
 
   /** @type {import('express').Express & ExpressExtension} */
   const appExt = app;

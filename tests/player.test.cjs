@@ -177,7 +177,8 @@ function createPlayer(t, overrides = {}) {
   let player
   const media = createAudioDecks(() => player)
   player = {
-    ...component.data(), playlist: [], isComponentReady: true, settingsStore: loaded.sandbox.useSettingsStore(),
+    ...component.data(), playlist: [], windowVisible: component.props.windowVisible.default, together: component.props.together.default,
+    isComponentReady: true, settingsStore: loaded.sandbox.useSettingsStore(),
     $refs: { audioPlayer: media.decks[0], audioStandby: media.decks[1] },
     $nextTick: callback => Promise.resolve().then(() => callback?.()),
     $emit(name, value) {
@@ -897,6 +898,51 @@ test('startup restores a paused track only after readiness without briefly playi
   assert.equal(listeners.get('canplay').size, 0)
 })
 
+test('room playback starts at the latest clock, seeks without echo and delegates controls and natural endings', async t => {
+  const { component, player, audio } = createPlayer(t)
+  qualityAudio(audio, player, { manualReady: true })
+  const commands = []
+  let clock = { songHash: 'A', currentTime: 18, isPlaying: true }
+  player.together = {
+    room: { owner: true }, mode: 'single', playbackState: () => clock,
+    togglePause: () => commands.push('pause'), setPlaying: value => commands.push(['intent', value]),
+    seek: time => commands.push(['seek', time]), advance: (...args) => commands.push(['step', ...args]),
+    setMode: mode => commands.push(['mode', mode])
+  }
+  player.playlist = [song('A'), song('B')]
+  component.watch.song.handler.call(player, player.playlist[0])
+  await flush()
+  clock = { ...clock, isPlaying: false, currentTime: 25 }
+  audio.readyState = 4
+  audio.emit('canplay')
+  await flush()
+  assert.equal(audio.playCount, 0)
+  assert.equal(audio.currentTime, 25)
+  player.followRoom({ ...clock, currentTime: 40, isPlaying: true })
+  await flush()
+  assert.equal(audio.currentTime, 40)
+  assert.equal(audio.paused, false)
+  player.followRoom({ ...clock, currentTime: 41, isPlaying: true })
+  assert.equal(audio.currentTime, 40, 'small drift does not interrupt playback')
+  player.followRoom({ ...clock, songHash: 'B' })
+  assert.deepEqual(commands, [])
+  player.handleSeek(13)
+  player.togglePlay()
+  player.setPlaybackIntent(false)
+  player.playPrevious()
+  player.togglePlayMode()
+  assert.equal(audio.currentTime, 40)
+  player.maybeAdvanceAutomatically(true)
+  player.maybeAdvanceAutomatically(true)
+  assert.deepEqual(commands, [['seek', 13], 'pause', ['intent', false], ['step', -1], ['mode', 'shuffle'], ['step', 1, true]])
+  assert.equal(player.preparedNext, null)
+  clock = { songHash: 'B', currentTime: 0, isPlaying: true }
+  component.watch.song.handler.call(player, player.playlist[1])
+  assert.equal(audio.paused, true, 'the previous room track stops before the new source becomes available')
+  component.beforeUnmount.call(player)
+  await flush()
+})
+
 test('startup seeks before the first play and consumes its state only for the initial matching song', async t => {
   const { component, player, audio } = createPlayer(t)
   qualityAudio(audio, player)
@@ -1063,7 +1109,7 @@ function mountPlayer(t, initialSongs, overrides = {}) {
   const state = reactive({ song: initialSongs[0], playlist: initialSongs })
   const app = renderer.createApp({
     render: () => h(loaded.component, {
-      ref: value => { player = value }, song: state.song, playlist: state.playlist,
+      ref: value => { player = value }, song: state.song, playlist: state.playlist, windowVisible: state.windowVisible,
       onSongChanged: value => { state.song = value },
       onPlaylistUpdated: value => { state.playlist = value },
       onClearPlaylist: () => { state.playlist = []; state.song = null }
@@ -1073,6 +1119,61 @@ function mountPlayer(t, initialSongs, overrides = {}) {
   t.after(() => app.unmount())
   return { ...loaded, app, state, getPlayer: () => player, audioElements: [media.audio, ...media.decks] }
 }
+
+test('hidden main windows stop visual frames while playback, track switches and media time continue', async t => {
+  const clock = createFrameClock()
+  const { state, getPlayer } = mountPlayer(t, [song('A'), song('B')], {
+    requestAnimationFrame: callback => clock.request(callback),
+    cancelAnimationFrame: id => clock.cancel(id)
+  })
+  await flush()
+  const player = getPlayer()
+  assert.equal(player.windowVisible, true)
+  assert.equal(clock.callbacks.size, 1)
+  state.windowVisible = false
+  await nextTick()
+  player.startTimeUpdate()
+  assert.equal(clock.callbacks.size, 0)
+  await player.playNext()
+  assert.equal(player.currentSong.hash, 'B')
+  const deck = player.getActiveAudio()
+  deck.currentTime = 25
+  deck.emit('timeupdate')
+  assert.equal(player.currentTime, 25)
+  assert.equal(deck.paused, false)
+  assert.equal(clock.callbacks.size, 0)
+  deck.currentTime = 25.08
+  state.windowVisible = true
+  await nextTick()
+  assert.equal(player.currentTime, 25.08, 'restore immediately samples between timeupdate events')
+  player.startTimeUpdate()
+  clock.step()
+  assert.equal(clock.callbacks.size, 1)
+})
+
+test('fullscreen lyrics clear hidden frames and resume at the latest line without scrolling through old lines', t => {
+  const { lyric, component, frames, setLine } = createLyric(t)
+  lyric.parsedLyrics = [{ time: 0, text: '甲乙' }, { time: 5, text: '丙丁' }, { time: 10, text: '戊己' }]
+  const first = setLine(0, '甲乙', 500, 300)
+  const second = setLine(1, '丙丁')
+  lyric.currentPlayTime = 2.5
+  lyric.startUpdateLoop()
+  frames.step()
+  assert.equal(first.innerText.style.transform, 'translateX(-100px)')
+  lyric.pauseUpdates = true
+  component.watch.pauseUpdates.call(lyric, true)
+  assert.equal(frames.callbacks.size, 0)
+  assert.equal(first.innerText.style.transform, '')
+  lyric.currentPlayTime = 6.25
+  component.watch.currentPlayTime.call(lyric)
+  assert.equal(lyric.internalPlayTime, 2.5)
+  lyric.pauseUpdates = false
+  component.watch.pauseUpdates.call(lyric, false)
+  assert.equal(lyric.currentLyricIndex, 1)
+  assert.equal(lyric.lineTransitionDuration, 0)
+  assert.equal(second.characters[0].style['--fill-progress'], '50%')
+  assert.equal(frames.callbacks.size, 1)
+})
 
 test('same-tick priority additions survive real Vue parent prop batching with source identity intact', async t => {
   const { state, getPlayer } = mountPlayer(t, [song('A')])
@@ -2286,6 +2387,25 @@ test('navigation skips unavailable songs without a fixed retry delay', async t =
   }
 })
 
+test('unconfirmed authentication does not cascade to the rest of the playback queue', async t => {
+  const calls = []
+  const { player } = createPlayer(t, {
+    getSongUrl: async hash => {
+      calls.push(hash)
+      if (hash === 'B') throw Object.assign(new Error('auth pending'), { response: {
+        status: 502, data: { error_code: 'UPSTREAM_AUTH_UNCONFIRMED', msg: '暂时无法确认登录状态，请稍后重试' }
+      } })
+      return { status: 1, url: `https://example.test/${hash}.mp3` }
+    }
+  })
+  player.playlist = ['A', 'B', 'C'].map(song)
+  await player.requestSong(player.playlist[0])
+  assert.equal(await player.playNext(), false)
+  assert.deepEqual(calls, ['A', 'B'])
+  assert.equal(player.failedSong.hash, 'B')
+  assert.match(player.songLoadError, /暂时无法确认登录状态/)
+})
+
 test('a playback gateway reset stops navigation on the requested song and allows a manual retry', async t => {
   const calls = []
   let gatewayAvailable = false
@@ -2920,6 +3040,75 @@ test('numeric volume input updates the audio and storage while zero-volume unmut
   assert.equal(audio.volume, .37)
 })
 
+test('volume drags update direct sound immediately without requesting a full playback checkpoint', t => {
+  const { player, audio, emitted } = createPlayer(t)
+  for (let volume = 0; volume <= 100; volume++) {
+    player.handleVolumeChange(volume)
+    assert.equal(audio.volume, volume / 100)
+  }
+  assert.equal(emitted.filter(event => event.name === 'playback-state-changed').length, 0)
+})
+
+test('the optional volume curve maps only output gain, including restore, mute and linear fades', async t => {
+  const stored = new Map()
+  const { player, audio, component } = createPlayer(t, {
+    localStorage: { getItem: key => stored.get(key) ?? null, setItem: (key, value) => stored.set(key, String(value)) }
+  })
+  const options = player.settingsStore.settings.playback
+  options.volumeCurveEnabled = true
+  await player.loadSong(song('A'), 'select', { restoreState: { songHash: 'A', volume: 40, isPlaying: false } })
+  const gainAt40 = 0.24029070327243687
+  assert.ok(Math.abs(audio.volume - gainAt40) < 1e-10)
+  assert.equal(player.getPlaybackSnapshot().playbackState.volume, 40)
+  let previous = -1
+  for (let x = 0; x <= 100; x++) {
+    player.handleVolumeChange(x)
+    const y = audio.volume * 100
+    assert.ok(Math.abs((x + 82.287565553) ** 2 + (y - 182.287565553) ** 2 - 40000) < 1e-6)
+    assert.ok(y > previous && y <= x)
+    if (x === 0 || x === 100) assert.equal(y, x)
+    if (x === 50) assert.ok(Math.abs(y - 32.287565553) < 1e-8)
+    previous = y
+    assert.equal(audio.muted, x === 0)
+    assert.equal(player.volume, x)
+    assert.equal(stored.get('player_volume'), String(x))
+  }
+  player.handleVolumeChange(40)
+  player.handleVolumeChange(0)
+  player.toggleMute()
+  assert.ok(Math.abs(audio.volume - gainAt40) < 1e-10)
+  player.playbackGain = 0.5
+  player.setDeckGain(player.getActiveAudio(), 0.25)
+  assert.ok(Math.abs(audio.volume - gainAt40 * 0.5 * 0.25) < 1e-10)
+  player.toggleMute()
+  options.volumeCurveEnabled = false
+  component.watch['settingsStore.settings.playback.volumeCurveEnabled'].call(player)
+  assert.equal(audio.muted, true)
+  assert.equal(audio.volume, 0.2)
+  assert.equal(player.getPlaybackSnapshot().playbackState.volume, 40)
+})
+
+test('effects apply the curve once after mixing and react to the setting without changing volume', async t => {
+  const boundary = effectsBoundary()
+  const { player, component } = createPlayer(t, boundary.overrides)
+  player.settingsStore.settings.playback.volumeCurveEnabled = true
+  player.handleVolumeChange(40)
+  await player.loadSong(song('A'))
+  const master = () => boundary.calls.filter(call => call[0] === 'master').at(-1)
+  assert.ok(Math.abs(master()[1] - 0.24029070327243687) < 1e-10)
+  assert.equal(master()[2], false)
+  assert.equal(player.getActiveAudio().volume, 1)
+  player.toggleMute()
+  assert.ok(Math.abs(master()[1] - 0.24029070327243687) < 1e-10)
+  assert.equal(master()[2], true)
+  player.settingsStore.settings.playback.volumeCurveEnabled = false
+  component.watch['settingsStore.settings.playback.volumeCurveEnabled'].call(player)
+  assert.deepEqual(master(), ['master', 0.4, true])
+  assert.equal(player.getActiveAudio().volume, 1)
+  player.toggleMute()
+  assert.deepEqual(master(), ['master', 0.4, false])
+})
+
 test('volume commits clamp finite inputs and ignore invalid or disposed updates', t => {
   const { player, audio, component } = createPlayer(t)
   player.handleVolumeChange(150)
@@ -2939,22 +3128,83 @@ test('volume commits clamp finite inputs and ignore invalid or disposed updates'
   assert.equal(audio.volume, 0)
 })
 
-test('production player and lyric templates forward both volume controls to the same audio handler', t => {
+test('island volume commands and local changes share the mounted player, mute memory and volume snapshots', async t => {
+  const states = [], saved = []
+  let control
+  const { getPlayer, sandbox } = mountPlayer(t, [song('A')], {
+    localStorage: {
+      getItem: key => key === 'player_volume' ? '54' : null,
+      setItem(key, value) { if (key === 'player_volume') saved.push(value) }
+    }
+  })
+  sandbox.window.electronAPI = {
+    updateVolume: (volume, muted) => states.push([volume, muted]),
+    onPlayerControl(handler) { control = handler; return () => { control = null } }
+  }
+  await flush()
+  const player = getPlayer()
+  assert.deepEqual(states.at(-1), [54, false])
+  control('toggle-mute')
+  await nextTick()
+  assert.equal(player.getActiveAudio().muted, true)
+  assert.deepEqual(states.at(-1), [54, true])
+  control('set-volume', 28)
+  await nextTick()
+  assert.deepEqual(states.at(-1), [28, false])
+  assert.equal(player.getActiveAudio().muted, false)
+  assert.equal(saved.at(-1), 28)
+  control('set-volume', 0)
+  await nextTick()
+  assert.deepEqual(states.at(-1), [0, true])
+  control('toggle-mute')
+  await nextTick()
+  assert.deepEqual(states.at(-1), [28, false])
+  player.handleVolumeChange(92)
+  await nextTick()
+  assert.deepEqual(states.at(-1), [92, false])
+})
+
+/** Inspect the real templates, including the children of Vue transitions and teleports. */
+function renderTemplate(file, context) {
   const { compile } = require('@vue/compiler-dom')
   const vue = require('vue')
-  const renderTemplate = (file, context) => {
-    const template = fs.readFileSync(path.join(playerDirectory, file), 'utf8')
-      .match(/^<template>([\s\S]*)<\/template>\s*<script/m)[1]
-    const render = new Function('Vue', compile(template, { mode: 'function' }).code)({
-      ...vue, resolveComponent: name => name, withCtx: value => value
-    })
-    const visit = vnode => {
-      if (Array.isArray(vnode)) return vnode.flatMap(visit)
-      if (!vnode || typeof vnode !== 'object') return []
-      return [vnode, ...visit(Array.isArray(vnode.children) ? vnode.children : vnode.children?.default?.())]
-    }
-    return visit(render(context, []))
+  const template = fs.readFileSync(path.join(playerDirectory, file), 'utf8')
+    .match(/^<template>([\s\S]*)<\/template>\s*<script/m)[1]
+  const render = new Function('Vue', compile(template, { mode: 'function' }).code)({
+    ...vue, resolveComponent: name => name, withCtx: value => value
+  })
+  const visit = vnode => {
+    if (Array.isArray(vnode)) return vnode.flatMap(visit)
+    if (!vnode || typeof vnode !== 'object') return []
+    return [vnode, ...visit(Array.isArray(vnode.children) ? vnode.children : vnode.children?.default?.())]
   }
+  return visit(render(context, []))
+}
+
+test('hidden player keeps fullscreen lyrics mounted and pauses the quicksand animation independently of audio', t => {
+  const { player } = createPlayer(t)
+  const { lyric, component } = createLyric(t)
+  for (const [name, definition] of Object.entries(component.props)) {
+    if (!(name in lyric)) lyric[name] = typeof definition.default === 'function' ? definition.default() : definition.default
+  }
+  player.playerStyle = 'default'
+  player.currentSong = lyric.song = { ...song('A'), cover: 'https://example.test/cover.jpg' }
+  player.showLyricView = player.isPlaying = true
+  lyric.settingsStore.settings.fullscreenLyrics = { backgroundMotion: 'quicksand' }
+  for (const visible of [true, false, true]) {
+    player.windowVisible = visible
+    const view = renderTemplate('MusicPlayer.vue', player).find(node => node.type === 'LyricView')
+    lyric.pauseUpdates = view.props['pause-updates']
+    lyric.isPlaying = view.props['is-playing']
+    assert.equal(lyric.isPlaying, true)
+    assert.equal(lyric.pauseUpdates, !visible)
+    const [root] = renderTemplate('LyricView.vue', lyric)
+    assert.equal(root.props['data-background-motion'], 'quicksand')
+    assert.equal(root.props.class.split(' ').includes('is-playing'), visible)
+  }
+})
+
+test('production player and lyric templates forward both volume controls to the same audio handler', t => {
   const { player, audio } = createPlayer(t)
   player.playerStyle = 'default'
   player.currentSong = song('A')
@@ -5613,8 +5863,8 @@ test('lyric calibration persists per source and version and aligns fullscreen se
   }
   const { player, component, sandbox } = createPlayer(t, { localStorage: storage })
   const { lyric, emitted } = createLyric(t)
-  const content = '[offset:500]\n[00:01.00]before start\n[00:03.00]same time\n[00:13.00]first\n[01:20.00]later'
-  const timing = { offsetMs: 2500, rate: 1025 }
+  const content = '[offset:500]\n[00:00.75]before start\n[00:01.00]same time\n[00:13.00]first\n[01:20.00]later'
+  const timing = { offsetMs: 500 }
   const updates = []
   const samples = []
   sandbox.window.electronAPI = { updateLyrics: lines => updates.push(lines) }
@@ -5626,7 +5876,7 @@ test('lyric calibration persists per source and version and aligns fullscreen se
   const key = player.presentedLyricTimingKey
   assert.equal(player.lyricTimingSettings.key, key)
   assert.equal(player.lyricTimingSettings.songName, 'A')
-  player.setLyricTiming(timing, key)
+  player.setLyricTiming({ offsetMs: 2500, rate: 1025 }, key)
   assert.deepEqual(JSON.parse(saved.get(key)), timing)
   assert.deepEqual({ ...player.lyricTimingSettings.timing }, timing)
   assert.deepEqual(samples, [{ force: true, discontinuity: true }])
@@ -5635,22 +5885,23 @@ test('lyric calibration persists per source and version and aligns fullscreen se
   lyric.parseLyrics(content)
   assert.deepEqual(Array.from(lyric.parsedLyrics, row => row.time), Array.from(updates[0], row => row.time / 1000))
   assert.deepEqual(Array.from(lyric.parsedLyrics.slice(0, 2), row => row.time), [0, 0])
-  assert.equal(lyric.parsedLyrics[3].time, 77000 / 1025)
+  assert.equal(lyric.parsedLyrics[3].time, 79)
   lyric.activateLyricLine(2, { type: 'keydown' }, lyric.lyricContentKey)
-  assert.equal(emitted.find(event => event.name === 'seek').value, 10000 / 1025)
+  assert.equal(emitted.find(event => event.name === 'seek').value, 12)
 
   player.currentLyrics = '[00:03.00]a different version'
-  assert.equal(player.presentedLyricTiming.rate, 1000)
-  player.setLyricTiming({ rate: 1030 }, key)
+  assert.equal(player.presentedLyricTiming.offsetMs, 0)
+  player.setLyricTiming({ offsetMs: 250 }, key)
   assert.equal(updates.length, 1)
+  saved.set(key, JSON.stringify({ offsetMs: -2500, rate: 1025 }))
   player.currentLyrics = content.replaceAll('\n', '\r\n')
   player.lyricTimingOverride = null
   assert.equal(player.presentedLyricTimingKey, key)
-  assert.equal(player.presentedLyricTiming.rate, 1025)
+  assert.deepEqual({ ...player.presentedLyricTiming }, { offsetMs: -500 })
   player.currentSong = { ...song('A'), source: 'cloud', sourceUserId: '3' }
-  assert.equal(player.presentedLyricTiming.rate, 1000)
+  assert.equal(player.presentedLyricTiming.offsetMs, 0)
   player.currentSong = song('A')
-  player.setLyricTiming({ rate: 1000, offsetMs: 0 }, key)
+  player.setLyricTiming({ offsetMs: 0 }, key)
   assert.equal(saved.has(key), false)
 })
 
@@ -5673,7 +5924,7 @@ test('settings lyric calibration exposes timed lyrics and retries only the versi
 
   player.currentLyrics = '[00:03.00]Timed lyric'
   const key = player.lyricTimingSettings.key
-  const timing = { offsetMs: 500, rate: 1010 }
+  const timing = { offsetMs: 500 }
   player.setLyricTiming(timing, key)
   assert.match(player.lyricTimingSettings.error, /保存失败/)
   assert.deepEqual({ ...player.lyricTimingSettings.timing }, timing)
@@ -5812,9 +6063,14 @@ test('preparing one next song leaves priority, history and persistent cache unto
   const store = qualityStore()
   store.settings.playback.preloadNextTrack = true
   const urls = []
+  const preloads = []
   const cached = []
   const { player } = createPlayer(t, { useSettingsStore: () => store,
-    getSongUrl: async hash => { urls.push(hash); return { status: 1, url: `https://example.test/${hash}.mp3` } } })
+    getSongUrl: async (hash, album, audio, quality, options) => {
+      urls.push(hash)
+      if (options.preload) preloads.push(hash)
+      return { status: 1, url: `https://example.test/${hash}.mp3` }
+    } })
   player.cachePlayedSong = () => cached.push(player.currentSong.hash)
   player.playlist = ['A', 'B', 'C'].map(song)
   player.playNextQueue = [player.playlist[2]]
@@ -5823,6 +6079,7 @@ test('preparing one next song leaves priority, history and persistent cache unto
   assert.equal(player.preparedNext.song.hash, 'C')
   assert.equal(player.preparedNext.ready, true)
   assert.deepEqual(urls, ['A', 'C'])
+  assert.deepEqual(preloads, ['C'])
   assert.deepEqual(cached, ['A'])
   assert.equal(player.playNextQueue.length, 1)
   assert.equal(player.currentIndex, 0)

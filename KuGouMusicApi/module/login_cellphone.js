@@ -1,5 +1,5 @@
 // 手机登录
-const { cryptoAesDecrypt, cryptoAesEncrypt, cryptoRSAEncrypt, signParamsKey, isLite, randomString } = require('../util');
+const { cryptoAesDecrypt, cryptoAesEncrypt, cryptoRSAEncrypt, signParamsKey, isLite } = require('../util');
 
 let liteT2Key = 'fd14b35e3f81af3817a20ae7adae7020';
 let liteT2Iv = '17a20ae7adae7020';
@@ -10,7 +10,7 @@ module.exports = (params, useAxios) => {
   const dateTime = Date.now();
   const encrypt = cryptoAesEncrypt({ mobile: params?.mobile || '', code: params?.code || '' });
   const mobile = params?.mobile && `${params.mobile.toString().substring(0, 2)}*****${params.mobile.toString().substring(10, 11)}`;
-  const dfid = params?.cookie?.dfid ?? randomString(24);
+  const dfid = params?.cookie?.dfid || '-';
   const t2 = cryptoAesEncrypt(
     `${params.cookie?.KUGOU_API_GUID}|0f607264fc6318a92b9e13c65db7cd3c|${params.cookie?.KUGOU_API_MAC}|${params.cookie?.KUGOU_API_DEV}|${dateTime}`,
     { key: liteT2Key, iv: liteT2Iv }
